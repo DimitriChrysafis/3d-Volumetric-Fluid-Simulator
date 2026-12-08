@@ -1,5 +1,14 @@
+struct PistonState {
+    wall_velocity_z: f32,
+    boundary_width: f32,
+    particle_count: u32,
+    power: f32,
+}
+
+@group(0) @binding(3) var<uniform> piston_state: PistonState;
 struct Particle {
-    position: vec3f, 
+    position: vec3f,
+    mass: f32,
     v: vec3f, 
     C: mat3x3f, 
 }
@@ -20,11 +29,10 @@ fn encodeFixedPoint(floating_point: f32) -> i32 {
 @group(0) @binding(0) var<storage, read> particles: array<Particle>;
 @group(0) @binding(1) var<storage, read_write> cells: array<Cell>;
 @group(0) @binding(2) var<uniform> init_box_size: vec3f;
-@group(0) @binding(3) var<uniform> num_particles: f32;
 
 @compute @workgroup_size(64)
 fn p2g_1(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (f32(id.x) < num_particles) {
+    if (id.x < piston_state.particle_count) {
         var weights: array<vec3f, 3>;
 
         let particle = particles[id.x];
@@ -34,7 +42,6 @@ fn p2g_1(@builtin(global_invocation_id) id: vec3<u32>) {
         weights[1] = 0.75f - cell_diff * cell_diff;
         weights[2] = 0.5f * (0.5f + cell_diff) * (0.5f + cell_diff);
 
-        let C: mat3x3f = particle.C;
 
         for (var gx = 0; gx < 3; gx++) {
             for (var gy = 0; gy < 3; gy++) {
@@ -45,20 +52,14 @@ fn p2g_1(@builtin(global_invocation_id) id: vec3<u32>) {
                             cell_idx.y + f32(gy) - 1.,
                             cell_idx.z + f32(gz) - 1.  
                         );
-                    let cell_dist = (cell_x + 0.5f) - particle.position;
 
-                    let Q: vec3f = C * cell_dist;
 
-                    let mass_contrib: f32 = weight * 1.0;
-                    let vel_contrib: vec3f = mass_contrib * (particle.v + Q);
+                    let mass_contrib: f32 = weight * particle.mass;
                     let cell_index: i32 = 
                         i32(cell_x.x) * i32(init_box_size.y) * i32(init_box_size.z) + 
                         i32(cell_x.y) * i32(init_box_size.z) + 
                         i32(cell_x.z);
                     atomicAdd(&cells[cell_index].mass, encodeFixedPoint(mass_contrib));
-                    atomicAdd(&cells[cell_index].vx, encodeFixedPoint(vel_contrib.x));
-                    atomicAdd(&cells[cell_index].vy, encodeFixedPoint(vel_contrib.y));
-                    atomicAdd(&cells[cell_index].vz, encodeFixedPoint(vel_contrib.z));
                 }
             }
         }

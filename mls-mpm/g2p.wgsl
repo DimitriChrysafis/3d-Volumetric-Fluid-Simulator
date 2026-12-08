@@ -1,5 +1,6 @@
 struct Particle {
-    position: vec3f, 
+    position: vec3f,
+    mass: f32,
     v: vec3f, 
     C: mat3x3f, 
 }
@@ -10,20 +11,22 @@ struct Cell {
     mass: i32, 
 }
 
+struct PosVel {
+    position: vec3f,
+    v: vec3f,
+}
+
 struct PistonState {
     wall_velocity_z: f32,
     boundary_width: f32,
-    pad0: f32,
-    pad1: f32,
-}
-
-struct PosVel {
-    position: vec3f,
-    speed: f32,
+    particle_count: u32,
+    power: f32,
 }
 
 override fixed_point_multiplier: f32; 
-override dt: f32; 
+override dt: f32;
+override max_speed: f32;
+override write_positions: bool = true;
 
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
 @group(0) @binding(1) var<storage, read> cells: array<Cell>;
@@ -31,7 +34,6 @@ override dt: f32;
 @group(0) @binding(3) var<uniform> init_box_size: vec3f;
 @group(0) @binding(4) var<uniform> piston_state: PistonState;
 @group(0) @binding(5) var<storage, read_write> posvel: array<PosVel>;
-@group(0) @binding(6) var<uniform> num_particles: f32;
 
 fn decodeFixedPoint(fixed_point: i32) -> f32 {
 	return f32(fixed_point) / fixed_point_multiplier;
@@ -40,8 +42,8 @@ fn decodeFixedPoint(fixed_point: i32) -> f32 {
 
 @compute @workgroup_size(64)
 fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (f32(id.x) < num_particles) {
-        particles[id.x].v = vec3f(0.);
+    if (id.x < piston_state.particle_count) {
+        var velocity = vec3f(0.);
         var weights: array<vec3f, 3>;
 
         let particle = particles[id.x];
@@ -66,12 +68,11 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
                         i32(cell_x.x) * i32(init_box_size.y) * i32(init_box_size.z) + 
                         i32(cell_x.y) * i32(init_box_size.z) + 
                         i32(cell_x.z);
-                    let cell_live: f32 = select(0.0, 1.0, cell_x.z < real_box_size.z);
                     let weighted_velocity: vec3f = vec3f(
                         decodeFixedPoint(cells[cell_index].vx), 
                         decodeFixedPoint(cells[cell_index].vy), 
                         decodeFixedPoint(cells[cell_index].vz)
-                    ) * weight * cell_live;
+                    ) * weight;
                     let term: mat3x3f = mat3x3f(
                         weighted_velocity * cell_dist.x, 
                         weighted_velocity * cell_dist.y, 
@@ -80,38 +81,46 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
 
                     B += term;
 
-                    particles[id.x].v += weighted_velocity;
+                    velocity += weighted_velocity;
                 }
             }
         }
 
-        particles[id.x].C = B * 4.0f;
-        particles[id.x].position += particles[id.x].v * dt;
-        particles[id.x].position = vec3f(
-            clamp(particles[id.x].position.x, 1., real_box_size.x - 2.), 
-            clamp(particles[id.x].position.y, 1., real_box_size.y - 2.), 
-            clamp(particles[id.x].position.z, 1., real_box_size.z - 2.)
-        );
-        
-        let k = 3.0;
-        let wall_stiffness = 0.3;
-        let x_n: vec3f = particles[id.x].position + particles[id.x].v * dt * k;
-        let wall_min: vec3f = vec3f(3.);
-        let wall_max: vec3f = real_box_size - 4.;
-        if (x_n.x < wall_min.x) { particles[id.x].v.x += wall_stiffness * (wall_min.x - x_n.x); }
-        if (x_n.x > wall_max.x) { particles[id.x].v.x += wall_stiffness * (wall_max.x - x_n.x); }
-        if (x_n.y < wall_min.y) { particles[id.x].v.y += wall_stiffness * (wall_min.y - x_n.y); }
-        if (x_n.y > wall_max.y) { particles[id.x].v.y += wall_stiffness * (wall_max.y - x_n.y); }
-        if (x_n.z < wall_min.z) { particles[id.x].v.z += wall_stiffness * (wall_min.z - x_n.z); }
-        if (x_n.z > wall_max.z) {
-            if (piston_state.wall_velocity_z < 0.0) {
-                particles[id.x].v.z = min(particles[id.x].v.z, piston_state.wall_velocity_z);
+        velocity *= min(1.0, max_speed / max(length(velocity), 1e-6));
+        var affine = B * 4.0;
+        let affine_norm = sqrt(dot(affine[0], affine[0]) + dot(affine[1], affine[1]) + dot(affine[2], affine[2]));
+        affine *= min(1.0, max_speed / max(affine_norm, 1e-6));
+        var position = particle.position + velocity * dt;
+        let lower = vec3f(1.5);
+        let upper = real_box_size - vec3f(2.0);
+        // Inelastic normal contact. Projection must remove the outward velocity
+        // and affine normal component; an uncapped spring adds energy instead.
+        for (var axis = 0u; axis < 3u; axis++) {
+            if (position[axis] < lower[axis]) {
+                position[axis] = lower[axis];
+                velocity[axis] = max(velocity[axis], 0.0);
+                affine[0][axis] = 0.0;
+                affine[1][axis] = 0.0;
+                affine[2][axis] = 0.0;
             }
-            particles[id.x].v.z += wall_stiffness * (wall_max.z - x_n.z);
+            if (position[axis] > upper[axis]) {
+                position[axis] = upper[axis];
+                let wall_velocity = select(0.0, min(0.0, piston_state.wall_velocity_z), axis == 2u);
+                velocity[axis] = min(velocity[axis], wall_velocity);
+                affine[0][axis] = 0.0;
+                affine[1][axis] = 0.0;
+                affine[2][axis] = 0.0;
+            }
         }
-
-        particles[id.x].v = clamp(particles[id.x].v, vec3f(-8.0), vec3f(8.0));
-        posvel[id.x].position = particles[id.x].position;
-        posvel[id.x].speed = length(particles[id.x].v);
+        velocity *= min(1.0, max_speed / max(length(velocity), 1e-6));
+        particles[id.x].position = position;
+        particles[id.x].v = velocity;
+        particles[id.x].C = affine;
+        // The final contact-resolved state is already in registers. Publishing
+        // it here avoids a separate full scan of the 80-byte particle records.
+        if (write_positions) {
+            posvel[id.x].position = position;
+            posvel[id.x].v = velocity;
+        }
     }
 }

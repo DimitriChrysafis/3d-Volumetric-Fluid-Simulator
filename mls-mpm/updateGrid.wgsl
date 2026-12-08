@@ -8,12 +8,13 @@ struct Cell {
 struct PistonState {
     wall_velocity_z: f32,
     boundary_width: f32,
-    pad0: f32,
-    pad1: f32,
+    particle_count: u32,
+    power: f32,
 }
 
 override fixed_point_multiplier: f32; 
-override dt: f32; 
+override dt: f32;
+override max_speed: f32;
 
 @group(0) @binding(0) var<storage, read_write> cells: array<Cell>;
 @group(0) @binding(1) var<uniform> real_box_size: vec3f;
@@ -54,10 +55,15 @@ fn updateGrid(@builtin(global_invocation_id) id: vec3<u32>) {
             let wall_distance = max(piston_wall_z - f32(z), 0.0);
             if (piston_state.wall_velocity_z < 0.0 && wall_distance < piston_state.boundary_width) {
                 let influence = clamp((piston_state.boundary_width - wall_distance) / piston_state.boundary_width, 0.0, 1.0);
-                let wall_vz = mix(float_v.z, piston_state.wall_velocity_z, influence);
+                let wall_vz = mix(float_v.z, piston_state.wall_velocity_z, min(1.0, influence * piston_state.power));
                 let target_vz = min(float_v.z, wall_vz);
                 cells[id.x].vz = encodeFixedPoint(target_vz);
             }
+            var velocity = vec3f(decodeFixedPoint(cells[id.x].vx), decodeFixedPoint(cells[id.x].vy), decodeFixedPoint(cells[id.x].vz));
+            velocity *= min(1.0, max_speed / max(length(velocity), 1e-6));
+            cells[id.x].vx = encodeFixedPoint(velocity.x);
+            cells[id.x].vy = encodeFixedPoint(velocity.y);
+            cells[id.x].vz = encodeFixedPoint(velocity.z);
         }
     }
 }
