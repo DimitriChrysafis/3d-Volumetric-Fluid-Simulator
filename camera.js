@@ -99,7 +99,7 @@ export class Camera {
             }
         });
 
-        canvasElement.addEventListener("mouseup", (event) => {
+        document.addEventListener("mouseup", (event) => {
             this.isDragging = false;
             if (this.mode === 'coolcal' && document.pointerLockElement === canvasElement) {
                 document.exitPointerLock();
