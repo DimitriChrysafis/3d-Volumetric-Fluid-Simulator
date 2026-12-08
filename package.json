@@ -4,7 +4,9 @@
   "description": "WebGPU Ocean Fluid Simulation - Pure JavaScript Version",
   "type": "module",
   "scripts": {
-    "serve": "python3 -m http.server 8000 || python -m http.server 8000 || npx serve -l 8000 ."
+    "serve": "python3 -m http.server 8000 || python -m http.server 8000 || npx serve -l 8000 .",
+    "test": "node --test scripts/*.test.mjs",
+    "test:gpu": "deno run --unstable-webgpu --allow-read scripts/stress-fluid.mjs --scenario=burst --frames=1800 --report-every=300 --max-speed=8.01 --max-affine=8.01 --require-spawned=true"
   },
   "dependencies": {
     "stats.js": "^0.17.0"
