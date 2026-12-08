@@ -1,5 +1,5 @@
 import { mat4, vec3 } from 'https://unpkg.com/wgpu-matrix@3.4.0/dist/3.x/wgpu-matrix.module.js'
-import { renderUniformsValues, renderUniformsViews } from './common.js?v=20260310p'
+import { renderUniformsValues, renderUniformsViews } from './common.js?v=20261109f'
 
 export class Camera {
     constructor (canvasElement) {
@@ -113,7 +113,7 @@ export class Camera {
         document.addEventListener("keydown", (event) => {
             if (this.mode !== 'coolcal') return;
 
-            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'Space', 'ShiftLeft', 'KeyC', 'ControlLeft'].includes(event.code)) {
+            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'ShiftLeft', 'KeyC', 'ControlLeft'].includes(event.code)) {
                 event.preventDefault();
             }
 
@@ -134,7 +134,7 @@ export class Camera {
                 case 'KeyD':
                     this.keys.left = true;
                     break;
-                case 'Space':
+                case 'KeyE':
                     this.keys.up = true;
                     break;
                 case 'ShiftLeft':
@@ -165,7 +165,7 @@ export class Camera {
                 case 'KeyD':
                     this.keys.left = false;
                     break;
-                case 'Space':
+                case 'KeyE':
                     this.keys.up = false;
                     break;
                 case 'ShiftLeft':
@@ -212,11 +212,16 @@ export class Camera {
         this.pitch = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, this.pitch));
         this.updateVectors();
 
-        const aspect = canvasElement.clientWidth / canvasElement.clientHeight;
-        const projection = mat4.perspective(fov, aspect, 0.1, 50000);
+        this.resize(canvasElement);
+        this.recalculateView();
+    }
+
+    resize(canvasElement) {
+        const aspect = Math.max(1, canvasElement.clientWidth) / Math.max(1, canvasElement.clientHeight);
+        const projection = mat4.perspective(this.fov, aspect, 0.1, 50000);
         renderUniformsViews.projection_matrix.set(projection);
         renderUniformsViews.inv_projection_matrix.set(mat4.inverse(projection));
-        this.recalculateView();
+        this.dirty = true;
     }
 
     updateVectors() {

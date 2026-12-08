@@ -28,11 +28,12 @@ struct RenderUniforms {
     box_size: vec3f,
     render_z_offset: f32,
     box_anchor_z: f32,
+    instance_stride: f32,
 }
 
 struct PosVel {
     position: vec3f,
-    speed: f32,
+    v: vec3f,
 }
 
 @group(0) @binding(0) var<storage> particles: array<PosVel>;
@@ -44,24 +45,23 @@ fn vs(
     @builtin(instance_index) instance_index: u32
 ) -> VertexOutput {
     var corner_positions = array(
-        vec2( 0.5,  0.5),
+        vec2(-0.5, -0.5),
         vec2( 0.5, -0.5),
-        vec2(-0.5, -0.5),
-        vec2( 0.5,  0.5),
-        vec2(-0.5, -0.5),
         vec2(-0.5,  0.5),
+        vec2( 0.5,  0.5),
     );
 
     let corner = vec3(corner_positions[vertex_index] * uniforms.sphere_size, 0.0);
     let uv = corner_positions[vertex_index] + 0.5;
 
-    let particle = particles[instance_index];
+    let particle_index = u32(f32(instance_index) * max(uniforms.instance_stride, 1.0));
+    let particle = particles[particle_index];
     let real_position = particle.position + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_position = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
 
     let out_position = uniforms.projection_matrix * vec4f(view_position + corner, 1.0);
 
-    let speed = particle.speed;
+    let speed = sqrt(dot(particle.v, particle.v));
     let color = value_to_color(speed / 1.5);
     let speed_factor = min(speed / 2.0, 1.0);
 

@@ -1,3 +1,7 @@
+import { renderUniformsViews } from '../common.js?v=20261109f';
+
+const MAX_SPHERE_INSTANCES = 400000;
+
 export class FluidRenderer {
     constructor(
         device, canvas, presentationFormat,
@@ -13,11 +17,16 @@ export class FluidRenderer {
         this.clearColor = { r: 0.8, g: 0.8, b: 0.8, a: 1.0 }
         this.cachedColorView = null
         this.lastTexture = null
+        this.depthTestTexture = null
+        this.depthWidth = 0
+        this.depthHeight = 0
+        this.instanceStride = null
+        this.particleBudget = MAX_SPHERE_INSTANCES
     }
 
     async initialize() {
-        const sphere = await fetch('render/sphere.wgsl?v=20261030a').then(r => r.text());
-        const wall = await fetch('render/wall.wgsl?v=20260310k').then(r => r.text());
+        const sphere = await fetch('render/sphere.wgsl?v=20261109f').then(r => r.text());
+        const wall = await fetch('render/wall.wgsl?v=20261109f').then(r => r.text());
         const sphereModule = this.device.createShaderModule({ code: sphere })
         const wallModule = this.device.createShaderModule({ code: wall })
 
@@ -47,7 +56,7 @@ export class FluidRenderer {
                 module: sphereModule, 
                 targets: [{ format: this.presentationFormat }]
             }, 
-            primitive: { topology: 'triangle-list' },
+            primitive: { topology: 'triangle-strip' },
             depthStencil: {
                 depthWriteEnabled: true, 
                 depthCompare: 'less',
@@ -71,12 +80,7 @@ export class FluidRenderer {
             }
         })
 
-        const depthTestTexture = this.device.createTexture({
-            size: [this.canvas.width, this.canvas.height, 1],
-            format: 'depth32float',
-            usage: GPUTextureUsage.RENDER_ATTACHMENT,
-        })
-        this.depthTestTextureView = depthTestTexture.createView()
+        this.resize(this.canvas.width, this.canvas.height);
 
         this.sphereBindGroup = this.device.createBindGroup({
             label: 'sphere bind group', 
@@ -97,11 +101,41 @@ export class FluidRenderer {
 
     }
 
+    resize(width, height) {
+        width = Math.max(1, Math.floor(width));
+        height = Math.max(1, Math.floor(height));
+        if (this.depthTestTexture && width === this.depthWidth && height === this.depthHeight) return false;
+
+        this.depthTestTexture?.destroy();
+        this.depthTestTexture = this.device.createTexture({
+            label: 'fluid depth texture',
+            size: [width, height, 1],
+            format: 'depth32float',
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        this.depthTestTextureView = this.depthTestTexture.createView();
+        this.depthWidth = width;
+        this.depthHeight = height;
+        this.cachedColorView = null;
+        this.lastTexture = null;
+        return true;
+    }
+
     setBoundaryVisible(visible) {
         this.boundaryVisible = visible;
     }
 
-    execute(context, commandEncoder, numParticles) {
+    execute(context, commandEncoder, numParticles, timing = null) {
+        // Sample the entire active particle range rather than drawing only the
+        // first bunnies. This bounds rendering work without changing physics.
+        const instanceCount = Math.min(numParticles, this.particleBudget);
+        const instanceStride = instanceCount > 0 ? numParticles / instanceCount : 1;
+        if (instanceStride !== this.instanceStride) {
+            renderUniformsViews.instance_stride[0] = instanceStride;
+            this.device.queue.writeBuffer(this.renderUniformBuffer, 292, renderUniformsViews.instance_stride);
+            this.instanceStride = instanceStride;
+        }
+
         const currentTexture = context.getCurrentTexture();
         
         if (this.lastTexture !== currentTexture) {
@@ -110,6 +144,7 @@ export class FluidRenderer {
         }
 
         const renderPassDescriptor = {
+            ...(timing ? { timestampWrites: timing.render() } : {}),
             colorAttachments: [
                 {
                     view: this.cachedColorView,
@@ -122,7 +157,7 @@ export class FluidRenderer {
                 view: this.depthTestTextureView,
                 depthClearValue: 1.0,
                 depthLoadOp: 'clear',
-                depthStoreOp: 'store',
+                depthStoreOp: 'discard',
             },
         }
 
@@ -136,7 +171,7 @@ export class FluidRenderer {
 
         renderPassEncoder.setBindGroup(0, this.sphereBindGroup);
         renderPassEncoder.setPipeline(this.spherePipeline);
-        renderPassEncoder.draw(6, numParticles);
+        renderPassEncoder.draw(4, instanceCount);
 
         renderPassEncoder.end();
     }
