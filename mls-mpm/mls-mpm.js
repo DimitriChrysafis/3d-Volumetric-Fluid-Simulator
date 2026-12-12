@@ -1,433 +1,504 @@
-import { numParticlesMax, renderUniformsViews } from '../common.js?v=20261109f';
-import { BUNNY_MARGIN, INITIAL_BUNNY_COUNT, createBunnyPositions, getBunnyLayout } from './bunnySeed.js?v=20261109f';
-import { SpawnQueue } from './spawnQueue.js?v=20261109f';
-import { PHYSICS_DT, MAX_PARTICLE_SPEED, MAX_SUBSTEPS } from '../simulationTiming.js?v=20261109f';
-export { PHYSICS_DT, MAX_PARTICLE_SPEED, SIMULATION_RATE } from '../simulationTiming.js?v=20261109f';
+import { numParticlesMax, renderUniformsViews } from '../common.js?v=20261212f';
 
-export const mlsmpmParticleStructSize = 80
+export const mlsmpmParticleStructSize = 36
 
 export class MLSMPMSimulator {
-    constructor (particleBuffer, posvelBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth) 
+    constructor (particleBuffer, posvelBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth)
     {
-        this.max_x_grids = Math.ceil(boxWidth);
-        this.max_y_grids = Math.ceil(boxHeight);
-        this.max_z_grids = Math.ceil(boxDepth);
+        this.boxWidth = Math.trunc(boxWidth);
+        this.boxHeight = Math.trunc(boxHeight);
+        this.boxDepth = Math.trunc(boxDepth);
+        this.blocksX = Math.ceil(this.boxWidth / 8);
+        this.blocksY = Math.ceil(this.boxHeight / 8);
+        this.blocksZ = Math.ceil(this.boxDepth / 8);
+        this.totalBlocks = this.blocksX * this.blocksY * this.blocksZ;
+        this.b6X = Math.ceil(this.boxWidth / 6);
+        this.b6Y = Math.ceil(this.boxHeight / 6);
+        this.b6Z = Math.ceil(this.boxDepth / 6);
+        this.numB6 = this.b6X * this.b6Y * this.b6Z;
+        this.numB6Groups = Math.ceil(this.numB6 / 256);
+        this.max_x_grids = Math.ceil(boxWidth * 1.1);
+        this.max_y_grids = Math.ceil(boxHeight * 1.1);
+        this.max_z_grids = Math.ceil(boxDepth * 1.1);
         this.cellStructSize = 16;
-        this.numParticles = 0
-        this.gridCount = 0
-        this.renderDiameter = renderDiameter
-        this.device = device
-        this.particleBuffer = particleBuffer
-        this.posvelBuffer = posvelBuffer
-        this.boundaryCouplingWidth = 3.0
-        this.pistonPower = 1.0
-        this.initialFluidDepth = Math.min(boxDepth, 100)
-        this.pistonState = new ArrayBuffer(16);
-        this.pistonFloats = new Float32Array(this.pistonState);
-        this.pistonInts = new Uint32Array(this.pistonState);
-        this.boxValues = new Float32Array(3);
-        this.activeBoxSize = [boxWidth, boxHeight, boxDepth];
-        this.elapsedTime = 0;
-        this.pendingBunnies = 0;
-        this.spawnGeneration = 0;
-        this.nextSpawnCheck = 0;
-        this.stepState = new ArrayBuffer(MAX_SUBSTEPS * 32);
-        this.stepFloats = new Float32Array(this.stepState);
-        this.stepInts = new Uint32Array(this.stepState);
+        this.numParticles = 0;
+        this.gridCount = 0;
+        this.renderDiameter = renderDiameter;
+        this.device = device;
+        this.particleBuffer = particleBuffer;
+        this.posvelBuffer = posvelBuffer;
+        this.boundaryCouplingWidth = 3.0;
+        this.pistonPower = 1.0;
+        this.initialFluidDepth = Math.min(boxDepth, 100);
+
+        this.simUniformsBufferData = new ArrayBuffer(32);
+        this.simUniformsFloats = new Float32Array(this.simUniformsBufferData);
+        this.simUniformsUints = new Uint32Array(this.simUniformsBufferData);
+        this.sortParamsData = new Uint32Array(4);
+        this.lastSortedCount = -1;
+        this.lastPistonVelocity = 0;
+        this.needsFullClear = true;
+        this.sortPending = true;
+        this.framesSinceSort = 0;
+        this.sortInterval = 2;
     }
 
     async initialize() {
-        this.device.pushErrorScope("validation");
-        const bunnyResponse = await fetch(new URL('../assets/stanford-bunny-volume.json', import.meta.url));
-        if (!bunnyResponse.ok) {
-            throw new Error(`Could not load the Stanford bunny (${bunnyResponse.status}).`);
-        }
-        this.bunnyVolume = await bunnyResponse.json();
-        const clearGrid = await fetch('mls-mpm/clearGrid.wgsl?v=20261109f').then(r => r.text());
-        const p2g_1 = await fetch('mls-mpm/p2g_1.wgsl?v=20261109f').then(r => r.text());
-        const p2g_2 = await fetch('mls-mpm/p2g_2.wgsl?v=20261109f').then(r => r.text());
-        const updateGrid = await fetch('mls-mpm/updateGrid.wgsl?v=20261109f').then(r => r.text());
-        const g2p = await fetch('mls-mpm/g2p.wgsl?v=20261109f').then(r => r.text());
+        const [sortB6, resetIndirect, clearGrid, p2g_1, p2g_2, updateGrid, g2p] = await Promise.all([
+            fetch('mls-mpm/sortB6.wgsl?v=20261212f').then(r => r.text()),
+            fetch('mls-mpm/resetIndirect.wgsl?v=20261212f').then(r => r.text()),
+            fetch('mls-mpm/clearGrid.wgsl?v=20261212f').then(r => r.text()),
+            fetch('mls-mpm/p2g_1.wgsl?v=20261212f').then(r => r.text()),
+            fetch('mls-mpm/p2g_2.wgsl?v=20261212f').then(r => r.text()),
+            fetch('mls-mpm/updateGrid.wgsl?v=20261212f').then(r => r.text()),
+            fetch('mls-mpm/g2p.wgsl?v=20261212f').then(r => r.text()),
+        ]);
 
-        const clearGridModule = this.device.createShaderModule({ code: clearGrid });
-        const p2g1Module = this.device.createShaderModule({ code: p2g_1 });
-        const p2g2Module = this.device.createShaderModule({ code: p2g_2 });
-        const updateGridModule = this.device.createShaderModule({ code: updateGrid });
-        const g2pModule = this.device.createShaderModule({ code: g2p });
+        const sortB6Module = this.device.createShaderModule({ label: 'sortB6', code: sortB6 });
+        const resetIndirectModule = this.device.createShaderModule({ label: 'resetIndirect', code: resetIndirect });
+        const clearGridModule = this.device.createShaderModule({ label: 'clearGrid', code: clearGrid });
+        const p2g1Module = this.device.createShaderModule({ label: 'p2g_1', code: p2g_1 });
+        const p2g2Module = this.device.createShaderModule({ label: 'p2g_2', code: p2g_2 });
+        const updateGridModule = this.device.createShaderModule({ label: 'updateGrid', code: updateGrid });
+        const g2pModule = this.device.createShaderModule({ label: 'g2p', code: g2p });
 
         const constants = {
-            stiffness: 3., 
-            restDensity: 4., 
-            dynamic_viscosity: 0.1, 
-            dt: PHYSICS_DT,
-            fixed_point_multiplier: 65536,
-        }
+            stiffness: 3.,
+            restDensity: 4.,
+            dynamic_viscosity: 0.1,
+            dt: 0.20,
+            fixed_point_multiplier: 1e7,
+        };
+        const sortConstants = {
+            b6_y: this.b6Y,
+            b6_z: this.b6Z,
+            max_x: this.boxWidth - 1,
+            max_y: this.boxHeight - 1,
+            max_z: this.boxDepth - 1,
+        };
 
+        this.histPipeline = this.device.createComputePipeline({
+            label: 'b6 histogram pipeline',
+            layout: 'auto',
+            compute: { module: sortB6Module, entryPoint: 'histogram', constants: sortConstants },
+        });
+        this.scanBlocksPipeline = this.device.createComputePipeline({
+            label: 'b6 scan blocks pipeline',
+            layout: 'auto',
+            compute: { module: sortB6Module, entryPoint: 'scan_blocks' },
+        });
+        this.scanGroupsPipeline = this.device.createComputePipeline({
+            label: 'b6 scan groups pipeline',
+            layout: 'auto',
+            compute: { module: sortB6Module, entryPoint: 'scan_groups' },
+        });
+        this.finalizeBinsPipeline = this.device.createComputePipeline({
+            label: 'b6 finalize bins pipeline',
+            layout: 'auto',
+            compute: { module: sortB6Module, entryPoint: 'finalize_bins' },
+        });
+        this.scatterPipeline = this.device.createComputePipeline({
+            label: 'b6 scatter pipeline',
+            layout: 'auto',
+            compute: { module: sortB6Module, entryPoint: 'scatter', constants: sortConstants },
+        });
+
+        this.resetIndirectPipeline = this.device.createComputePipeline({
+            label: 'reset indirect pipeline',
+            layout: 'auto',
+            compute: { module: resetIndirectModule },
+        });
         this.clearGridPipeline = this.device.createComputePipeline({
-            label: "clear grid pipeline", 
-            layout: 'auto', 
-            compute: { module: clearGridModule }
-        })
+            label: 'clear grid pipeline',
+            layout: 'auto',
+            compute: {
+                module: clearGridModule,
+                constants: {
+                    box_x: this.boxWidth,
+                    box_y: this.boxHeight,
+                    box_z: this.boxDepth,
+                    blocks_y: this.blocksY,
+                    blocks_z: this.blocksZ,
+                },
+            },
+        });
         this.p2g1Pipeline = this.device.createComputePipeline({
-            label: "p2g 1 pipeline", 
-            layout: 'auto', 
+            label: 'p2g 1 tiled pipeline',
+            layout: 'auto',
             compute: {
-                module: p2g1Module, 
-                constants: { 'fixed_point_multiplier': constants.fixed_point_multiplier }
-            }
-        })
+                module: p2g1Module,
+                constants: {
+                    fixed_point_multiplier: constants.fixed_point_multiplier,
+                    box_x: this.boxWidth,
+                    box_y: this.boxHeight,
+                    box_z: this.boxDepth,
+                    blocks_y: this.blocksY,
+                    blocks_z: this.blocksZ,
+                    total_blocks: this.totalBlocks,
+                    b6_y: this.b6Y,
+                    b6_z: this.b6Z,
+                },
+            },
+        });
         this.p2g2Pipeline = this.device.createComputePipeline({
-            label: "p2g 2 pipeline", 
-            layout: 'auto', 
+            label: 'p2g 2 tiled pipeline',
+            layout: 'auto',
             compute: {
-                module: p2g2Module, 
+                module: p2g2Module,
                 constants: {
-                    'fixed_point_multiplier': constants.fixed_point_multiplier, 
-                    'stiffness': constants.stiffness, 
-                    'rest_density': constants.restDensity, 
-                    'dynamic_viscosity': constants.dynamic_viscosity, 
-                    'dt': constants.dt
-                }
-            }
-        })
+                    fixed_point_multiplier: constants.fixed_point_multiplier,
+                    stiffness: constants.stiffness,
+                    rest_density: constants.restDensity,
+                    dynamic_viscosity: constants.dynamic_viscosity,
+                    dt: constants.dt,
+                    box_x: this.boxWidth,
+                    box_y: this.boxHeight,
+                    box_z: this.boxDepth,
+                    b6_y: this.b6Y,
+                    b6_z: this.b6Z,
+                },
+            },
+        });
         this.updateGridPipeline = this.device.createComputePipeline({
-            label: "update grid pipeline", 
-            layout: 'auto', 
+            label: 'update grid pipeline',
+            layout: 'auto',
             compute: {
-                module: updateGridModule, 
+                module: updateGridModule,
                 constants: {
-                    'fixed_point_multiplier': constants.fixed_point_multiplier, 
-                    'dt': constants.dt,
-                    'max_speed': MAX_PARTICLE_SPEED
-                }
-            }
+                    fixed_point_multiplier: constants.fixed_point_multiplier,
+                    dt: constants.dt,
+                    box_x: this.boxWidth,
+                    box_y: this.boxHeight,
+                    box_z: this.boxDepth,
+                    max_x: Math.ceil(this.boxWidth) - 3,
+                    max_y: Math.ceil(this.boxHeight) - 3,
+                },
+            },
         });
-        const g2pBindings = this.device.createBindGroupLayout({ entries: [
-            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-            { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-            { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-            { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        ] });
-        const g2pLayout = this.device.createPipelineLayout({ bindGroupLayouts: [g2pBindings] });
-        const g2pPipeline = writePositions => this.device.createComputePipeline({
-            label: writePositions ? 'g2p and render positions' : 'g2p intermediate step',
-            layout: g2pLayout,
-            compute: { module: g2pModule, constants: {
-                fixed_point_multiplier: constants.fixed_point_multiplier,
-                dt: constants.dt, max_speed: MAX_PARTICLE_SPEED,
-                write_positions: Number(writePositions),
-            } },
+        this.g2pPipeline = this.device.createComputePipeline({
+            label: 'g2p pipeline',
+            layout: 'auto',
+            compute: {
+                module: g2pModule,
+                constants: {
+                    fixed_point_multiplier: constants.fixed_point_multiplier,
+                    dt: constants.dt,
+                    box_y: this.boxHeight,
+                    box_z: this.boxDepth,
+                },
+            },
         });
-        this.g2pPipeline = g2pPipeline(false);
-        this.g2pOutputPipeline = g2pPipeline(true);
 
         const maxGridCount = this.max_x_grids * this.max_y_grids * this.max_z_grids;
-        const realBoxSizeValues = new ArrayBuffer(12);
-        const initBoxSizeValues = new ArrayBuffer(12);
-        const pistonStateValues = new ArrayBuffer(16);
 
-        const cellBuffer = this.device.createBuffer({ 
-            label: 'cells buffer', 
-            size: this.cellStructSize * maxGridCount,  
+        this.cellBuffer = this.device.createBuffer({
+            label: 'cells buffer',
+            size: this.cellStructSize * maxGridCount,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        })
-        this.realBoxSizeBuffer = this.device.createBuffer({
-            label: 'real box size buffer', 
-            size: realBoxSizeValues.byteLength, 
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        })
-        this.initBoxSizeBuffer = this.device.createBuffer({
-            label: 'init box size buffer', 
-            size: initBoxSizeValues.byteLength, 
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        })
-        this.pistonStateBuffer = this.device.createBuffer({
-            label: 'piston state buffer',
-            size: pistonStateValues.byteLength,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        })
-        this.stepStateBuffer = this.device.createBuffer({
-            label: 'per-step boundary upload',
-            size: this.stepState.byteLength,
-            usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
-        this.device.queue.writeBuffer(this.initBoxSizeBuffer, 0, initBoxSizeValues);
-        this.device.queue.writeBuffer(this.realBoxSizeBuffer, 0, realBoxSizeValues);
-        this.device.queue.writeBuffer(this.pistonStateBuffer, 0, pistonStateValues);
+        this.dirtyBuffer = this.device.createBuffer({
+            label: 'dirty blocks buffer',
+            size: this.totalBlocks * 4,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.activeBlocksBuffer = this.device.createBuffer({
+            label: 'active blocks buffer',
+            size: this.totalBlocks * 4,
+            usage: GPUBufferUsage.STORAGE,
+        });
+        this.indirectArgsBuffer = this.device.createBuffer({
+            label: 'active blocks indirect args',
+            size: 12,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(this.indirectArgsBuffer, 0, new Uint32Array([0, 1, 1]));
 
+        this.posvelScratchBuffer = this.device.createBuffer({
+            label: 'posvel sort scratch',
+            size: 32 * numParticlesMax,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        });
+        this.cScratchBuffer = this.device.createBuffer({
+            label: 'cmat sort scratch',
+            size: mlsmpmParticleStructSize * numParticlesMax,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        });
+        this.b6CountsBuffer = this.device.createBuffer({
+            label: 'b6 counts buffer',
+            size: this.numB6 * 4,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.b6GroupSumsBuffer = this.device.createBuffer({
+            label: 'b6 group sums buffer',
+            size: 256 * 4,
+            usage: GPUBufferUsage.STORAGE,
+        });
+        this.b6BinRangesBuffer = this.device.createBuffer({
+            label: 'b6 bin ranges buffer',
+            size: this.numB6 * 8,
+            usage: GPUBufferUsage.STORAGE,
+        });
+        this.activeB6Buffer = this.device.createBuffer({
+            label: 'active b6 blocks buffer',
+            size: this.numB6 * 4,
+            usage: GPUBufferUsage.STORAGE,
+        });
+        this.b6IndirectBuffer = this.device.createBuffer({
+            label: 'b6 indirect args',
+            size: 12,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(this.b6IndirectBuffer, 0, new Uint32Array([0, 1, 1]));
+
+        this.sortParamsBuffer = this.device.createBuffer({
+            label: 'sort params buffer',
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+
+        this.simUniformsBuffer = this.device.createBuffer({
+            label: 'sim uniforms buffer',
+            size: 32,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+
+        this.histBindGroup = this.device.createBindGroup({
+            layout: this.histPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.posvelBuffer } },
+                { binding: 4, resource: { buffer: this.b6CountsBuffer } },
+                { binding: 9, resource: { buffer: this.sortParamsBuffer } },
+            ],
+        });
+        this.scanBlocksBindGroup = this.device.createBindGroup({
+            layout: this.scanBlocksPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 4, resource: { buffer: this.b6CountsBuffer } },
+                { binding: 5, resource: { buffer: this.b6GroupSumsBuffer } },
+                { binding: 6, resource: { buffer: this.b6BinRangesBuffer } },
+                { binding: 9, resource: { buffer: this.sortParamsBuffer } },
+            ],
+        });
+        this.scanGroupsBindGroup = this.device.createBindGroup({
+            layout: this.scanGroupsPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 5, resource: { buffer: this.b6GroupSumsBuffer } },
+                { binding: 8, resource: { buffer: this.b6IndirectBuffer } },
+                { binding: 9, resource: { buffer: this.sortParamsBuffer } },
+            ],
+        });
+        this.finalizeBinsBindGroup = this.device.createBindGroup({
+            layout: this.finalizeBinsPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 4, resource: { buffer: this.b6CountsBuffer } },
+                { binding: 5, resource: { buffer: this.b6GroupSumsBuffer } },
+                { binding: 6, resource: { buffer: this.b6BinRangesBuffer } },
+                { binding: 7, resource: { buffer: this.activeB6Buffer } },
+                { binding: 8, resource: { buffer: this.b6IndirectBuffer } },
+                { binding: 9, resource: { buffer: this.sortParamsBuffer } },
+            ],
+        });
+        this.scatterBindGroup = this.device.createBindGroup({
+            layout: this.scatterPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.posvelBuffer } },
+                { binding: 1, resource: { buffer: this.particleBuffer } },
+                { binding: 2, resource: { buffer: this.posvelScratchBuffer } },
+                { binding: 3, resource: { buffer: this.cScratchBuffer } },
+                { binding: 4, resource: { buffer: this.b6CountsBuffer } },
+                { binding: 9, resource: { buffer: this.sortParamsBuffer } },
+            ],
+        });
+
+        this.resetIndirectBindGroup = this.device.createBindGroup({
+            layout: this.resetIndirectPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.indirectArgsBuffer } },
+            ],
+        });
         this.clearGridBindGroup = this.device.createBindGroup({
-            layout: this.clearGridPipeline.getBindGroupLayout(0), 
+            layout: this.clearGridPipeline.getBindGroupLayout(0),
             entries: [
-                { binding: 0, resource: { buffer: cellBuffer }},
-                { binding: 1, resource: { buffer: this.realBoxSizeBuffer }},
-                { binding: 2, resource: { buffer: this.initBoxSizeBuffer }}
-            ]
-        })
+                { binding: 0, resource: { buffer: this.cellBuffer } },
+                { binding: 1, resource: { buffer: this.dirtyBuffer } },
+                { binding: 2, resource: { buffer: this.activeBlocksBuffer } },
+            ],
+        });
         this.p2g1BindGroup = this.device.createBindGroup({
-            layout: this.p2g1Pipeline.getBindGroupLayout(0), 
+            layout: this.p2g1Pipeline.getBindGroupLayout(0),
             entries: [
-                { binding: 0, resource: { buffer: this.particleBuffer }}, 
-                { binding: 1, resource: { buffer: cellBuffer }}, 
-                { binding: 2, resource: { buffer: this.initBoxSizeBuffer }},
-                { binding: 3, resource: { buffer: this.pistonStateBuffer }}
-            ]
-        })
+                { binding: 0, resource: { buffer: this.posvelBuffer } },
+                { binding: 1, resource: { buffer: this.cellBuffer } },
+                { binding: 2, resource: { buffer: this.dirtyBuffer } },
+                { binding: 3, resource: { buffer: this.activeBlocksBuffer } },
+                { binding: 4, resource: { buffer: this.indirectArgsBuffer } },
+                { binding: 5, resource: { buffer: this.activeB6Buffer } },
+                { binding: 6, resource: { buffer: this.b6BinRangesBuffer } },
+            ],
+        });
         this.p2g2BindGroup = this.device.createBindGroup({
-            layout: this.p2g2Pipeline.getBindGroupLayout(0), 
+            layout: this.p2g2Pipeline.getBindGroupLayout(0),
             entries: [
-                { binding: 0, resource: { buffer: this.particleBuffer }}, 
-                { binding: 1, resource: { buffer: cellBuffer }}, 
-                { binding: 2, resource: { buffer: this.initBoxSizeBuffer }},
-                { binding: 3, resource: { buffer: this.pistonStateBuffer }}
-            ]
-        })
+                { binding: 0, resource: { buffer: this.posvelBuffer } },
+                { binding: 1, resource: { buffer: this.particleBuffer } },
+                { binding: 2, resource: { buffer: this.cellBuffer } },
+                { binding: 3, resource: { buffer: this.activeB6Buffer } },
+                { binding: 4, resource: { buffer: this.b6BinRangesBuffer } },
+            ],
+        });
         this.updateGridBindGroup = this.device.createBindGroup({
             layout: this.updateGridPipeline.getBindGroupLayout(0),
             entries: [
-                { binding: 0, resource: { buffer: cellBuffer }},
-                { binding: 1, resource: { buffer: this.realBoxSizeBuffer }},
-                { binding: 2, resource: { buffer: this.initBoxSizeBuffer }},
-                { binding: 3, resource: { buffer: this.pistonStateBuffer }}
-            ]
-        })
+                { binding: 0, resource: { buffer: this.cellBuffer } },
+                { binding: 1, resource: { buffer: this.simUniformsBuffer } },
+                { binding: 2, resource: { buffer: this.activeBlocksBuffer } },
+            ],
+        });
         this.g2pBindGroup = this.device.createBindGroup({
             layout: this.g2pPipeline.getBindGroupLayout(0),
             entries: [
-                { binding: 0, resource: { buffer: this.particleBuffer }},
-                { binding: 1, resource: { buffer: cellBuffer }},
-                { binding: 2, resource: { buffer: this.realBoxSizeBuffer }},
-                { binding: 3, resource: { buffer: this.initBoxSizeBuffer }},
-                { binding: 4, resource: { buffer: this.pistonStateBuffer }},
-                { binding: 5, resource: { buffer: this.posvelBuffer }}
-            ]
-        })
-        this.spawnQueue = new SpawnQueue(this.device, this.particleBuffer);
-        await this.spawnQueue.initialize();
-        const spawnShader = await fetch('mls-mpm/spawnBunny.wgsl?v=20261109f').then(r => r.text());
-        this.spawnPipeline = this.device.createComputePipeline({
-            label: 'append cached bunny', layout: 'auto',
-            compute: { module: this.device.createShaderModule({ code: spawnShader }) },
+                { binding: 0, resource: { buffer: this.posvelBuffer } },
+                { binding: 1, resource: { buffer: this.particleBuffer } },
+                { binding: 2, resource: { buffer: this.cellBuffer } },
+                { binding: 3, resource: { buffer: this.simUniformsBuffer } },
+            ],
         });
-        this.bunnySeedBuffer = this.device.createBuffer({
-            label: 'cached bunny seed',
-            size: Math.floor(numParticlesMax / INITIAL_BUNNY_COUNT) * mlsmpmParticleStructSize,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        });
-        this.spawnState = new ArrayBuffer(32);
-        this.spawnFloats = new Float32Array(this.spawnState);
-        this.spawnInts = new Uint32Array(this.spawnState);
-        this.spawnBuffer = this.device.createBuffer({
-            size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-        this.spawnBindGroup = this.device.createBindGroup({
-            layout: this.spawnPipeline.getBindGroupLayout(0),
-            entries: [this.bunnySeedBuffer, this.particleBuffer, this.posvelBuffer, this.spawnBuffer]
-                .map((buffer, binding) => ({ binding, resource: { buffer } })),
-        });
-        const error = await this.device.popErrorScope();
-        if (error) throw new Error(error.message);
     }
 
-    initBunnies(initBoxSize, numParticles) {
-        this.numParticles = Math.max(0, Math.min(numParticlesMax, Math.floor(numParticles)));
-        const { scale, origins, quarterTurn } = getBunnyLayout(this.bunnyVolume, initBoxSize, this.initialFluidDepth);
-        this.bunnyScale = scale;
-        // A size change changes volume, not density. Byte12 was padding.
-        const referenceScale = Math.min(88 / this.bunnyVolume.size[0], 178 / this.bunnyVolume.size[1], 88 / this.bunnyVolume.size[2]) / Math.cbrt(5);
-        this.particleMass = (scale / referenceScale) ** 3 * 400000 / Math.max(1, this.numParticles);
-        this.bunnyQuarterTurn = quarterTurn;
-        this.bunnyParticleCount = Math.floor(this.numParticles / INITIAL_BUNNY_COUNT);
-        this.bunnyDropIndex = 0;
-        this.bunnySeeds = new Map();
-        const stride = mlsmpmParticleStructSize / Float32Array.BYTES_PER_ELEMENT;
-        const particles = new Float32Array(this.numParticles * stride);
-        for (let bunny = 0; bunny < INITIAL_BUNNY_COUNT; bunny++) {
-            const first = Math.floor(bunny * this.numParticles / INITIAL_BUNNY_COUNT);
-            const end = Math.floor((bunny + 1) * this.numParticles / INITIAL_BUNNY_COUNT);
-            particles.set(this.getBunnySeed(end - first), first * stride);
-            for (let i = first; i < end; i++) {
-                for (let axis = 0; axis < 3; axis++) {
-                    particles[i * stride + axis] += origins[bunny][axis];
+    clearCMatRange(offsetBytes, sizeBytes) {
+        if (sizeBytes <= 0) return;
+        const enc = this.device.createCommandEncoder();
+        enc.clearBuffer(this.particleBuffer, offsetBytes, sizeBytes);
+        this.device.queue.submit([enc.finish()]);
+    }
+
+    initDambreak(initBoxSize, numParticles) {
+        const posvelData = new Float32Array(numParticles * 8);
+        const spacing = 0.95;
+        const fluidStartZ = Math.max(3, initBoxSize[2] - this.initialFluidDepth + 3);
+
+        this.numParticles = 0;
+
+        for (let j = 0; j < initBoxSize[1] * 1.6 && this.numParticles < numParticles; j += spacing) {
+            for (let i = 3; i < initBoxSize[0] - 4 && this.numParticles < numParticles; i += spacing) {
+                for (let k = fluidStartZ; k < initBoxSize[2] - 4 && this.numParticles < numParticles; k += spacing) {
+                    const base = this.numParticles * 8;
+                    const jitter = Math.random();
+                    posvelData[base] = i + jitter;
+                    posvelData[base + 1] = j + jitter;
+                    posvelData[base + 2] = k + jitter;
+                    this.numParticles++;
                 }
+                if (this.numParticles >= numParticles) break;
             }
+            if (this.numParticles >= numParticles) break;
         }
-        this.uploadParticleState(particles);
-        // Upload the relative seed once per reset. A drop only uploads its
-        // origin and count, avoiding megabytes of allocations on the UI thread.
-        this.device.queue.writeBuffer(this.bunnySeedBuffer, 0, this.getBunnySeed(this.bunnyParticleCount));
-    }
 
-    getBunnySeed(count) {
-        if (this.bunnySeeds.has(count)) return this.bunnySeeds.get(count);
-        const positions = createBunnyPositions(this.bunnyVolume, count, this.bunnyScale, [0, 0, 0], this.bunnyQuarterTurn);
-        const particles = new Float32Array(count * 20);
-        for (let i = 0; i < count; i++) {
-            particles[i * 20] = positions[i * 3];
-            particles[i * 20 + 1] = positions[i * 3 + 1];
-            particles[i * 20 + 2] = positions[i * 3 + 2];
-            particles[i * 20 + 3] = this.particleMass;
-        }
-        this.bunnySeeds.set(count, particles);
-        return particles;
-    }
-
-    getSpawnCandidates(realBoxSize) {
-        const dimensions = this.bunnyVolume.size;
-        const orientedSize = this.bunnyQuarterTurn ? [dimensions[2], dimensions[1], dimensions[0]] : dimensions;
-        const size = orientedSize.map(length => length * this.bunnyScale);
-        const margin = 2;
-        if (size.some((length, axis) => length > realBoxSize[axis] - 2 * BUNNY_MARGIN)) return { size, origins: [] };
-        const lanes = [0.5, 0.05, 0.95, 0.25, 0.75];
-        const origins = lanes.map((_, i) => {
-            const lane = lanes[(i + this.bunnyDropIndex) % lanes.length];
-            return [
-                margin + lane * (realBoxSize[0] - 2 * margin - size[0]),
-                realBoxSize[1] - BUNNY_MARGIN - size[1],
-                margin + (1 - lane) * (realBoxSize[2] - 2 * margin - size[2]),
-            ];
-        });
-        return { size, origins };
-    }
-
-    addBunny(realBoxSize = this.activeBoxSize) {
-        const count = this.bunnyParticleCount;
-        // Keep each drop complete; don't truncate its ears at the buffer limit.
-        if (!count || this.numParticles + (this.pendingBunnies + 1) * count > numParticlesMax) return false;
-        if (!this.getSpawnCandidates(realBoxSize).origins.length) return false;
-        this.pendingBunnies++;
-        this.nextSpawnCheck = 0;
-        return true;
-    }
-
-    async processPendingSpawns() {
-        if (!this.pendingBunnies || this.spawnQueue.busy || this.elapsedTime < this.nextSpawnCheck) return false;
-        const generation = this.spawnGeneration;
-        const count = this.bunnyParticleCount;
-        const { size, origins } = this.getSpawnCandidates(this.activeBoxSize);
-        const origin = await this.spawnQueue.chooseClearOrigin(origins, size, this.numParticles);
-        // Reset can run while mapAsync is pending. Its new particles must never
-        // receive a drop authorized using the old scene's occupancy.
-        if (generation !== this.spawnGeneration) return false;
-        this.nextSpawnCheck = this.elapsedTime + PHYSICS_DT * 15;
-        if (!origin) return false;
-
-        this.appendBunny(origin, count);
-        this.numParticles += count;
-        this.bunnyDropIndex++;
-        this.pendingBunnies--;
-        return true;
-    }
-
-    appendBunny(origin, count) {
-        this.spawnFloats.set(origin);
-        this.spawnInts[3] = this.numParticles;
-        this.spawnInts[4] = count;
-        this.device.queue.writeBuffer(this.spawnBuffer, 0, this.spawnState);
-        const encoder = this.device.createCommandEncoder({ label: 'append bunny' });
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(this.spawnPipeline);
-        pass.setBindGroup(0, this.spawnBindGroup);
-        pass.dispatchWorkgroups(Math.ceil(count / 64));
-        pass.end();
-        this.device.queue.submit([encoder.finish()]);
-    }
-
-    uploadParticleState(particles, firstParticle = 0) {
-        const particleStride = mlsmpmParticleStructSize / Float32Array.BYTES_PER_ELEMENT;
-        const count = particles.length / particleStride;
-        const posvel = new Float32Array(count * 8);
-        for (let i = 0; i < count; i++) {
-            for (let component = 0; component < 8; component++) {
-                posvel[i * 8 + component] = particles[i * particleStride + component];
-            }
-        }
-        // Both buffers must be populated before the first physics step so the
-        // bunnies and spheres are visible immediately, even while paused.
-        this.device.queue.writeBuffer(this.particleBuffer, firstParticle * mlsmpmParticleStructSize, particles);
-        this.device.queue.writeBuffer(this.posvelBuffer, firstParticle * 32, posvel);
+        this.device.queue.writeBuffer(this.posvelBuffer, 0, posvelData.buffer, 0, this.numParticles * 32);
+        this.clearCMatRange(0, this.numParticles * mlsmpmParticleStructSize);
     }
 
     reset(numParticles, gridBoxSize, seedBoxSize = gridBoxSize) {
-        this.spawnGeneration++;
-        renderUniformsViews.sphere_size.set([this.renderDiameter, this.renderDiameter])
-        this.initBunnies(seedBoxSize, numParticles);
-        this.elapsedTime = 0;
-        this.pendingBunnies = 0;
-        this.nextSpawnCheck = 0;
-        this.activeBoxSize = [...seedBoxSize];
+        renderUniformsViews.sphere_size.set([this.renderDiameter, this.renderDiameter]);
+        this.initDambreak(seedBoxSize, numParticles);
         const maxGridCount = this.max_x_grids * this.max_y_grids * this.max_z_grids;
         this.gridCount = Math.ceil(gridBoxSize[0]) * Math.ceil(gridBoxSize[1]) * Math.ceil(gridBoxSize[2]);
         if (this.gridCount > maxGridCount) {
-            throw new Error("gridCount should be equal to or less than maxGridCount")
+            throw new Error('gridCount should be equal to or less than maxGridCount');
         }
-        const realBoxSizeValues = new ArrayBuffer(12);
-        const realBoxSizeViews = new Float32Array(realBoxSizeValues);
-        const initBoxSizeValues = new ArrayBuffer(12);
-        const initBoxSizeViews = new Float32Array(initBoxSizeValues);
-        initBoxSizeViews.set(gridBoxSize);    
-        realBoxSizeViews.set(seedBoxSize); 
-        this.device.queue.writeBuffer(this.initBoxSizeBuffer, 0, initBoxSizeValues);
-        this.device.queue.writeBuffer(this.realBoxSizeBuffer, 0, realBoxSizeValues);
+        this.simUniformsFloats[0] = seedBoxSize[0];
+        this.simUniformsFloats[1] = seedBoxSize[1];
+        this.simUniformsFloats[2] = seedBoxSize[2];
         this.writePistonState(0);
+        this.needsFullClear = true;
+        this.sortPending = true;
+        this.framesSinceSort = 0;
     }
 
-    execute(commandEncoder, substeps = 2, boundaries = null, timing = null) {
-        if (!Number.isInteger(substeps) || substeps < 1 || substeps > MAX_SUBSTEPS) {
-            throw new Error(`Expected 1–${MAX_SUBSTEPS} fixed physics steps.`);
+    execute(commandEncoder) {
+        if (this.needsFullClear) {
+            commandEncoder.clearBuffer(this.cellBuffer, 0, this.gridCount * this.cellStructSize);
+            commandEncoder.clearBuffer(this.dirtyBuffer);
+            commandEncoder.clearBuffer(this.indirectArgsBuffer, 0, 4);
+            this.needsFullClear = false;
         }
-        if (boundaries) {
-            if (boundaries.length !== substeps) throw new Error('Each physics step needs its own boundary state.');
-            for (let i = 0; i < substeps; i++) {
-                this.stepFloats.set(boundaries[i].size, i * 8);
-                this.stepFloats[i * 8 + 4] = boundaries[i].velocity;
-                this.stepFloats[i * 8 + 5] = this.boundaryCouplingWidth;
-                this.stepInts[i * 8 + 6] = this.numParticles;
-                this.stepFloats[i * 8 + 7] = this.pistonPower;
+
+        const particleGroups = Math.ceil(this.numParticles / 128);
+        if (particleGroups === 0) return;
+
+        if (this.sortPending || this.framesSinceSort >= this.sortInterval) {
+            if (this.numParticles !== this.lastSortedCount) {
+                this.sortParamsData[0] = this.numParticles;
+                this.sortParamsData[1] = this.numB6;
+                this.sortParamsData[2] = this.numB6Groups;
+                this.sortParamsData[3] = 0;
+                this.device.queue.writeBuffer(this.sortParamsBuffer, 0, this.sortParamsData);
+                this.lastSortedCount = this.numParticles;
             }
-            this.device.queue.writeBuffer(this.stepStateBuffer, 0, this.stepState, 0, substeps * 32);
-            this.activeBoxSize = [...boundaries.at(-1).size];
-        } else {
-            this.pistonInts[2] = this.numParticles;
-            this.device.queue.writeBuffer(this.pistonStateBuffer, 0, this.pistonState);
+            commandEncoder.clearBuffer(this.b6CountsBuffer, 0, this.numB6 * 4);
+            const sortPass = commandEncoder.beginComputePass();
+            sortPass.setPipeline(this.histPipeline);
+            sortPass.setBindGroup(0, this.histBindGroup);
+            sortPass.dispatchWorkgroups(particleGroups);
+            sortPass.setPipeline(this.scanBlocksPipeline);
+            sortPass.setBindGroup(0, this.scanBlocksBindGroup);
+            sortPass.dispatchWorkgroups(this.numB6Groups);
+            sortPass.setPipeline(this.scanGroupsPipeline);
+            sortPass.setBindGroup(0, this.scanGroupsBindGroup);
+            sortPass.dispatchWorkgroups(1);
+            sortPass.setPipeline(this.finalizeBinsPipeline);
+            sortPass.setBindGroup(0, this.finalizeBinsBindGroup);
+            sortPass.dispatchWorkgroups(this.numB6Groups);
+            sortPass.setPipeline(this.scatterPipeline);
+            sortPass.setBindGroup(0, this.scatterBindGroup);
+            sortPass.dispatchWorkgroups(particleGroups);
+            sortPass.end();
+
+            commandEncoder.copyBufferToBuffer(this.posvelScratchBuffer, 0, this.posvelBuffer, 0, this.numParticles * 32);
+            commandEncoder.copyBufferToBuffer(this.cScratchBuffer, 0, this.particleBuffer, 0, this.numParticles * mlsmpmParticleStructSize);
+
+            this.sortPending = false;
+            this.framesSinceSort = 0;
         }
-        for (let i = 0; i < substeps; i++) {
-            if (boundaries) {
-                // Queue.writeBuffer inside this loop would make every dispatch
-                // see the final wall. Ordered GPU copies preserve each step.
-                commandEncoder.copyBufferToBuffer(this.stepStateBuffer, i * 32, this.realBoxSizeBuffer, 0, 12);
-                commandEncoder.copyBufferToBuffer(this.stepStateBuffer, i * 32 + 16, this.pistonStateBuffer, 0, 16);
-            }
-            const computePass = commandEncoder.beginComputePass(timing?.compute(i));
+        this.framesSinceSort++;
+
+        const computePass = commandEncoder.beginComputePass();
+        for (let i = 0; i < 2; i++) {
             computePass.setBindGroup(0, this.clearGridBindGroup);
             computePass.setPipeline(this.clearGridPipeline);
-            computePass.dispatchWorkgroups(Math.ceil(this.gridCount / 64))
-            computePass.setBindGroup(0, this.p2g1BindGroup)
-            computePass.setPipeline(this.p2g1Pipeline)
-            computePass.dispatchWorkgroups(Math.ceil(this.numParticles / 64))
-            computePass.setBindGroup(0, this.p2g2BindGroup)
-            computePass.setPipeline(this.p2g2Pipeline)
-            computePass.dispatchWorkgroups(Math.ceil(this.numParticles / 64)) 
-            computePass.setBindGroup(0, this.updateGridBindGroup)
-            computePass.setPipeline(this.updateGridPipeline)
-            computePass.dispatchWorkgroups(Math.ceil(this.gridCount / 64)) 
-            computePass.setBindGroup(0, this.g2pBindGroup)
-            // Only the final substep publishes render positions. Its fused
-            // write avoids scanning every particle again in a copy dispatch.
-            computePass.setPipeline(i === substeps - 1 ? this.g2pOutputPipeline : this.g2pPipeline)
-            computePass.dispatchWorkgroups(Math.ceil(this.numParticles / 64)) 
-            computePass.end()
+            computePass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, 0);
+
+            computePass.setBindGroup(0, this.resetIndirectBindGroup);
+            computePass.setPipeline(this.resetIndirectPipeline);
+            computePass.dispatchWorkgroups(1);
+
+            computePass.setBindGroup(0, this.p2g1BindGroup);
+            computePass.setPipeline(this.p2g1Pipeline);
+            computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
+
+            computePass.setBindGroup(0, this.p2g2BindGroup);
+            computePass.setPipeline(this.p2g2Pipeline);
+            computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
+
+            computePass.setBindGroup(0, this.updateGridBindGroup);
+            computePass.setPipeline(this.updateGridPipeline);
+            computePass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, 0);
+
+            computePass.setBindGroup(0, this.g2pBindGroup);
+            computePass.setPipeline(this.g2pPipeline);
+            computePass.dispatchWorkgroups(particleGroups);
         }
-        this.elapsedTime += PHYSICS_DT * substeps;
+        computePass.end();
     }
 
     writePistonState(pistonVelocity) {
-        this.pistonFloats[0] = Math.max(-MAX_PARTICLE_SPEED, Math.min(MAX_PARTICLE_SPEED, pistonVelocity));
-        this.pistonFloats[1] = this.boundaryCouplingWidth;
-        this.pistonInts[2] = this.numParticles;
-        this.pistonFloats[3] = this.pistonPower;
-        this.device.queue.writeBuffer(this.pistonStateBuffer, 0, this.pistonState);
+        this.lastPistonVelocity = pistonVelocity;
+        this.simUniformsUints[3] = 0;
+        this.simUniformsFloats[4] = pistonVelocity * this.pistonPower;
+        this.simUniformsFloats[5] = this.boundaryCouplingWidth;
+        this.simUniformsUints[6] = this.numParticles;
+        this.simUniformsUints[7] = 0;
+        this.device.queue.writeBuffer(this.simUniformsBuffer, 0, this.simUniformsBufferData);
     }
 
     setInitialFluidDepth(value) {
@@ -443,32 +514,43 @@ export class MLSMPMSimulator {
     }
 
     changeBoxSize(realBoxSize, pistonVelocity = 0) {
-        this.activeBoxSize = [...realBoxSize];
-        this.boxValues.set(realBoxSize);
-        this.device.queue.writeBuffer(this.realBoxSizeBuffer, 0, this.boxValues);
+        this.simUniformsFloats[0] = realBoxSize[0];
+        this.simUniformsFloats[1] = realBoxSize[1];
+        this.simUniformsFloats[2] = realBoxSize[2];
         this.writePistonState(pistonVelocity);
     }
 
-    addSphere(centerX, centerY, centerZ, radius, count) {
-        if (this.numParticles + count + this.pendingBunnies * this.bunnyParticleCount > numParticlesMax) return false;
-        this.spawnGeneration++;
-        const density = 2.68;
-        radius = Math.max(radius, Math.cbrt(count * this.particleMass / (density * 4 / 3 * Math.PI)));
-        const center = [centerX, centerY, centerZ].map((value, axis) =>
-            Math.max(radius + 2, Math.min(this.activeBoxSize[axis] - radius - 2, value)));
-        const data = new Float32Array(count * 20);
-        for (let i = 0; i < count; i++) {
-            const cosTheta = 1 - 2 * Math.random();
-            const phi = Math.random() * 2 * Math.PI;
-            const r = radius * Math.cbrt((i + 0.5) / count);
-            const sinTheta = Math.sqrt(1 - cosTheta * cosTheta);
-            data[i * 20] = center[0] + r * sinTheta * Math.cos(phi);
-            data[i * 20 + 1] = center[1] + r * cosTheta;
-            data[i * 20 + 2] = center[2] + r * sinTheta * Math.sin(phi);
-            data[i * 20 + 3] = this.particleMass;
+    addSphere(centerX, centerY, centerZ, radius, numSphereParticles) {
+        if (this.numParticles + numSphereParticles > numParticlesMax) {
+            return;
         }
-        this.uploadParticleState(data, this.numParticles);
-        this.numParticles += count;
-        return true;
+
+        const posvelData = new Float32Array(numSphereParticles * 8);
+        const spacing = 0.35;
+        let sphereParticleCount = 0;
+
+        for (let x = -radius; x <= radius && sphereParticleCount < numSphereParticles; x += spacing) {
+            for (let y = -radius; y <= radius && sphereParticleCount < numSphereParticles; y += spacing) {
+                for (let z = -radius; z <= radius && sphereParticleCount < numSphereParticles; z += spacing) {
+                    const distance = Math.sqrt(x * x + y * y + z * z);
+                    if (distance <= radius) {
+                        const base = sphereParticleCount * 8;
+                        posvelData[base] = centerX + x;
+                        posvelData[base + 1] = centerY + y;
+                        posvelData[base + 2] = centerZ + z;
+                        sphereParticleCount++;
+                    }
+                }
+            }
+        }
+
+        const posOffset = this.numParticles * 32;
+        const cOffset = this.numParticles * mlsmpmParticleStructSize;
+        this.device.queue.writeBuffer(this.posvelBuffer, posOffset, posvelData.buffer, 0, sphereParticleCount * 32);
+        this.clearCMatRange(cOffset, sphereParticleCount * mlsmpmParticleStructSize);
+
+        this.numParticles += sphereParticleCount;
+        this.sortPending = true;
+        this.writePistonState(this.lastPistonVelocity);
     }
 }
