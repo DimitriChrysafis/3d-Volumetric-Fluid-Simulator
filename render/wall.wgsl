@@ -1,8 +1,10 @@
 struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) world_position: vec3f,
-    @location(1) world_normal: vec3f,
-    @location(2) part_kind: f32,
+    @location(1) @interpolate(flat) world_normal: vec3f,
+    @location(2) @interpolate(flat) part_kind: f32,
+    @location(3) @interpolate(flat) base_light: f32,
+    @location(4) @interpolate(flat) edge_glint: f32,
 }
 
 struct RenderUniforms {
@@ -130,22 +132,26 @@ fn actuator_piece(actuator_index: u32, piece_type: u32, wall_front: f32) -> Piec
     }
     if (piece_type == 2u) {
         return Piece(
-            vec3f(lane_x - 0.28, center_y - 0.38, rod_start),
-            vec3f(lane_x + 0.28, center_y + 0.38, guide_end),
+            vec3f(lane_x - 0.28, center_y - 0.38, min(rod_start, guide_end)),
+            vec3f(lane_x + 0.28, center_y + 0.38, max(rod_start, guide_end)),
             KIND_ROD
         );
     }
     if (piece_type == 3u) {
+        let z0 = rod_start + 0.6;
+        let z1 = guide_end + 1.2;
         return Piece(
-            vec3f(lane_x - 0.10, center_y + 1.16, rod_start + 0.6),
-            vec3f(lane_x + 0.10, center_y + 1.42, guide_end + 1.2),
+            vec3f(lane_x - 0.10, center_y + 1.16, min(z0, z1)),
+            vec3f(lane_x + 0.10, center_y + 1.42, max(z0, z1)),
             KIND_ROD
         );
     }
     if (piece_type == 4u) {
+        let z0 = rod_start + 0.6;
+        let z1 = guide_end + 1.2;
         return Piece(
-            vec3f(lane_x - 0.10, center_y - 1.42, rod_start + 0.6),
-            vec3f(lane_x + 0.10, center_y - 1.16, guide_end + 1.2),
+            vec3f(lane_x - 0.10, center_y - 1.42, min(z0, z1)),
+            vec3f(lane_x + 0.10, center_y - 1.16, max(z0, z1)),
             KIND_ROD
         );
     }
@@ -185,9 +191,11 @@ fn actuator_piece(actuator_index: u32, piece_type: u32, wall_front: f32) -> Piec
         );
     }
     if (piece_type == 10u) {
+        let x0 = lane_x + side * 2.7;
+        let x1 = lane_x + side * 5.1;
         return Piece(
-            vec3f(lane_x + side * 2.7, center_y - 2.45, machine_z - 1.0),
-            vec3f(lane_x + side * 5.1, center_y + 2.45, machine_z + 9.8),
+            vec3f(min(x0, x1), center_y - 2.45, machine_z - 1.0),
+            vec3f(max(x0, x1), center_y + 2.45, machine_z + 9.8),
             KIND_BRACE
         );
     }
@@ -251,14 +259,14 @@ fn face_position(piece: Piece, face: u32, uv: vec2f) -> vec3f {
             return vec3f(
                 min_corner.x + (max_corner.x - min_corner.x) * uv.x,
                 max_corner.y,
-                min_corner.z + (max_corner.z - min_corner.z) * uv.y
+                max_corner.z - (max_corner.z - min_corner.z) * uv.y
             );
         }
         case 3u: {
             return vec3f(
                 min_corner.x + (max_corner.x - min_corner.x) * uv.x,
                 min_corner.y,
-                max_corner.z - (max_corner.z - min_corner.z) * uv.y
+                min_corner.z + (max_corner.z - min_corner.z) * uv.y
             );
         }
         case 4u: {
@@ -349,14 +357,7 @@ fn wall_surface_color(world_position: vec3f, normal: vec3f) -> vec3f {
     return concrete_color(world_position);
 }
 
-fn metal_color(world_position: vec3f, normal: vec3f, kind: f32) -> vec3f {
-    let drive = piston_drive();
-    let heat = mix(vec3f(0.20, 0.78, 0.98), vec3f(1.0, 0.44, 0.10), drive);
-    let brushed = 0.5 + 0.5 * sin(world_position.z * 0.52 + world_position.y * 0.18 + world_position.x * 0.10);
-    let seams = seam_line(world_position.z + world_position.x * 0.3, 10.0, 0.07);
-    let bolts = rivet_mask(fract(vec2f(world_position.y, world_position.z) * 0.06));
-    let edge_glint = pow(max(0.0, dot(normal, vec3f(0.0, 0.0, 1.0))), 8.0);
-
+fn metal_color(world_position: vec3f, edge_glint: f32, kind: f32) -> vec3f {
     if (kind == KIND_FRAME) {
         let base = concrete_color(world_position);
         return base * 0.88 + vec3f(0.02) * edge_glint;
@@ -365,6 +366,11 @@ fn metal_color(world_position: vec3f, normal: vec3f, kind: f32) -> vec3f {
         let base = concrete_color(world_position + vec3f(0.0, 7.0, 0.0));
         return base * 1.02 + vec3f(0.03) * edge_glint;
     }
+
+    let drive = piston_drive();
+    let heat = mix(vec3f(0.20, 0.78, 0.98), vec3f(1.0, 0.44, 0.10), drive);
+    let brushed = 0.5 + 0.5 * sin(world_position.z * 0.52 + world_position.y * 0.18 + world_position.x * 0.10);
+
     if (kind == KIND_PLATE) {
         return mix(vec3f(0.24, 0.23, 0.21), heat, 0.10)
             + vec3f(0.03, 0.03, 0.03) * brushed
@@ -376,6 +382,7 @@ fn metal_color(world_position: vec3f, normal: vec3f, kind: f32) -> vec3f {
             + vec3f(0.11) * edge_glint;
     }
     if (kind == KIND_BODY) {
+        let seams = seam_line(world_position.z + world_position.x * 0.3, 10.0, 0.07);
         let base = mix(vec3f(0.08, 0.09, 0.10), vec3f(0.16, 0.14, 0.12), drive);
         return base
             + vec3f(0.05, 0.05, 0.06) * brushed
@@ -394,6 +401,8 @@ fn metal_color(world_position: vec3f, normal: vec3f, kind: f32) -> vec3f {
             + vec3f(0.04) * edge_glint;
     }
     if (kind == KIND_BRACE) {
+        let seams = seam_line(world_position.z + world_position.x * 0.3, 10.0, 0.07);
+        let bolts = rivet_mask(fract(vec2f(world_position.y, world_position.z) * 0.06));
         return vec3f(0.12, 0.13, 0.15)
             + vec3f(0.05, 0.05, 0.06) * brushed
             - vec3f(0.04) * seams
@@ -406,6 +415,10 @@ fn metal_color(world_position: vec3f, normal: vec3f, kind: f32) -> vec3f {
         + vec3f(0.06, 0.07, 0.08) * brushed
         + vec3f(0.06) * edge_glint;
 }
+
+const WALL_LIGHT_A = vec3f(0.46009567, 0.82017054, 0.34007071);
+const WALL_LIGHT_B = vec3f(-0.55941779, 0.21977127, 0.79916827);
+const WALL_LIGHT_C = vec3f(-0.16675684, -0.95885183, 0.22929065);
 
 @vertex
 fn vs(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
@@ -421,41 +434,43 @@ fn vs(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let view_position = uniforms.view_matrix * vec4f(shifted_world_position, 1.0);
     let clip_position = uniforms.projection_matrix * view_position;
 
-    return VertexOutput(clip_position, shifted_world_position, world_normal, piece.kind);
+    let base_light = 0.30
+        + max(0.0, dot(world_normal, WALL_LIGHT_A)) * 0.92
+        + max(0.0, dot(world_normal, WALL_LIGHT_B)) * 0.34
+        + max(0.0, dot(world_normal, WALL_LIGHT_C)) * 0.14;
+    let edge_glint = select(0.0, 1.0, face == 4u);
+
+    return VertexOutput(clip_position, shifted_world_position, world_normal, piece.kind, base_light, edge_glint);
 }
 
 @fragment
 fn fs(input: VertexOutput) -> @location(0) vec4f {
-    let normal = normalize(input.world_normal);
-    let light_a = normalize(vec3f(0.46, 0.82, 0.34));
-    let light_b = normalize(vec3f(-0.56, 0.22, 0.80));
-    let light_c = normalize(vec3f(-0.16, -0.92, 0.22));
-    let ambient = 0.30;
-    let diffuse =
-        max(0.0, dot(normal, light_a)) * 0.92 +
-        max(0.0, dot(normal, light_b)) * 0.34 +
-        max(0.0, dot(normal, light_c)) * 0.14;
-
+    let normal = input.world_normal;
     let camera_position = uniforms.inv_view_matrix[3].xyz;
     let view_dir = normalize(camera_position - input.world_position);
-    let half_a = normalize(light_a + view_dir);
-    let half_b = normalize(light_b + view_dir);
-    let fresnel = pow(1.0 - max(0.0, dot(normal, view_dir)), 4.0);
+    let half_a = normalize(WALL_LIGHT_A + view_dir);
+    let half_b = normalize(WALL_LIGHT_B + view_dir);
+    let f1 = 1.0 - max(0.0, dot(normal, view_dir));
+    let f2 = f1 * f1;
+    let fresnel = f2 * f2;
+
+    let nda = max(0.0, dot(normal, half_a));
+    let ndb = max(0.0, dot(normal, half_b));
+    let a2 = nda * nda; let a4 = a2 * a2; let a8 = a4 * a4; let a16 = a8 * a8;
+    let b2 = ndb * ndb; let b4 = b2 * b2; let b8 = b4 * b4; let b16 = b8 * b8;
 
     var color = vec3f(0.5);
     var specular = 0.0;
     if (input.part_kind == KIND_WALL) {
         color = wall_surface_color(input.world_position, normal);
-        specular =
-            pow(max(0.0, dot(normal, half_a)), 20.0) * 0.05 +
-            pow(max(0.0, dot(normal, half_b)), 24.0) * 0.03;
+        specular = (a16 * a4) * 0.05 + (b16 * b8) * 0.03;
     } else {
-        color = metal_color(input.world_position, normal, input.part_kind);
-        specular =
-            pow(max(0.0, dot(normal, half_a)), 34.0) * 0.18 +
-            pow(max(0.0, dot(normal, half_b)), 44.0) * 0.12;
+        color = metal_color(input.world_position, input.edge_glint, input.part_kind);
+        let a32 = a16 * a16;
+        let b32 = b16 * b16;
+        specular = (a32 * a2) * 0.18 + (b32 * b8 * b4) * 0.12;
     }
 
-    let shaded = color * (ambient + diffuse) + vec3f(specular + fresnel * 0.06);
+    let shaded = color * input.base_light + vec3f(specular + fresnel * 0.06);
     return vec4f(shaded, 1.0);
 }

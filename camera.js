@@ -1,5 +1,5 @@
 import { mat4, vec3 } from 'https://unpkg.com/wgpu-matrix@3.4.0/dist/3.x/wgpu-matrix.module.js'
-import { renderUniformsValues, renderUniformsViews } from './common.js?v=20261109f'
+import { renderUniformsValues, renderUniformsViews } from './common.js?v=20261212f'
 
 export class Camera {
     constructor (canvasElement) {
@@ -31,6 +31,18 @@ export class Camera {
         this.moveSpeed = 80.0
         this.fastMoveSpeed = 320.0
         this.dirty = true
+        this._mat = new Float32Array(16)
+        this._view = new Float32Array(16)
+        this._invView = new Float32Array(16)
+        this._pos4 = new Float32Array(4)
+        this._target3 = new Float32Array(3)
+        this._move3 = new Float32Array(3)
+        this._step3 = new Float32Array(3)
+        this._right3 = new Float32Array(3)
+        this._up3 = new Float32Array(3)
+        this._home4 = [0, 0, 0, 1]
+        this._worldUp = [0, 1, 0]
+        this._distVec = [0, 0, 0]
 
         this.keys = {
             forward: false,
@@ -99,7 +111,7 @@ export class Camera {
             }
         });
 
-        document.addEventListener("mouseup", (event) => {
+        canvasElement.addEventListener("mouseup", (event) => {
             this.isDragging = false;
             if (this.mode === 'coolcal' && document.pointerLockElement === canvasElement) {
                 document.exitPointerLock();
@@ -113,7 +125,7 @@ export class Camera {
         document.addEventListener("keydown", (event) => {
             if (this.mode !== 'coolcal') return;
 
-            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyE', 'ShiftLeft', 'KeyC', 'ControlLeft'].includes(event.code)) {
+            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'Space', 'ShiftLeft', 'KeyC', 'ControlLeft'].includes(event.code)) {
                 event.preventDefault();
             }
 
@@ -134,7 +146,7 @@ export class Camera {
                 case 'KeyD':
                     this.keys.left = true;
                     break;
-                case 'KeyE':
+                case 'Space':
                     this.keys.up = true;
                     break;
                 case 'ShiftLeft':
@@ -165,7 +177,7 @@ export class Camera {
                 case 'KeyD':
                     this.keys.left = false;
                     break;
-                case 'KeyE':
+                case 'Space':
                     this.keys.up = false;
                     break;
                 case 'ShiftLeft':
@@ -212,60 +224,75 @@ export class Camera {
         this.pitch = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, this.pitch));
         this.updateVectors();
 
-        this.resize(canvasElement);
+        const aspect = canvasElement.clientWidth / canvasElement.clientHeight;
+        const projection = mat4.perspective(fov, aspect, 0.1, 50000);
+        renderUniformsViews.projection_matrix.set(projection);
+        renderUniformsViews.inv_projection_matrix.set(mat4.inverse(projection));
         this.recalculateView();
     }
 
-    resize(canvasElement) {
-        const aspect = Math.max(1, canvasElement.clientWidth) / Math.max(1, canvasElement.clientHeight);
-        const projection = mat4.perspective(this.fov, aspect, 0.1, 50000);
-        renderUniformsViews.projection_matrix.set(projection);
-        renderUniformsViews.inv_projection_matrix.set(mat4.inverse(projection));
-        this.dirty = true;
-    }
-
     updateVectors() {
-        this.forward = [
-            Math.cos(this.pitch) * Math.sin(this.yaw),
-            Math.sin(this.pitch),
-            Math.cos(this.pitch) * Math.cos(this.yaw)
-        ]
+        this.forward[0] = Math.cos(this.pitch) * Math.sin(this.yaw)
+        this.forward[1] = Math.sin(this.pitch)
+        this.forward[2] = Math.cos(this.pitch) * Math.cos(this.yaw)
 
-        this.right = vec3.normalize(vec3.cross([0, 1, 0], this.forward))
+        vec3.cross(this._worldUp, this.forward, this._right3)
+        vec3.normalize(this._right3, this._right3)
+        this.right[0] = this._right3[0]
+        this.right[1] = this._right3[1]
+        this.right[2] = this._right3[2]
 
-        this.up = vec3.normalize(vec3.cross(this.forward, this.right))
+        vec3.cross(this.forward, this.right, this._up3)
+        vec3.normalize(this._up3, this._up3)
+        this.up[0] = this._up3[0]
+        this.up[1] = this._up3[1]
+        this.up[2] = this._up3[2]
     }
 
     update(deltaTime) {
         if (this.mode !== 'coolcal') return;
 
+        if (!this.keys.forward && !this.keys.backward && !this.keys.right && !this.keys.left && !this.keys.up && !this.keys.down) {
+            return;
+        }
+
         const currentSpeed = this.keys.fast ? this.fastMoveSpeed : this.moveSpeed
         const moveDistance = currentSpeed * deltaTime
 
-        let moveDirection = [0, 0, 0]
+        const move = this._move3
+        move[0] = 0; move[1] = 0; move[2] = 0
 
         if (this.keys.forward) {
-            moveDirection = vec3.add(moveDirection, vec3.scale(this.forward, moveDistance))
+            vec3.scale(this.forward, moveDistance, this._step3)
+            vec3.add(move, this._step3, move)
         }
         if (this.keys.backward) {
-            moveDirection = vec3.add(moveDirection, vec3.scale(this.forward, -moveDistance))
+            vec3.scale(this.forward, -moveDistance, this._step3)
+            vec3.add(move, this._step3, move)
         }
         if (this.keys.right) {
-            moveDirection = vec3.add(moveDirection, vec3.scale(this.right, moveDistance))
+            vec3.scale(this.right, moveDistance, this._step3)
+            vec3.add(move, this._step3, move)
         }
         if (this.keys.left) {
-            moveDirection = vec3.add(moveDirection, vec3.scale(this.right, -moveDistance))
+            vec3.scale(this.right, -moveDistance, this._step3)
+            vec3.add(move, this._step3, move)
         }
         if (this.keys.up) {
-            moveDirection = vec3.add(moveDirection, vec3.scale([0, 1, 0], moveDistance))
+            vec3.scale(this._worldUp, moveDistance, this._step3)
+            vec3.add(move, this._step3, move)
         }
         if (this.keys.down) {
-            moveDirection = vec3.add(moveDirection, vec3.scale([0, 1, 0], -moveDistance))
+            vec3.scale(this._worldUp, -moveDistance, this._step3)
+            vec3.add(move, this._step3, move)
         }
 
-        this.position = vec3.add(this.position, moveDirection)
+        vec3.add(this.position, move, this._target3)
+        this.position[0] = this._target3[0]
+        this.position[1] = this._target3[1]
+        this.position[2] = this._target3[2]
 
-        if (vec3.length(moveDirection) > 0) {
+        if (vec3.length(move) > 0) {
             this.recalculateView()
         }
     }
@@ -277,33 +304,37 @@ export class Camera {
     }
 
     recalculateView() {
-        let view;
-
         if (this.mode === 'orbit') {
-            var mat = mat4.identity();
+            const mat = mat4.identity(this._mat);
             mat4.translate(mat, this.target, mat);
             mat4.rotateY(mat, this.currentXtheta, mat);
             mat4.rotateX(mat, this.currentYtheta, mat);
-            mat4.translate(mat, [0, 0, this.currentDistance], mat);
-            var position = mat4.multiply(mat, [0, 0, 0, 1]);
-            this.position = [position[0], position[1], position[2]];
+            this._distVec[2] = this.currentDistance;
+            mat4.translate(mat, this._distVec, mat);
+            mat4.multiply(mat, this._home4, this._pos4);
+            this.position[0] = this._pos4[0];
+            this.position[1] = this._pos4[1];
+            this.position[2] = this._pos4[2];
 
-            view = mat4.lookAt(
-                [position[0], position[1], position[2]],
+            mat4.lookAt(
+                this.position,
                 this.target,
-                [0, 1, 0],
+                this._worldUp,
+                this._view,
             );
         } else {
-            const target = vec3.add(this.position, this.forward);
-            view = mat4.lookAt(
+            vec3.add(this.position, this.forward, this._target3);
+            mat4.lookAt(
                 this.position,
-                target,
-                this.up
+                this._target3,
+                this.up,
+                this._view,
             );
         }
 
-        renderUniformsViews.view_matrix.set(view);
-        renderUniformsViews.inv_view_matrix.set(mat4.inverse(view));
+        renderUniformsViews.view_matrix.set(this._view);
+        mat4.inverse(this._view, this._invView);
+        renderUniformsViews.inv_view_matrix.set(this._invView);
         this.dirty = true;
     }
 }
