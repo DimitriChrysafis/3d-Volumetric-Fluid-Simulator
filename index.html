@@ -1,61 +1,80 @@
 <!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WebGPU-Ocean-JS</title>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>River Rapids</title>
     <style>
-      body, html {
-        height: 100%;
-        width: 100%;
-        margin: 0;
-        display: flex;
-        justify-content: center;
-        align-items: center;
-      }
-      
-      canvas {
-        width: 100%;
-        height: 100%;
-      }
-
-      #debug-info {
-        position: fixed; 
-      }
-
-      #particle-counter {
-        position: fixed;
-        left: 10px;
-        bottom: 10px;
-        padding: 5px 9px;
-        border-radius: 4px;
-        background: rgba(0, 0, 0, 0.72);
-        color: #f0f0f0;
-        font: 600 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
-        contain: layout style;
-        pointer-events: none;
-        z-index: 100;
-      }
-
-      #particle-counter:empty {
-        display: none;
-      }
-
-      * {
-        user-select: none; 
-      }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #e3eaf1;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            user-select: none;
+        }
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: grab;
+        }
+        canvas.dragging-cam, canvas.dragging-ob {
+            cursor: grabbing;
+        }
+        canvas.hover-ob {
+            cursor: pointer;
+        }
+        #error-message {
+            display: none;
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(15, 20, 28, 0.92);
+            color: #ff6b6b;
+            padding: 20px 26px;
+            border-radius: 12px;
+            max-width: 520px;
+            z-index: 200;
+            box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+        }
+        .hud-pill {
+            position: fixed;
+            left: 10px;
+            padding: 5px 10px;
+            border-radius: 7px;
+            background: rgba(14, 22, 32, 0.76);
+            color: #eef5fb;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 11.5px;
+            font-weight: 600;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            pointer-events: none;
+            z-index: 100;
+        }
+        #fps-badge {
+            top: 10px;
+            color: #6ee7b7;
+        }
+        #particle-counter {
+            top: 42px;
+        }
+        .dg.ac {
+            z-index: 150 !important;
+        }
     </style>
-  </head>
-  <body>
-    <div id="debug-info">
-      <span id="error-reason"></span>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/dat-gui/0.7.9/dat.gui.min.js"></script>
+</head>
+<body>
+    <div id="error-message">
+        <strong>WebGPU Error</strong>
+        <p id="error-reason"></p>
     </div>
-    <div id="particle-counter"></div>
+    <div id="fps-badge" class="hud-pill">-- FPS</div>
+    <div id="particle-counter" class="hud-pill"></div>
     <canvas id="fluidCanvas"></canvas>
-    <script src="https://unpkg.com/stats.js@0.17.0/build/stats.min.js"></script>
-    <script src="https://unpkg.com/dat.gui@0.7.9/build/dat.gui.min.js"></script>
-    <script type="module" src="main.js?v=20261212f"></script>
-  </body>
+    <script type="module" src="main.js?v=20261212zh"></script>
+</body>
 </html>
