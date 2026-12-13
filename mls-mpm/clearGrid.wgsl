@@ -1,8 +1,8 @@
-override box_x: u32 = 100u;
-override box_y: u32 = 190u;
-override box_z: u32 = 220u;
-override blocks_y: u32 = 24u;
-override blocks_z: u32 = 28u;
+override box_x: u32 = 192u;
+override box_y: u32 = 112u;
+override box_z: u32 = 340u;
+override blocks_y: u32 = 14u;
+override blocks_z: u32 = 43u;
 
 @group(0) @binding(0) var<storage, read_write> cells: array<vec4i>;
 @group(0) @binding(1) var<storage, read_write> dirty: array<atomic<u32>>;
@@ -23,14 +23,16 @@ fn clearGrid(
         atomicStore(&dirty[block_idx], 0u);
     }
 
-    let x = bx * 8u + local_id.x;
+    // Coalesced mapping: warp-contiguous local_id.x -> contiguous z axis!
+    let z = bz * 8u + local_id.x;
     let y = by * 8u + local_id.y;
-    let z0 = bz * 8u + local_id.z;
-    let z1 = z0 + 4u;
+    let x0 = bx * 8u + local_id.z;
+    let x1 = x0 + 4u;
 
-    if (x < box_x && y < box_y) {
-        let row = (x * box_y + y) * box_z;
-        if (z0 < box_z) { cells[row + z0] = vec4i(0); }
-        if (z1 < box_z) { cells[row + z1] = vec4i(0); }
+    if (y < box_y && z < box_z) {
+        let yz = y * box_z + z;
+        let stride_x = box_y * box_z;
+        if (x0 < box_x) { cells[x0 * stride_x + yz] = vec4i(0); }
+        if (x1 < box_x) { cells[x1 * stride_x + yz] = vec4i(0); }
     }
 }
