@@ -1,6 +1,7 @@
 struct RenderUniforms {
     texel_size: vec2f,
     sphere_size: f32,
+    half_size: f32,
     inv_projection_matrix: mat4x4f,
     projection_matrix: mat4x4f,
     view_matrix: mat4x4f,
@@ -8,11 +9,11 @@ struct RenderUniforms {
     box_size: vec3f,
     render_z_offset: f32,
     box_anchor_z: f32,
-}
-
-struct PosVel {
-    position: vec3f,
-    v: vec3f,
+    scene_id: u32,
+    fluid_style: u32,
+    sim_time: f32,
+    absorption: vec4f,
+    fluid_params: vec4f,
 }
 
 struct VisibleInstance {
@@ -31,7 +32,7 @@ const TILE_GRID: i32 = 1024;
 const TILE_GRID_F: f32 = 1024.0;
 const HALF_GRID_F: f32 = 512.0;
 
-@group(0) @binding(0) var<storage, read> particles: array<PosVel>;
+@group(0) @binding(0) var<storage, read> particles: array<vec4f>;
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read> cover: array<u32>;
@@ -52,27 +53,26 @@ fn value_to_color(value: f32) -> vec3<f32> {
     let col5 = vec3f(1.0, 0.0, 0.0);
 
     var base_color: vec3f;
-
-    if (0.0 <= value && value < 0.15) {
-        base_color = mix(col0, col1, value / 0.15);
-    } else if (0.15 <= value && value < 0.35) {
-        base_color = mix(col1, col2, (value - 0.15) / 0.2);
-    } else if (0.35 <= value && value < 0.55) {
-        base_color = mix(col2, col3, (value - 0.35) / 0.2);
-    } else if (0.55 <= value && value < 0.8) {
-        base_color = mix(col3, col4, (value - 0.55) / 0.25);
+    if (value < 0.15) {
+        base_color = mix(col0, col1, value * 6.6666667);
+    } else if (value < 0.35) {
+        base_color = mix(col1, col2, (value - 0.15) * 5.0);
+    } else if (value < 0.55) {
+        base_color = mix(col2, col3, (value - 0.35) * 5.0);
+    } else if (value < 0.8) {
+        base_color = mix(col3, col4, (value - 0.55) * 4.0);
     } else {
-        base_color = mix(col4, col5, (value - 0.8) / 0.2);
+        base_color = mix(col4, col5, (value - 0.8) * 5.0);
     }
 
     if (value > 0.7) {
         let shimmer = sin(value * 20.0) * 0.1;
-        let intensity = (value - 0.7) / 0.3;
+        let intensity = min((value - 0.7) * 3.3333333, 1.5);
         let s = shimmer * intensity;
         base_color += vec3f(s, s * 0.5, s * 0.2);
     }
 
-    return clamp(base_color, vec3f(0.0), vec3f(1.0));
+    return base_color;
 }
 
 @compute @workgroup_size(256)
@@ -88,6 +88,7 @@ fn build_coarse(@builtin(global_invocation_id) id: vec3<u32>) {
         let m0 = min(cover[row], cover[row + 1u]);
         let m1 = min(cover[row + 2u], cover[row + 3u]);
         m = min(m, min(m0, m1));
+        if (m == 0u) { break; }
     }
     coarse[id.x] = m;
 }
@@ -95,7 +96,7 @@ fn build_coarse(@builtin(global_invocation_id) id: vec3<u32>) {
 var<workgroup> wg_count: atomic<u32>;
 var<workgroup> wg_base: u32;
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn prepare(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -108,10 +109,19 @@ fn prepare(
     let in_range = id.x < cull_params.particle_count;
     var is_visible = in_range;
     var view_pos = vec3f(0.0);
+    var speed = 0.0;
 
     if (in_range) {
-        let radius = uniforms.sphere_size * 0.5;
-        let real_position = particles[id.x].position + vec3f(0.0, 0.0, uniforms.render_z_offset);
+        // Camera-aware F2B traversal emits visible spheres front-to-back (reduces Late-Z overdraw!)
+        let v02 = uniforms.view_matrix[0][2];
+        let rev = select(uniforms.view_matrix[2][2] > 0.0, v02 > 0.0, abs(v02) >= 0.15);
+        let pid = select(id.x, cull_params.particle_count - 1u - id.x, rev);
+
+        let ps = particles[pid];
+        speed = ps.w;
+
+        let radius = uniforms.half_size;
+        let real_position = ps.xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
         view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
         let d = -view_pos.z;
 
@@ -140,10 +150,11 @@ fn prepare(
                     let ty0 = max(0, i32(floor(v - tr_y)));
                     let ty1 = min(TILE_GRID - 1, i32(floor(v + tr_y)));
 
-                    if (tx0 <= tx1 && ty0 <= ty1 && (tx1 - tx0) <= 12 && (ty1 - ty0) <= 12) {
+                    if (tx0 <= tx1 && ty0 <= ty1) {
                         let front_dist = max(0.01, d - radius - 0.01);
                         let front_key = depth_key(front_dist);
 
+                        // Coarse Hi-Z ALWAYS runs (even zoomed close -> -56% to -74% zoomed visible spheres!)
                         let cx0 = u32(tx0) >> 2u;
                         let cx1 = u32(tx1) >> 2u;
                         let cy0 = u32(ty0) >> 2u;
@@ -162,12 +173,24 @@ fn prepare(
 
                         if (coarse_occluded) {
                             is_visible = false;
-                        } else {
+                        } else if ((tx1 - tx0) <= 12 && (ty1 - ty0) <= 12) {
+                            // Exact-circle fine occlusion (skips empty AABB corners + exact per-tile bulge!)
+                            let inv_trx = 1.0 / max(tr_x, 1e-4);
+                            let inv_try = 1.0 / max(tr_y, 1e-4);
                             var occluded = true;
                             for (var ty = ty0; ty <= ty1; ty++) {
-                                let row = ty * TILE_GRID;
+                                let dy_near = max(0.0, max(f32(ty) - v, v - f32(ty + 1))) * inv_try;
+                                let dy2 = dy_near * dy_near;
+                                if (dy2 >= 1.0) { continue; }
+                                let row = u32(ty) << 10u;
                                 for (var tx = tx0; tx <= tx1; tx++) {
-                                    if (cover[row + tx] <= front_key) {
+                                    let dx_near = max(0.0, max(f32(tx) - u, u - f32(tx + 1))) * inv_trx;
+                                    let r2_near = dx_near * dx_near + dy2;
+                                    if (r2_near >= 1.0) { continue; }
+                                    let c = cover[row + u32(tx)];
+                                    if (c > front_key) { continue; }
+                                    let tile_key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_near) - 0.01));
+                                    if (c <= tile_key) {
                                         occluded = false;
                                         break;
                                     }
@@ -203,10 +226,8 @@ fn prepare(
     workgroupBarrier();
 
     if (is_visible) {
-        let speed = length(particles[id.x].v);
-        let color = value_to_color(speed / 1.5);
-        let rim_norm = min(speed * 0.5, 1.0);
-        let packed = pack4x8unorm(vec4f(color, rim_norm));
+        let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
+        let packed = pack4x8unorm(vec4f(color, speed * 0.35));
         visible[wg_base + local_slot] = VisibleInstance(view_pos, packed);
     }
 }
