@@ -164,15 +164,17 @@ fn updateGrid(
 
     // Cooperative spatial culling of live baby ducks against this 8x8x8 block (97%+ blocks have 0 ducks!)
     let dcount = dparams.duck_count;
-    for (var j = 1u + lid; j < dcount; j += 256u) {
-        let dk = ducks[j];
-        if (dk.scale > 0.0) {
-            let diff = dk.pos - wg_center;
-            let rad = 6.96 + dk.scale * 1.28 + 1.35;
-            if (dot(diff, diff) < rad * rad) {
-                let slot = atomicAdd(&wg_duck_cnt, 1u);
-                if (slot < 16u) {
-                    wg_ducks[slot] = j;
+    if (dcount > 1u) {
+        for (var j = 1u + lid; j < dcount; j += 256u) {
+            let dk = ducks[j];
+            if (dk.scale > 0.0) {
+                let diff = dk.pos - wg_center;
+                let rad = 6.96 + dk.scale * 1.28 + 1.35;
+                if (dot(diff, diff) < rad * rad) {
+                    let slot = atomicAdd(&wg_duck_cnt, 1u);
+                    if (slot < 16u) {
+                        wg_ducks[slot] = j;
+                    }
                 }
             }
         }

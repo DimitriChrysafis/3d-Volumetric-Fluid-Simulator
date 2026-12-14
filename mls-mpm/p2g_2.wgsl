@@ -359,7 +359,7 @@ fn p2g_2_sub0(
     }
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn p2g_2_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -381,7 +381,7 @@ fn p2g_2_sub1(
     let stride_x = box_y * box_z;
 
     // Cooperative load of 10x10x10 halo (16,000 B <= 16,384 B) covering ix in [ox-1..ox+6]!
-    for (var i = lid; i < 1000u; i += 128u) {
+    for (var i = lid; i < 1000u; i += 256u) {
         let tx = (i * 41u) >> 12u;
         let rem10 = i - tx * 100u;
         let ty = (rem10 * 205u) >> 11u;
@@ -404,9 +404,9 @@ fn p2g_2_sub1(
     let start = range.x;
     let end = range.y;
     let count = end - start;
-    let n_iters = (count + 127u) >> 7u;
+    let n_iters = (count + 255u) >> 8u;
     let warp = lid >> 5u;
-    let w_step = max(n_iters >> 2u, 1u);
+    let w_step = max(n_iters >> 3u, 1u);
     let iter0 = (warp * w_step) % max(n_iters, 1u);
 
     let inv_fp = 1.0 / fixed_point_multiplier;
@@ -415,7 +415,7 @@ fn p2g_2_sub1(
     for (var it = 0u; it < n_iters; it++) {
         let k = it + iter0;
         let real_it = select(k, k - n_iters, k >= n_iters);
-        let p = start + (real_it << 7u) + lid;
+        let p = start + (real_it << 8u) + lid;
         if (p >= end) { continue; }
 
         let pos = pos_buf[p].xyz;
@@ -510,7 +510,7 @@ fn p2g_2_sub1(
 
     workgroupBarrier();
 
-    for (var i = lid; i < 1000u; i += 128u) {
+    for (var i = lid; i < 1000u; i += 256u) {
         let vx = atomicLoad(&s_vx10[i]);
         let vy = atomicLoad(&s_vy10[i]);
         let vz = atomicLoad(&s_vz10[i]);

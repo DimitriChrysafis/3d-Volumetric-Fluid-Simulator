@@ -104,22 +104,24 @@ fn g2p(
 
     let wg_center = vec3f(f32(ox) + 3.0, f32(oy) + 3.0, f32(oz) + 3.0);
     if (lid == 0u) {
-        wg_sdf_flags = computeWgSdfFlags(wg_center, 6.75);
+        wg_sdf_flags = computeWgSdfFlags(wg_center, 8.5);
         atomicStore(&wg_duck_cnt, 0u);
     }
     workgroupBarrier();
 
-    // Cooperative spatial culling of live baby ducks overlapping this B6 bin (+advection slack)
+    // Cooperative spatial culling of live baby ducks overlapping this B6 bin (+2-frame drift slack)
     let dcount = dparams.duck_count;
-    for (var j = 1u + lid; j < dcount; j += 128u) {
-        let dk = ducks[j];
-        if (dk.scale > 0.0) {
-            let diff = dk.pos - wg_center;
-            let rad = 7.8 + dk.scale * 1.28;
-            if (dot(diff, diff) < rad * rad) {
-                let slot = atomicAdd(&wg_duck_cnt, 1u);
-                if (slot < 16u) {
-                    wg_ducks[slot] = j;
+    if (dcount > 1u) {
+        for (var j = 1u + lid; j < dcount; j += 128u) {
+            let dk = ducks[j];
+            if (dk.scale > 0.0) {
+                let diff = dk.pos - wg_center;
+                let rad = 9.6 + dk.scale * 1.28;
+                if (dot(diff, diff) < rad * rad) {
+                    let slot = atomicAdd(&wg_duck_cnt, 1u);
+                    if (slot < 16u) {
+                        wg_ducks[slot] = j;
+                    }
                 }
             }
         }

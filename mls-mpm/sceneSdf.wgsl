@@ -173,12 +173,15 @@ fn sceneSdfDist(p: vec3f) -> f32 {
 }
 
 fn sceneSdfDistBoundMasked(p: vec3f, q: vec3f, max_d: f32, flags: u32) -> f32 {
+    var m = flags & 0xFFu;
+    if (m == 0u && q.y > 4.0) {
+        return max_d;
+    }
     var best_d = max_d;
     if ((flags & 0x100u) != 0u) {
         best_d = min(best_d, evalDeckDist(p, q));
     }
 
-    var m = flags & 0xFFu;
     while (m != 0u) {
         let i = countTrailingZeros(m);
         m &= m - 1u;

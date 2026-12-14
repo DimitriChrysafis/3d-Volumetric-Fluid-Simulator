@@ -45,7 +45,8 @@ fn mark(@builtin(global_invocation_id) id: vec3<u32>) {
     let rev = select(uniforms.view_matrix[2][2] > 0.0, v02 > 0.0, abs(v02) >= 0.15);
     let pid = select(id.x, cull_params.particle_count - 1u - id.x, rev);
 
-    let radius = uniforms.half_size;
+    let base_r = uniforms.half_size;
+    let radius = select(base_r, max(0.88, base_r * 1.50), uniforms.fluid_style != 0u);
     let real_position = particles[pid].xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
     let d = -view_pos.z;
@@ -80,6 +81,10 @@ fn mark(@builtin(global_invocation_id) id: vec3<u32>) {
     let inv_try = 1.0 / tr_y;
     let max_key = depth_key(max(0.01, d - radius));
 
+    let ccx = clamp(cx_i, tx0, tx1);
+    let ccy = clamp(cy_i, ty0, ty1);
+    if (atomicLoad(&cover[(u32(ccy) << 10u) + u32(ccx)]) >= max_key) { return; }
+
     for (var ty = ty0; ty <= ty1; ty++) {
         let dy_far = (abs(f32(ty) + 0.5 - v) + 0.5) * inv_try;
         let dy2 = dy_far * dy_far;
@@ -107,6 +112,8 @@ struct VertexOutput {
     @location(1) @interpolate(flat) view_z: f32,
     @location(2) @interpolate(flat) color: vec3f,
     @location(3) @interpolate(flat) rim_scale: f32,
+    @location(4) @interpolate(flat) l1: vec3f,
+    @location(5) @interpolate(flat) l2: vec3f,
 }
 
 struct FragmentOutput {
@@ -134,7 +141,11 @@ fn vs(
     let c = corners[vertex_index];
     let corner = vec3f(c * uniforms.half_size, 0.0);
     let out_position = uniforms.projection_matrix * vec4f(view_position + corner, 1.0);
-    return VertexOutput(out_position, c, view_position.z, color_rim.rgb, color_rim.a * uniforms.fluid_params.y);
+    let ca = uniforms.fluid_params.z;
+    let sa = uniforms.fluid_params.w;
+    let l1 = vec3f(LIGHT1_SCALED.x * ca - LIGHT1_SCALED.z * sa, LIGHT1_SCALED.y, LIGHT1_SCALED.x * sa + LIGHT1_SCALED.z * ca);
+    let l2 = vec3f(LIGHT2_SCALED.x * ca - LIGHT2_SCALED.z * sa, LIGHT2_SCALED.y, LIGHT2_SCALED.x * sa + LIGHT2_SCALED.z * ca);
+    return VertexOutput(out_position, c, view_position.z, color_rim.rgb, color_rim.a * uniforms.fluid_params.y, l1, l2);
 }
 
 @fragment
@@ -150,14 +161,9 @@ fn fs(input: VertexOutput) -> FragmentOutput {
     let vz = input.view_z + normalz * uniforms.half_size;
     let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
 
-    let ca = uniforms.fluid_params.z;
-    let sa = uniforms.fluid_params.w;
-    let l1 = vec3f(LIGHT1_SCALED.x * ca - LIGHT1_SCALED.z * sa, LIGHT1_SCALED.y, LIGHT1_SCALED.x * sa + LIGHT1_SCALED.z * ca);
-    let l2 = vec3f(LIGHT2_SCALED.x * ca - LIGHT2_SCALED.z * sa, LIGHT2_SCALED.y, LIGHT2_SCALED.x * sa + LIGHT2_SCALED.z * ca);
-
     let total_lighting = (0.4
-        + max(0.0, dot(normal, l1))
-        + max(0.0, dot(normal, l2))
+        + max(0.0, dot(normal, input.l1))
+        + max(0.0, dot(normal, input.l2))
         + max(0.0, dot(normal, LIGHT3_SCALED))) * uniforms.fluid_params.x;
 
     let rim_base = 1.0 - normalz;

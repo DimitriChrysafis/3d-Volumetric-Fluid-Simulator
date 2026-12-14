@@ -120,7 +120,8 @@ fn prepare(
         let ps = particles[pid];
         speed = ps.w;
 
-        let radius = uniforms.half_size;
+        let base_r = uniforms.half_size;
+        let radius = select(base_r, max(0.88, base_r * 1.50), uniforms.fluid_style != 0u);
         let real_position = ps.xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
         view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
         let d = -view_pos.z;
@@ -226,8 +227,13 @@ fn prepare(
     workgroupBarrier();
 
     if (is_visible) {
-        let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
-        let packed = pack4x8unorm(vec4f(color, speed * 0.35));
+        var packed: u32;
+        if (uniforms.fluid_style != 0u) {
+            packed = pack4x8unorm(vec4f(0.0, 0.0, 0.0, speed * 0.35));
+        } else {
+            let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
+            packed = pack4x8unorm(vec4f(color, speed * 0.35));
+        }
         visible[wg_base + local_slot] = VisibleInstance(view_pos, packed);
     }
 }

@@ -45,7 +45,9 @@ fn studioSky(rd: vec3f) -> vec3f {
     let zenith = vec3f(0.68, 0.78, 0.89);
     let nadir = vec3f(0.82, 0.85, 0.89);
     var col = select(mix(nadir, horizon, t * 2.0), mix(horizon, zenith, (t - 0.5) * 2.0), t > 0.5);
-    let sun_dir = normalize(vec3f(0.45, 0.78, 0.42));
+    let ca = uniforms.fluid_params.z;
+    let sa = uniforms.fluid_params.w;
+    let sun_dir = normalize(vec3f(0.45 * ca - 0.42 * sa, 0.78, 0.45 * sa + 0.42 * ca));
     let s = max(dot(rd, sun_dir), 0.0);
     col += vec3f(1.0, 0.98, 0.94) * (pow(s, 28.0) * 0.22 + pow(s, 180.0) * 0.45);
     return col;
@@ -173,8 +175,10 @@ fn fs_opaque(input: VsOut) -> SceneOut {
     }
 
     let p = ro + rd * best_t;
-    let light_a = normalize(vec3f(0.45, 0.78, 0.42));
-    let light_b = normalize(vec3f(-0.62, 0.45, -0.64));
+    let ca = uniforms.fluid_params.z;
+    let sa = uniforms.fluid_params.w;
+    let light_a = normalize(vec3f(0.45 * ca - 0.42 * sa, 0.78, 0.45 * sa + 0.42 * ca));
+    let light_b = normalize(vec3f(-0.62 * ca + 0.64 * sa, 0.45, -0.62 * sa - 0.64 * ca));
 
     var color: vec3f;
     if (hit_floor) {

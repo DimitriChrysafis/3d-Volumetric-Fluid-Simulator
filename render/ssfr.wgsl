@@ -119,8 +119,12 @@ struct ThickVsOut {
 @vertex
 fn vs_thick(
     @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
     @location(0) view_position: vec3f,
 ) -> ThickVsOut {
+    if ((instance_index & 1u) != 0u) {
+        return ThickVsOut(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(2.0, 2.0), 0.0);
+    }
     let corners = array<vec2f, 4>(
         vec2f( 1.0, -1.0),
         vec2f( 1.0,  1.0),
@@ -152,7 +156,7 @@ fn fs_thick(input: ThickVsOut) -> @location(0) vec4f {
         discard;
     }
     let falloff = 1.0 - r2;
-    let t = falloff * falloff * r * 0.48;
+    let t = falloff * falloff * r * 0.96;
     return vec4f(t, 0.0, 0.0, 0.0);
 }
 
@@ -471,8 +475,12 @@ fn fs_composite(input: FullscreenVsOut) -> @location(0) vec4f {
     var refr_uv = clamp(input.uv + refr_off, texel, vec2f(1.0) - texel);
 
     let refr_pix = clamp(vec2i(refr_uv * vec2f(dims)), vec2i(0), max_pix);
-    let refr_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix, 0);
-    let refr_bg_d = linearize_depth(refr_bg_hw);
+    var refr_bg_hw = bg_hw;
+    var refr_bg_d = d_bg;
+    if (refr_pix.x != pix.x || refr_pix.y != pix.y) {
+        refr_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix, 0);
+        refr_bg_d = linearize_depth(refr_bg_hw);
+    }
 
     var final_bg_d = d_bg;
     var final_bg_hw = bg_hw;

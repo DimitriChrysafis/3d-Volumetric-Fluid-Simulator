@@ -1,5 +1,5 @@
 import { mat4, vec3 } from 'https://unpkg.com/wgpu-matrix@3.4.0/dist/3.x/wgpu-matrix.module.js'
-import { renderUniformsViews } from './common.js?v=20261212zh'
+import { renderUniformsViews } from './common.js?v=20261214a'
 
 export class Camera {
     constructor(canvasElement) {
@@ -39,6 +39,8 @@ export class Camera {
         this._mat = new Float32Array(16);
         this._view = new Float32Array(16);
         this._invView = new Float32Array(16);
+        this._proj = new Float32Array(16);
+        this._invProj = new Float32Array(16);
         this._pos4 = new Float32Array(4);
         this._target3 = new Float32Array(3);
         this._move3 = new Float32Array(3);
@@ -213,9 +215,10 @@ export class Camera {
     setProjection(canvasElement, fov) {
         this.fov = fov;
         const aspect = Math.max(0.1, canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight));
-        const projection = mat4.perspective(fov, aspect, 0.1, 50000);
-        renderUniformsViews.projection_matrix.set(projection);
-        renderUniformsViews.inv_projection_matrix.set(mat4.inverse(projection));
+        mat4.perspective(fov, aspect, 0.1, 50000, this._proj);
+        mat4.inverse(this._proj, this._invProj);
+        renderUniformsViews.projection_matrix.set(this._proj);
+        renderUniformsViews.inv_projection_matrix.set(this._invProj);
         this.dirty = true;
     }
 

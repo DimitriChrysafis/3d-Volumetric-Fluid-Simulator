@@ -28,7 +28,7 @@ export class FluidRenderer {
     }
 
     async initialize() {
-        const v = '20261212zh';
+        const v = '20261214a';
         const [sceneSdf, sceneWgsl, duckWgsl, sphere, spherePrepare, ssfrWgsl] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/scene.wgsl?v=${v}`).then(r => r.text()),

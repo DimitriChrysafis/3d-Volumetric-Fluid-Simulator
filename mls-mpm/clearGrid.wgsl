@@ -1,8 +1,8 @@
-override box_x: u32 = 192u;
-override box_y: u32 = 112u;
-override box_z: u32 = 340u;
-override blocks_y: u32 = 14u;
-override blocks_z: u32 = 43u;
+override box_x: u32 = 228u;
+override box_y: u32 = 246u;
+override box_z: u32 = 318u;
+override blocks_y: u32 = 31u;
+override blocks_z: u32 = 40u;
 
 @group(0) @binding(0) var<storage, read_write> cells: array<vec4i>;
 @group(0) @binding(1) var<storage, read_write> dirty: array<atomic<u32>>;

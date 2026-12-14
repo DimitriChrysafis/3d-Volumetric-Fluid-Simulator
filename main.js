@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261212zh';
-import { MLSMPMSimulator, mlsmpmParticleStructSize } from './mls-mpm/mls-mpm.js?v=20261212zh';
-import { FluidRenderer } from './render/fluidRender.js?v=20261212zh';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261212zh';
+import { Camera } from './camera.js?v=20261214a';
+import { MLSMPMSimulator, mlsmpmParticleStructSize } from './mls-mpm/mls-mpm.js?v=20261214a';
+import { FluidRenderer } from './render/fluidRender.js?v=20261214a';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261214a';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -9,7 +9,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG,
   RIVER_CONFIG, slopeTrig, fromFlumeLocal, toFlumeLocal, clampBlockLocal,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261212zh';
+} from './scenes.js?v=20261214a';
 
 async function init() {
   const canvas = document.querySelector('canvas');
@@ -163,19 +163,31 @@ async function main() {
     renderUniformsViews.sphere_size.set([particleDiameter, particleRadius]);
     renderUniformsViews.fluid_params.set([1.0, 0.30, 1.0, 0.0]);
 
+    const urlParams = new URLSearchParams(window.location.search);
+    const paramParticles = parseInt(urlParams.get('particles') || '', 10);
+    if (Number.isFinite(paramParticles) && paramParticles >= 50000) {
+      const clamped = Math.min(numParticlesMax, paramParticles);
+      const scale = clamped / RIVER_CONFIG.particles;
+      RIVER_CONFIG.particles = clamped;
+      RIVER_CONFIG.initialBurst = Math.min(90000, Math.round(RIVER_CONFIG.initialBurst * scale));
+      RIVER_CONFIG.emitRate = Math.round(RIVER_CONFIG.emitRate * scale);
+      RIVER_CONFIG.recycleRate = Math.round(RIVER_CONFIG.recycleRate * scale);
+    }
+    const particleCapacity = Math.min(numParticlesMax, Math.max(50000, RIVER_CONFIG.particles));
+
     const posBuffer = device.createBuffer({
       label: 'position + speed buffer',
-      size: 16 * numParticlesMax,
+      size: 16 * particleCapacity,
       usage: GPUBufferUsage.STORAGE,
     });
     const velBuffer = device.createBuffer({
       label: 'packed f16 velocity + c8 buffer',
-      size: 8 * numParticlesMax,
+      size: 8 * particleCapacity,
       usage: GPUBufferUsage.STORAGE,
     });
     const particleBuffer = device.createBuffer({
       label: 'packed cmat buffer',
-      size: mlsmpmParticleStructSize * numParticlesMax,
+      size: mlsmpmParticleStructSize * particleCapacity,
       usage: GPUBufferUsage.STORAGE,
     });
     const renderUniformBuffer = device.createBuffer({
@@ -199,7 +211,7 @@ async function main() {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    // Dynamic floating rubber ducks buffer (doubles as needed, no max cap)
+    const MAX_DUCK_CAPACITY = 1024;
     let duckCapacity = INITIAL_DUCK_CAPACITY;
     let duckBuffer = device.createBuffer({
       label: 'floating ducks buffer',
@@ -208,10 +220,11 @@ async function main() {
     });
 
     function ensureDuckCapacity(needed) {
-      if (needed <= duckCapacity) return;
+      if (needed <= duckCapacity) return true;
+      if (needed > MAX_DUCK_CAPACITY) return false;
       const oldBuffer = duckBuffer;
       const oldBytes = simulator.duckCount * DUCK_STRIDE_FLOATS * 4;
-      while (duckCapacity < needed) duckCapacity *= 2;
+      while (duckCapacity < needed && duckCapacity < MAX_DUCK_CAPACITY) duckCapacity = Math.min(MAX_DUCK_CAPACITY, duckCapacity * 2);
       duckBuffer = device.createBuffer({
         label: `floating ducks buffer (${duckCapacity})`,
         size: duckCapacity * DUCK_STRIDE_FLOATS * 4,
@@ -225,11 +238,12 @@ async function main() {
       simulator.setDuckBuffer(duckBuffer);
       renderer.setDuckBuffer(duckBuffer);
       device.queue.onSubmittedWorkDone().then(() => oldBuffer.destroy());
+      return true;
     }
 
     const simulator = new MLSMPMSimulator(
       posBuffer, velBuffer, particleBuffer, blockBuffer, duckBuffer,
-      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH
+      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH, particleCapacity
     );
     await simulator.initialize();
 
@@ -239,16 +253,6 @@ async function main() {
     );
     await renderer.initialize();
 
-    const urlParams = new URLSearchParams(window.location.search);
-    const paramParticles = parseInt(urlParams.get('particles') || '', 10);
-    if (Number.isFinite(paramParticles) && paramParticles >= 50000) {
-      const clamped = Math.min(numParticlesMax, paramParticles);
-      const scale = clamped / RIVER_CONFIG.particles;
-      RIVER_CONFIG.particles = clamped;
-      RIVER_CONFIG.initialBurst = Math.min(90000, Math.round(RIVER_CONFIG.initialBurst * scale));
-      RIVER_CONFIG.emitRate = Math.round(RIVER_CONFIG.emitRate * scale);
-      RIVER_CONFIG.recycleRate = Math.round(RIVER_CONFIG.recycleRate * scale);
-    }
     const paramSort = parseInt(urlParams.get('sortInterval') || '', 10);
     if (Number.isFinite(paramSort) && paramSort >= 1 && paramSort <= 4) {
       simulator.sortInterval = paramSort;
@@ -384,12 +388,15 @@ async function main() {
     // Spawns 5 to 10 baby ducks across the river (they wash off the end and vanish, no respawn)
     function triggerDropDuckFlock(fixedCount = 0) {
       const batch = fixedCount > 0 ? fixedCount : (5 + Math.floor(Math.random() * 6));
-      ensureDuckCapacity(simulator.duckCount + batch);
-      const flock = new Array(batch);
-      for (let i = 0; i < batch; i++) {
+      const room = MAX_DUCK_CAPACITY - simulator.duckCount;
+      if (room <= 0) return;
+      const count = Math.min(batch, room);
+      if (!ensureDuckCapacity(simulator.duckCount + count)) return;
+      const flock = new Array(count);
+      for (let i = 0; i < count; i++) {
         duckSpawnCounter++;
         const duck = createRandomTopDuck(duckSpawnCounter, slopeDeg);
-        const band = (i + Math.random() * 0.75) / batch;
+        const band = (i + Math.random() * 0.75) / count;
         const x = 26.0 + band * 176.0;
         const qz = -126.0 + Math.random() * 18.0;
         duck.pos = fromFlumeLocal(x, 11.5 + (i % 3) * 1.4, qz, flumeTrig);
@@ -669,6 +676,7 @@ async function main() {
       renderer.setRenderMode(enabled ? 'fluid' : 'particles');
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
+      renderer.invalidateCull();
     }
 
     function applyTimeScale(val) {
@@ -695,6 +703,7 @@ async function main() {
         Math.sin(rad),
       ]);
       renderUniformsDirty = true;
+      sceneVisualDirty = true;
     }
 
     const startFluidMode = urlParams.get('mode') === 'fluid';

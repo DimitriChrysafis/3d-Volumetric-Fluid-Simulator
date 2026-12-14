@@ -1,10 +1,11 @@
-import { numParticlesMax } from '../common.js?v=20261212zh';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261212zh';
+import { numParticlesMax } from '../common.js?v=20261214a';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261214a';
 
 export const mlsmpmParticleStructSize = 16;
 
 export class MLSMPMSimulator {
-    constructor(posBuffer, velBuffer, particleBuffer, obstacleBuffer, duckBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth) {
+    constructor(posBuffer, velBuffer, particleBuffer, obstacleBuffer, duckBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth, particleCapacity = numParticlesMax) {
+        this.particleCapacity = Math.min(numParticlesMax, Math.max(1, particleCapacity));
         this.boxWidth = Math.trunc(boxWidth);
         this.boxHeight = Math.trunc(boxHeight);
         this.boxDepth = Math.trunc(boxDepth);
@@ -70,12 +71,12 @@ export class MLSMPMSimulator {
         this.needsFullClear = true;
         this.sortPending = true;
         this.framesSinceSort = 0;
-        this.sortInterval = 1;
+        this.sortInterval = 2;
         this.initialBurstPending = 0;
     }
 
     async initialize() {
-        const v = '20261212zh';
+        const v = '20261214a';
         const [sceneSdf, emitSrc, sortB6, clearGrid, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
             fetch(`mls-mpm/emit.wgsl?v=${v}`).then(r => r.text()),
@@ -295,17 +296,17 @@ export class MLSMPMSimulator {
         // Split 40B zero-copy ping-pong buffers (16B pos+speed, 8B pack2x16float vel+c8, 16B packed c0..c7)
         this.posScratchBuffer = this.device.createBuffer({
             label: 'pos ping-pong',
-            size: 16 * numParticlesMax,
+            size: 16 * this.particleCapacity,
             usage: GPUBufferUsage.STORAGE,
         });
         this.velScratchBuffer = this.device.createBuffer({
             label: 'vel ping-pong',
-            size: 8 * numParticlesMax,
+            size: 8 * this.particleCapacity,
             usage: GPUBufferUsage.STORAGE,
         });
         this.cScratchBuffer = this.device.createBuffer({
             label: 'cmat ping-pong',
-            size: mlsmpmParticleStructSize * numParticlesMax,
+            size: mlsmpmParticleStructSize * this.particleCapacity,
             usage: GPUBufferUsage.STORAGE,
         });
         this.posBufs = [this.posBuffer, this.posScratchBuffer];
@@ -609,7 +610,7 @@ export class MLSMPMSimulator {
     resetRiver(config, boxSize) {
         this.simTime = 0;
         this.frameCounter = 0;
-        this.targetParticles = Math.min(config.particles, numParticlesMax);
+        this.targetParticles = Math.min(config.particles, this.particleCapacity);
         this.emitRate = config.emitRate;
         this.recycleRate = config.recycleRate;
         this.numParticles = 0;
@@ -824,7 +825,7 @@ export class MLSMPMSimulator {
 
         computePass.end();
 
-        if (this.duckCount > 1 && !this.duckReadbackPending && (this.frameCounter % 12 === 0)) {
+        if (this.duckCount > 1 && !this.duckReadbackPending && !this.duckReadbackQueued && (this.frameCounter % 12 === 0)) {
             commandEncoder.copyBufferToBuffer(this.duckStatsBuffer, 0, this.duckStatsReadbackBuffer, 0, 4);
             this.duckReadbackQueued = true;
             this.duckReadbackEpoch = this.duckSpawnEpoch;

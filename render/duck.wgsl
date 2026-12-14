@@ -207,7 +207,20 @@ fn fs(input: VsOut) -> DuckOut {
     let hit_eps = 0.035 / scale;
     let min_step = 0.035 / scale;
 
-    var t = max(tmin, 0.0);
+    let oc = ro_l - DUCK_BCENTER;
+    let b_s = dot(oc, rd_l);
+    let sr = 2.025 + hit_eps;
+    let c_s = dot(oc, oc) - sr * sr;
+    let disc = b_s * b_s - c_s;
+    if (disc < 0.0) { discard; }
+    let sqrt_d = sqrt(disc);
+    let ts_min = -b_s - sqrt_d;
+    let ts_max = -b_s + sqrt_d;
+    let t_start = max(max(tmin, ts_min), 0.0);
+    let t_end = min(tmax, ts_max);
+    if (t_start >= t_end) { discard; }
+
+    var t = t_start;
     var hit = false;
     var part = 0.0;
     for (var i = 0; i < 24; i++) {
@@ -219,7 +232,7 @@ fn fs(input: VsOut) -> DuckOut {
             break;
         }
         t += max(res.x * 0.92, min_step);
-        if (t > tmax) { break; }
+        if (t > t_end) { break; }
     }
     if (!hit) { discard; }
 
@@ -228,8 +241,10 @@ fn fs(input: VsOut) -> DuckOut {
     let nor = normalize(r_mat * duckNormalLocal(q_hit));
     let rd_world = r_mat * rd_l;
     let view_dir = -rd_world;
-    let light_a = normalize(vec3f(0.45, 0.78, 0.42));
-    let light_b = normalize(vec3f(-0.62, 0.45, -0.64));
+    let ca = uniforms.fluid_params.z;
+    let sa = uniforms.fluid_params.w;
+    let light_a = normalize(vec3f(0.45 * ca - 0.42 * sa, 0.78, 0.45 * sa + 0.42 * ca));
+    let light_b = normalize(vec3f(-0.62 * ca + 0.64 * sa, 0.45, -0.62 * sa - 0.64 * ca));
 
     let style = u32(input.scale_style.y + 0.5);
     var albedo = vec3f(1.00, 0.84, 0.07);
