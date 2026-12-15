@@ -1,4 +1,4 @@
-// Split 40B particle emitter (16B pos + 8B pack2x16float vel_c8 + 16B c_mats) + strided steady-state recycler
+// Split 32B particle emitter (16B pos + 16B unified vel+C vec4<u32>) + block-strided steady-state recycler
 struct EmitParams {
     old_count: u32,
     new_count: u32,
@@ -15,8 +15,7 @@ const FLUME_MID_Y: f32 = 120.0;
 const FLUME_MID_Z: f32 = 164.0;
 
 @group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;
-@group(0) @binding(1) var<storage, read_write> vel_buf: array<vec2<u32>>;
-@group(0) @binding(2) var<storage, read_write> c_mats: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read_write> vel_cmat_buf: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> recycle_counter: array<atomic<u32>, 1>;
 @group(0) @binding(4) var<uniform> params: EmitParams;
 
@@ -37,7 +36,7 @@ fn rand3(seed: u32) -> vec3f {
 
 fn writeRiverParticle(idx: u32, r: vec3f) {
     let x = 20.5 + r.x * 187.0;
-    let qz = -132.0 + r.z * 16.0;
+    let qz = -132.0 + r.z * 24.0;
     let qy = 1.6 + r.y * 9.4;
     let c = params.flume_cos;
     let s = params.flume_sin;
@@ -50,58 +49,67 @@ fn writeRiverParticle(idx: u32, r: vec3f) {
     let vz = spd * c;
     let v_len = sqrt(vy * vy + vz * vz);
     pos_buf[idx] = vec4f(x, wy, wz, v_len);
-    vel_buf[idx] = vec2<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)));
-    c_mats[idx] = vec4<u32>(0u);
+    vel_cmat_buf[idx] = vec4<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
 }
 
 @compute @workgroup_size(128)
 fn emit(
-    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    if (lid.x == 0u) {
-        let cap_hit = (params.max_recycle == 0u) || (atomicLoad(&recycle_counter[0]) >= params.max_recycle);
-        wg_done = select(0u, 1u, cap_hit);
-    }
-    workgroupBarrier();
-
+    let wg_lin = wg.x + wg.y * 32768u;
     let stride = params.slice_stride;
     if (stride > 1u) {
-        if (wg_done != 0u) { return; }
+        if (params.max_recycle == 0u) { return; }
         let phase = params.frame_seed & (stride - 1u);
-        let p = id.x * stride + phase;
-        if (p >= params.old_count) { return; }
-
-        let pos = pos_buf[p].xyz;
-        let qz = -(pos.y - FLUME_MID_Y) * params.flume_sin + (pos.z - FLUME_MID_Z) * params.flume_cos;
-        if (qz > 132.0 || pos.y < 4.0) {
-            let slot = atomicAdd(&recycle_counter[0], 1u);
-            if (slot < params.max_recycle) {
-                let seed = (p * 1973u) ^ (params.frame_seed * 9277u) ^ 0x517cc1b7u;
-                writeRiverParticle(p, rand3(seed));
+        let p = ((wg_lin * stride + phase) << 7u) | lid.x;
+        if (p < params.old_count) {
+            let pos = pos_buf[p].xyz;
+            let dy = pos.y - FLUME_MID_Y;
+            let dz = pos.z - FLUME_MID_Z;
+            let qy = dy * params.flume_cos + dz * params.flume_sin;
+            let qz = -dy * params.flume_sin + dz * params.flume_cos;
+            if (qz > 132.0 || pos.y < 4.0 || pos.x < 16.0 || pos.x > 212.0 || qy < -1.5) {
+                if (atomicLoad(&recycle_counter[0]) < params.max_recycle) {
+                    let slot = atomicAdd(&recycle_counter[0], 1u);
+                    if (slot < params.max_recycle) {
+                        let seed = (p * 1973u) ^ (params.frame_seed * 9277u) ^ 0x517cc1b7u;
+                        writeRiverParticle(p, rand3(seed));
+                    }
+                }
             }
         }
         return;
-    }
+    } else {
+        if (lid.x == 0u) {
+            let cap_hit = (params.max_recycle == 0u) || (atomicLoad(&recycle_counter[0]) >= params.max_recycle);
+            wg_done = select(0u, 1u, cap_hit);
+        }
+        workgroupBarrier();
 
-    if (id.x >= params.new_count) { return; }
-    let seed = (id.x * 1973u) ^ (params.frame_seed * 9277u) ^ 26699u;
-    if (id.x >= params.old_count) {
-        writeRiverParticle(id.x, rand3(seed));
-        return;
-    }
+        let pid = (wg_lin << 7u) | lid.x;
+        if (pid >= params.new_count) { return; }
+        let seed = (pid * 1973u) ^ (params.frame_seed * 9277u) ^ 26699u;
+        if (pid >= params.old_count) {
+            writeRiverParticle(pid, rand3(seed));
+            return;
+        }
 
-    if (wg_done != 0u) { return; }
+        if (wg_done != 0u) { return; }
 
-    let pos = pos_buf[id.x].xyz;
-    let qz = -(pos.y - FLUME_MID_Y) * params.flume_sin + (pos.z - FLUME_MID_Z) * params.flume_cos;
-    let stray = pos.y < 4.0;
-    if (qz > 132.0 || stray) {
-        let gate = select(pcg(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
-        if (gate == 0u) {
-            let slot = atomicAdd(&recycle_counter[0], 1u);
-            if (slot < params.max_recycle) {
-                writeRiverParticle(id.x, rand3(seed ^ 0x517cc1b7u));
+        let pos = pos_buf[pid].xyz;
+        let dy = pos.y - FLUME_MID_Y;
+        let dz = pos.z - FLUME_MID_Z;
+        let qy = dy * params.flume_cos + dz * params.flume_sin;
+        let qz = -dy * params.flume_sin + dz * params.flume_cos;
+        let stray = pos.y < 4.0;
+        if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || qy < -1.5) {
+            let gate = select(pcg(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
+            if (gate == 0u) {
+                let slot = atomicAdd(&recycle_counter[0], 1u);
+                if (slot < params.max_recycle) {
+                    writeRiverParticle(pid, rand3(seed ^ 0x517cc1b7u));
+                }
             }
         }
     }

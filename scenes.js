@@ -39,6 +39,13 @@ export function fromFlumeLocal(x, qy, qz, trig) {
   ];
 }
 
+export function fromFlumeLocalInto(x, qy, qz, trig, out) {
+  out[0] = x;
+  out[1] = FLUME_MID_Y + qy * trig.cos - qz * trig.sin;
+  out[2] = FLUME_MID_Z + qy * trig.sin + qz * trig.cos;
+  return out;
+}
+
 export function toFlumeLocal(p, trig) {
   const dy = p[1] - FLUME_MID_Y;
   const dz = p[2] - FLUME_MID_Z;

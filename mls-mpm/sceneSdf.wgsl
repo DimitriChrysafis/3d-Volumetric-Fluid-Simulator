@@ -17,6 +17,7 @@ const FLUME_HW: f32 = 96.0;
 const FLUME_MID_Y: f32 = 120.0;
 const FLUME_MID_Z: f32 = 164.0;
 const FLUME_HALF_L: f32 = 138.0;
+const CREASE_DELTA: f32 = 0.5;
 
 struct WoodBlock {
     pos: vec3f,
@@ -72,10 +73,12 @@ fn evalDeckSdf(p: vec3f) -> vec2f {
 
 fn evalDeckDist(p: vec3f, q: vec3f) -> f32 {
     var best_d = sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4;
-    if (abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45 < best_d) {
+    let rails_lb = max(abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45, abs(q.y - 0.45) - 1.4);
+    if (rails_lb < best_d) {
         best_d = min(best_d, sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25);
     }
-    if (abs(p.z - (blocks.top_z - 8.5)) - 9.4 < best_d) {
+    let plinth_lb = max(abs(p.z - (blocks.top_z - 8.5)) - 9.4, abs(p.y - (blocks.top_y - 2.8)) - 3.6);
+    if (plinth_lb < best_d) {
         best_d = min(best_d, sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4);
     }
     return best_d;
@@ -111,8 +114,13 @@ fn computeWgSdfFlags(c: vec3f, radius: f32) -> u32 {
             flags |= (1u << i);
         }
     }
-    if (evalDeckDist(c, qc) < radius) {
-        flags |= 0x100u;
+    let deck_lb = max(abs(qc.x) - 97.4, max(abs(qc.y + 3.2) - 3.6, abs(qc.z) - 138.4));
+    let rails_lb = max(abs(abs(qc.x) - (FLUME_HW + 1.4)) - 1.45, max(abs(qc.y - 0.45) - 1.4, abs(qc.z) - 138.65));
+    let plinth_lb = max(abs(c.x - FLUME_CX) - 98.8, max(abs(c.y - (blocks.top_y - 2.8)) - 3.6, abs(c.z - (blocks.top_z - 8.5)) - 9.4));
+    if (min(deck_lb, min(rails_lb, plinth_lb)) < radius) {
+        if (evalDeckDist(c, qc) < radius) {
+            flags |= 0x100u;
+        }
     }
     if (c.x < 18.8 + radius || c.x > 209.2 - radius || qc.z < -134.5 + radius || qc.y < 0.55 + radius) {
         flags |= 0x200u;
@@ -120,12 +128,84 @@ fn computeWgSdfFlags(c: vec3f, radius: f32) -> u32 {
     return flags;
 }
 
+fn aabbGapSq(amin: vec3f, amax: vec3f, bmin: vec3f, bmax: vec3f) -> f32 {
+    let gap = max(max(bmin - amax, amin - bmax), vec3f(0.0));
+    return dot(gap, gap);
+}
+
+// Exact rotated flume AABB workgroup pruning flags for world-space box [lo, hi]
+fn computeWgSdfFlagsAabb(lo: vec3f, hi: vec3f, max_move: f32, max_d: f32) -> u32 {
+    let c = 0.5 * (lo + hi);
+    let h = 0.5 * (hi - lo);
+    let qc = toFlumeLocal(c);
+    let ac = abs(blocks.flume_cos);
+    let as_ = abs(blocks.flume_sin);
+    let fh = vec3f(h.x, h.y * ac + h.z * as_, h.y * as_ + h.z * ac);
+    let qmin = qc - fh;
+    let qmax = qc + fh;
+
+    let E = max_move + max_d + 0.05;
+    let E_plank = E + CREASE_DELTA;
+    let E_plank2 = E_plank * E_plank;
+
+    var flags = 0u;
+    let count = min(blocks.count, 8u);
+    for (var i = 0u; i < count; i++) {
+        let blk = blocks.items[i];
+        let gx = max(max((blk.pos.x - blk.half_x) - hi.x, lo.x - (blk.pos.x + blk.half_x)), 0.0);
+        if (gx >= E_plank) { continue; }
+        let gz = max(max((blk.blk_qz - blk.half_z) - qmax.z, qmin.z - (blk.blk_qz + blk.half_z)), 0.0);
+        if (gz >= E_plank) { continue; }
+        let gy = max(max(-qmax.y, qmin.y - blk.height), 0.0);
+        if (gy >= E_plank) { continue; }
+        if (gx * gx + gy * gy + gz * gz < E_plank2) {
+            flags |= (1u << i);
+        }
+    }
+
+    let E_deck = select(E, E + CREASE_DELTA, flags != 0u);
+    let deck_r = E_deck + 0.4;
+    let rail_r = E_deck + 0.25;
+    var deck_hit = aabbGapSq(qmin, qmax, vec3f(-(FLUME_HW + 1.0), -6.4, -138.0), vec3f(FLUME_HW + 1.0, 0.0, 138.0)) < deck_r * deck_r;
+    if (!deck_hit) {
+        let lgx = max(max(-(FLUME_HW + 2.6) - qmax.x, qmin.x + (FLUME_HW + 0.2)), 0.0);
+        let rgx = max(max((FLUME_HW + 0.2) - qmax.x, qmin.x - (FLUME_HW + 2.6)), 0.0);
+        let rail_gap = vec3f(
+            min(lgx, rgx),
+            max(max(-0.70 - qmax.y, qmin.y - 1.60), 0.0),
+            max(max(-138.4 - qmax.z, qmin.z - 138.4), 0.0),
+        );
+        deck_hit = dot(rail_gap, rail_gap) < rail_r * rail_r;
+    }
+    if (!deck_hit) {
+        let pmin = vec3f(FLUME_CX - (FLUME_HW + 2.4), blocks.top_y - 6.0, blocks.top_z - 17.5);
+        let pmax = vec3f(FLUME_CX + (FLUME_HW + 2.4), blocks.top_y + 0.4, blocks.top_z + 0.5);
+        deck_hit = aabbGapSq(lo, hi, pmin, pmax) < deck_r * deck_r;
+    }
+    if (deck_hit) {
+        flags |= 0x100u;
+    }
+
+    let T_guard = max_move + 0.05;
+    if (lo.x < 18.8 + T_guard || hi.x > 209.2 - T_guard || qmin.z < -134.5 + T_guard || (qmin.z < 135.5 + T_guard && qmin.y < 0.55 + T_guard)) {
+        flags |= 0x200u;
+    }
+    return flags;
+}
+
 fn evalRiverScene(p: vec3f) -> vec3f {
     let q = toFlumeLocal(p);
-    let deck = sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4;
-    let rails = sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25;
-    let top_plinth = sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4;
-    var res = opMin(vec2f(min(deck, top_plinth), MAT_SLATE), vec2f(rails, MAT_TRIM));
+    var res = vec2f(sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4, MAT_SLATE);
+    let plinth_lb = max(abs(p.z - (blocks.top_z - 8.5)) - 9.4, abs(p.y - (blocks.top_y - 2.8)) - 3.6);
+    if (plinth_lb <= res.x) {
+        let top_plinth = sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4;
+        res = opMin(res, vec2f(top_plinth, MAT_SLATE));
+    }
+    let rails_lb = max(abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45, abs(q.y - 0.45) - 1.4);
+    if (!(rails_lb > res.x)) {
+        let rails = sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25;
+        res = opMin(res, vec2f(rails, MAT_TRIM));
+    }
     var best_d = res.x;
     var best_mat = res.y;
     var best_bid = 0.0;
@@ -174,7 +254,7 @@ fn sceneSdfDist(p: vec3f) -> f32 {
 
 fn sceneSdfDistBoundMasked(p: vec3f, q: vec3f, max_d: f32, flags: u32) -> f32 {
     var m = flags & 0xFFu;
-    if (m == 0u && q.y > 4.0) {
+    if (m == 0u && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
         return max_d;
     }
     var best_d = max_d;
@@ -221,6 +301,37 @@ fn sceneSdfNormalAtMasked(p: vec3f, q: vec3f, d0: f32, flags: u32) -> vec3f {
     }
 
     let deck_near = ((flags & 0x100u) != 0u) && (evalDeckDist(p, q) < margin);
+
+    // Analytic single-plank face normal (0 SDF taps on 85-90% of plank face area)
+    if (!deck_near && near_mask != 0u && (near_mask & (near_mask - 1u)) == 0u) {
+        let blk = blocks.items[countTrailingZeros(near_mask)];
+        let half_h = blk.height * 0.5;
+        let rel = vec3f(p.x - blk.pos.x, q.y - half_h, q.z - blk.blk_qz);
+        let a = abs(rel) - vec3f(blk.half_x - 0.32, half_h - 0.32, blk.half_z - 0.32);
+        var k = 0u;
+        var amax = a.x;
+        var a_other = max(a.y, a.z);
+        var rel_k = rel.x;
+        if (a.y > amax) {
+            k = 1u; amax = a.y; a_other = max(a.x, a.z); rel_k = rel.y;
+        }
+        if (a.z > amax) {
+            k = 2u; amax = a.z; a_other = max(a.x, a.y); rel_k = rel.z;
+        }
+        if (abs(rel_k) > 0.26 && a_other < -0.26 && (amax > 0.26 || amax - a_other > 0.51)) {
+            let s = select(-1.0, 1.0, rel_k >= 0.0);
+            var nl = vec3f(0.0);
+            nl = select(nl, vec3f(s, 0.0, 0.0), k == 0u);
+            nl = select(nl, vec3f(0.0, s, 0.0), k == 1u);
+            nl = select(nl, vec3f(0.0, 0.0, s), k == 2u);
+            return vec3f(
+                nl.x,
+                nl.y * blocks.flume_cos - nl.z * blocks.flume_sin,
+                nl.y * blocks.flume_sin + nl.z * blocks.flume_cos,
+            );
+        }
+    }
+
     let e = 0.145;
     let k0 = vec3f( 1.0, -1.0, -1.0);
     let k1 = vec3f(-1.0, -1.0,  1.0);
@@ -250,8 +361,8 @@ fn sceneSdfNormalAtMasked(p: vec3f, q: vec3f, d0: f32, flags: u32) -> vec3f {
     }
 
     let g = k0 * d_t0 + k1 * d_t1 + k2 * d_t2 + k3 * d_t3;
-    let len = length(g);
-    return select(vec3f(0.0, blocks.flume_cos, blocks.flume_sin), g / len, len > 1e-5);
+    let d2 = dot(g, g);
+    return select(vec3f(0.0, blocks.flume_cos, blocks.flume_sin), g * inverseSqrt(d2), d2 > 1e-10);
 }
 
 fn sceneSdfNormalAt(p: vec3f, d0: f32) -> vec3f {
@@ -262,6 +373,156 @@ fn sceneSdfNormalAt(p: vec3f, d0: f32) -> vec3f {
 
 fn sceneSdfNormal(p: vec3f) -> vec3f {
     return sceneSdfNormalAt(p, sceneSdfDist(p));
+}
+
+fn flumeToWorldNormal(nl: vec3f) -> vec3f {
+    return vec3f(
+        nl.x,
+        nl.y * blocks.flume_cos - nl.z * blocks.flume_sin,
+        nl.y * blocks.flume_sin + nl.z * blocks.flume_cos,
+    );
+}
+
+fn sdBoxNormal(rel: vec3f, b: vec3f) -> vec3f {
+    let qb = abs(rel) - b;
+    let c = max(qb, vec3f(0.0));
+    let len2 = dot(c, c);
+    if (len2 > 1e-12) {
+        let sgn = select(vec3f(-1.0), vec3f(1.0), rel >= vec3f(0.0));
+        return sgn * c * inverseSqrt(len2);
+    }
+    if (qb.x >= qb.y && qb.x >= qb.z) {
+        return vec3f(select(-1.0, 1.0, rel.x >= 0.0), 0.0, 0.0);
+    }
+    if (qb.y >= qb.z) {
+        return vec3f(0.0, select(-1.0, 1.0, rel.y >= 0.0), 0.0);
+    }
+    return vec3f(0.0, 0.0, select(-1.0, 1.0, rel.z >= 0.0));
+}
+
+fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
+    if (id == 8u) {
+        let m_in = min(q.y, 0.0);
+        if (q.y > -3.2 && abs(q.x) < (FLUME_HW + 1.0) + m_in && abs(q.z) < 138.0 + m_in) {
+            return vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
+        }
+        let nl = sdBoxNormal(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0));
+        return flumeToWorldNormal(nl);
+    }
+    if (id == 9u) {
+        var nl = sdBoxNormal(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4));
+        nl.x *= select(-1.0, 1.0, q.x >= 0.0);
+        return flumeToWorldNormal(nl);
+    }
+    if (id == 10u) {
+        return sdBoxNormal(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0));
+    }
+    let blk = blocks.items[id];
+    let half_h = blk.height * 0.5;
+    let nl = sdBoxNormal(
+        vec3f(p.x - blk.pos.x, q.y - half_h, q.z - blk.blk_qz),
+        vec3f(blk.half_x - 0.32, half_h - 0.32, blk.half_z - 0.32),
+    );
+    return flumeToWorldNormal(nl);
+}
+
+fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
+    var m = flags & 0xFFu;
+    if (m == 0u && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
+        return vec4f(max_d, 0.0, 1.0, 0.0);
+    }
+
+    var d1 = max_d;
+    var id1 = 255u;
+    var d2 = 1e5;
+    var id2 = 255u;
+
+    if ((flags & 0x100u) != 0u) {
+        let deck_lb = max(abs(q.x) - (FLUME_HW + 1.4), max(abs(q.y + 3.2) - 3.6, abs(q.z) - 138.4));
+        if (deck_lb < d1 + CREASE_DELTA) {
+            let d = sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4;
+            if (d < d1) {
+                d1 = d;
+                id1 = 8u;
+            } else if (d < d2) {
+                d2 = d;
+                id2 = 8u;
+            }
+        }
+        let rails_lb = max(abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45, max(abs(q.y - 0.45) - 1.4, abs(q.z) - 138.65));
+        if (rails_lb < d1 + CREASE_DELTA) {
+            let d = sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25;
+            if (d < d1) {
+                if (id1 != 255u) {
+                    d2 = d1;
+                    id2 = id1;
+                }
+                d1 = d;
+                id1 = 9u;
+            } else if (d < d2) {
+                d2 = d;
+                id2 = 9u;
+            }
+        }
+        let plinth_lb = max(abs(p.x - FLUME_CX) - (FLUME_HW + 2.8), max(abs(p.y - (blocks.top_y - 2.8)) - 3.6, abs(p.z - (blocks.top_z - 8.5)) - 9.4));
+        if (plinth_lb < d1 + CREASE_DELTA) {
+            let d = sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4;
+            if (d < d1) {
+                if (id1 != 255u) {
+                    d2 = d1;
+                    id2 = id1;
+                }
+                d1 = d;
+                id1 = 10u;
+            } else if (d < d2) {
+                d2 = d;
+                id2 = 10u;
+            }
+        }
+    }
+
+    while (m != 0u) {
+        let i = countTrailingZeros(m);
+        m &= m - 1u;
+        let thresh = d1 + CREASE_DELTA;
+        let blk = blocks.items[i];
+        let dx_lb = abs(p.x - blk.pos.x) - blk.half_x;
+        if (dx_lb >= thresh) { continue; }
+        let qz_lb = abs(q.z - blk.blk_qz) - blk.half_z;
+        if (qz_lb >= thresh) { continue; }
+        let half_h = blk.height * 0.5;
+        let qy_lb = abs(q.y - half_h) - half_h;
+        if (qy_lb >= thresh) { continue; }
+        let qb = vec3f(dx_lb, qy_lb, qz_lb) + 0.32;
+        let d = length(max(qb, vec3f(0.0))) + min(max(qb.x, max(qb.y, qb.z)), 0.0) - 0.32;
+        if (d < d1) {
+            if (id1 != 255u) {
+                d2 = d1;
+                id2 = id1;
+            }
+            d1 = d;
+            id1 = i;
+        } else if (d < d2) {
+            d2 = d;
+            id2 = i;
+        }
+    }
+
+    if (id1 == 255u) {
+        return vec4f(max_d, 0.0, 1.0, 0.0);
+    }
+
+    var n = evalPrimitiveNormal(id1, p, q);
+    if (id2 != 255u && (d2 - d1) < CREASE_DELTA) {
+        let n2 = evalPrimitiveNormal(id2, p, q);
+        let t = clamp((d2 - d1) * (1.0 / CREASE_DELTA), 0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        let blend_w = 0.5 * (1.0 - w);
+        let nb = mix(n, n2, blend_w);
+        let nb2 = dot(nb, nb);
+        n = select(n, nb * inverseSqrt(nb2), nb2 > 1e-8);
+    }
+    return vec4f(d1, n);
 }
 
 fn sceneObstacleVelocity(p: vec3f) -> vec3f {

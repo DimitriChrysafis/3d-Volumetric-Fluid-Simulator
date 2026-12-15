@@ -16,4 +16,5 @@ export const renderUniformsViews = {
   fluid_params: new Float32Array(renderUniformsValues, 320, 4),
 };
 
-export const numParticlesMax = 3000000;
+export const numParticlesMax = 16000000;
+export const FIXED_POINT_MULTIPLIER = 1048576.0;

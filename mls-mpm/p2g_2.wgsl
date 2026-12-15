@@ -1,16 +1,19 @@
-// B6 shared-memory tiled P2G momentum scatter:
-// - p2g_2_sub0: 8x8x8 bank-conflict-free [600] SoA tile (9.6 KB, 64 GPR, branchless) + warp-cyclic start
-// - p2g_2_sub1: 10x10x10 SoA tile (16.0 KB <= 16 KB WebGPU limit!) captures 99.9%+ of Substep-1 particles,
-//   eliminating ~20M global atomics and 97% warp divergence on Substep 1!
-// - Split 40B particles (8B pack2x16float vel_c8), mixed Cell (non-atomic mass reads)
-// - Piggybacks ping-pong other_indirect[0] = 0u reset (eliminates resetIndirect dispatches)
-// - Exact-nonzero s_mass > 0.0 flush guard matches exact-nonzero active_blocks marking in p2g_1
-
-struct Cell {
+struct CellVelAtomic {
     vx: atomic<i32>,
     vy: atomic<i32>,
     vz: atomic<i32>,
-    mass: i32,
+}
+
+struct BrickVelAtomic {
+    map: array<u32, 35964>,
+    cells: array<CellVelAtomic>,
+}
+
+struct BrickMass {
+    map: array<i32, 35964>,
+    bricks: array<u32, 10240>,
+    hdr: array<u32, 4>,
+    cells: array<i32>,
 }
 
 struct SimUniforms {
@@ -22,35 +25,199 @@ struct SimUniforms {
     scene_id: u32,
 }
 
-override fixed_point_multiplier: f32 = 1e7;
+override fixed_point_multiplier: f32 = 1048576.0;
+override fp_momentum: f32 = 1048576.0;
 override stiffness: f32 = 3.0;
 override rest_density: f32 = 4.0;
 override dynamic_viscosity: f32 = 0.1;
 override box_x: i32 = 228;
 override box_y: i32 = 246;
 override box_z: i32 = 318;
-override b6_y: u32 = 41u;
-override b6_z: u32 = 53u;
+override blocks_y: u32 = 31u;
+override blocks_z: u32 = 40u;
+override p2g2_pair_scatter: bool = true;
 
 @group(0) @binding(0) var<storage, read> pos_buf: array<vec4f>;
-@group(0) @binding(1) var<storage, read> vel_buf: array<vec2<u32>>;
-@group(0) @binding(2) var<storage, read> c_mats: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read_write> cells: array<Cell>;
-@group(0) @binding(4) var<storage, read> active_b6: array<u32>;
-@group(0) @binding(5) var<storage, read> bin_ranges: array<vec2<u32>>;
-@group(0) @binding(6) var<storage, read_write> other_indirect: array<atomic<u32>, 3>;
-@group(0) @binding(7) var<uniform> sim_state: SimUniforms;
+@group(0) @binding(1) var<storage, read> vel_cmat_buf: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> brick_vel: BrickVelAtomic;
+@group(0) @binding(3) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(4) var<storage, read> active_bins: array<vec4<u32>>;
+@group(0) @binding(6) var<uniform> sim_state: SimUniforms;
+@group(0) @binding(8) var<storage, read> group_perm: array<u32>;
+@group(0) @binding(9) var<uniform> b6_indirect: vec4<u32>;
 
-// Separate per-entry-point TG tiles (WGSL allocates only statically referenced vars per entry point!)
-var<workgroup> s_mass8: array<f32, 600>;
-var<workgroup> s_vx8: array<atomic<i32>, 600>;
-var<workgroup> s_vy8: array<atomic<i32>, 600>;
-var<workgroup> s_vz8: array<atomic<i32>, 600>;
+var<workgroup> s_mass8: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 568>;
+var<workgroup> s_vx8: array<atomic<i32>, 568>;
+var<workgroup> s_vy8: array<atomic<i32>, 568>;
+var<workgroup> s_vz8: array<atomic<i32>, 568>;
 
-var<workgroup> s_mass10: array<f32, 1000>;
-var<workgroup> s_vx10: array<atomic<i32>, 1000>;
-var<workgroup> s_vy10: array<atomic<i32>, 1000>;
-var<workgroup> s_vz10: array<atomic<i32>, 1000>;
+var<workgroup> s_mass10: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 1010>;
+var<workgroup> s_vx10: array<atomic<i32>, 1010>;
+var<workgroup> s_vy10: array<atomic<i32>, 1010>;
+var<workgroup> s_vz10: array<atomic<i32>, 1010>;
+
+struct VelCData { v: vec4f, a: vec4f, b: vec4f, }
+/*P2G2_HELPERS*/
+fn storeMass8(si: u32, gi: u32, inv_fp: f32) { s_mass8[si] = f32(brick_mass.cells[gi]) * inv_fp; }
+fn zeroMass8(si: u32) { s_mass8[si] = 0.0; }
+fn loadMass8(si: u32) -> f32 { return f32(s_mass8[si]); }
+fn storeMass10(si: u32, gi: u32, inv_fp: f32) { s_mass10[si] = f32(brick_mass.cells[gi]) * inv_fp; }
+fn zeroMass10(si: u32) { s_mass10[si] = 0.0; }
+fn loadMass10(si: u32) -> f32 { return f32(s_mass10[si]); }
+/*END_P2G2_HELPERS*/
+
+fn unpackVelC(raw: vec4<u32>) -> VelCData {
+    let vxy = unpack2x16float(raw.x);
+    let vz = unpack2x16float(raw.y & 0xFFFFu).x;
+    let scale = bitcast<f32>((raw.y & 0xFF000000u) >> 1u);
+    let c8 = unpack4x8snorm(raw.y).z * scale;
+    let a = unpack4x8snorm(raw.z) * scale;
+    let b = unpack4x8snorm(raw.w) * scale;
+    return VelCData(vec4f(vxy, vz, c8), a, b);
+}
+
+fn loadVelC(idx: u32) -> VelCData {
+    return unpackVelC(vel_cmat_buf[idx]);
+}
+
+struct AxisW {
+    x: vec3f,
+    y: vec3f,
+    z: vec3f,
+}
+
+fn axisWeights(d: vec3f) -> AxisW {
+    let w0 = 0.5 * (0.5 - d) * (0.5 - d);
+    let w1 = 0.75 - d * d;
+    let w2 = 0.5 * (0.5 + d) * (0.5 + d);
+    return AxisW(vec3f(w0.x, w1.x, w2.x), vec3f(w0.y, w1.y, w2.y), vec3f(w0.z, w1.z, w2.z));
+}
+
+struct Affine {
+    vc: vec3f,
+    t0: vec3f,
+    t1: vec3f,
+    t2: vec3f,
+}
+
+fn particleAffine(data: VelCData, d: vec3f, raw_density: f32, inv_rest: f32, four_dt: f32) -> Affine {
+    let vel = data.v.xyz;
+    let c8 = data.v.w;
+    let p0 = data.a.xy;
+    let p1 = data.a.zw;
+    let p2 = data.b.xy;
+    let p3 = data.b.zw;
+
+    let density = max(raw_density, 1e-4);
+    let volume = 1.0 / density;
+    let ratio = min(density * inv_rest, 3.0);
+    let r2 = ratio * ratio;
+    let pressure = max(-0.0, stiffness * (r2 * r2 * ratio - 1.0));
+
+    let c0 = p0.x; let c1 = p0.y; let c2 = p1.x;
+    let c3 = p1.y; let c4 = p2.x; let c5 = p2.y;
+    let c6 = p3.x; let c7 = p3.y;
+
+    let four_dt_vol = four_dt * volume;
+    let alpha = four_dt_vol * dynamic_viscosity;
+    let p_diag = four_dt_vol * pressure;
+    let a2 = 2.0 * alpha;
+    let a01 = alpha * (c3 + c1);
+    let a02 = alpha * (c6 + c2);
+    let a12 = alpha * (c7 + c5);
+
+    let t0 = vec3f(c0 - a2 * c0 + p_diag, c1 - a01, c2 - a02) * fp_momentum;
+    let t1 = vec3f(c3 - a01, c4 - a2 * c4 + p_diag, c5 - a12) * fp_momentum;
+    let t2 = vec3f(c6 - a02, c7 - a12, c8 - a2 * c8 + p_diag) * fp_momentum;
+    let vc = fma(-vec3f(d.z), t2, fma(-vec3f(d.y), t1, fma(-vec3f(d.x), t0, vel * fp_momentum)));
+    return Affine(vc, t0, t1, t2);
+}
+
+fn massRow8(r: u32, wz: vec3f) -> f32 {
+    return loadMass8(r) * wz.x + loadMass8(r + 1u) * wz.y + loadMass8(r + 2u) * wz.z;
+}
+
+fn massSlab8(b: u32, w: AxisW) -> f32 {
+    return w.y.x * massRow8(b, w.z) + w.y.y * massRow8(b + 9u, w.z) + w.y.z * massRow8(b + 18u, w.z);
+}
+
+fn density8(lbase: u32, w: AxisW) -> f32 {
+    var raw_density = w.x.x * massSlab8(lbase, w);
+    raw_density += w.x.y * massSlab8(lbase + 71u, w);
+    raw_density += w.x.z * massSlab8(lbase + 142u, w);
+    return raw_density;
+}
+
+fn massRowPair8(r: u32, wza: vec3f, wzb: vec3f) -> vec2f {
+    let m0 = loadMass8(r);
+    let m1 = loadMass8(r + 1u);
+    let m2 = loadMass8(r + 2u);
+    return vec2f(m0 * wza.x + m1 * wza.y + m2 * wza.z, m0 * wzb.x + m1 * wzb.y + m2 * wzb.z);
+}
+
+fn massSlabPair8(b: u32, wa: AxisW, wb: AxisW) -> vec2f {
+    let r0 = massRowPair8(b, wa.z, wb.z);
+    let r1 = massRowPair8(b + 9u, wa.z, wb.z);
+    let r2 = massRowPair8(b + 18u, wa.z, wb.z);
+    return vec2f(wa.y.x * r0.x + wa.y.y * r1.x + wa.y.z * r2.x,
+                 wb.y.x * r0.y + wb.y.y * r1.y + wb.y.z * r2.y);
+}
+
+fn densityPair8(lbase: u32, wa: AxisW, wb: AxisW) -> vec2f {
+    let s0 = massSlabPair8(lbase, wa, wb);
+    let s1 = massSlabPair8(lbase + 71u, wa, wb);
+    let s2 = massSlabPair8(lbase + 142u, wa, wb);
+    var da = wa.x.x * s0.x;
+    da += wa.x.y * s1.x;
+    da += wa.x.z * s2.x;
+    var db = wb.x.x * s0.y;
+    db += wb.x.y * s1.y;
+    db += wb.x.z * s2.y;
+    return vec2f(da, db);
+}
+
+fn massRow10(r: u32, wz: vec3f) -> f32 {
+    return loadMass10(r) * wz.x + loadMass10(r + 1u) * wz.y + loadMass10(r + 2u) * wz.z;
+}
+
+fn massSlab10(b: u32, w: AxisW) -> f32 {
+    return w.y.x * massRow10(b, w.z) + w.y.y * massRow10(b + 10u, w.z) + w.y.z * massRow10(b + 20u, w.z);
+}
+
+fn density10(lbase: u32, w: AxisW) -> f32 {
+    var raw_density = w.x.x * massSlab10(lbase, w);
+    raw_density += w.x.y * massSlab10(lbase + 101u, w);
+    raw_density += w.x.z * massSlab10(lbase + 202u, w);
+    return raw_density;
+}
+
+fn massRowPair10(r: u32, wza: vec3f, wzb: vec3f) -> vec2f {
+    let m0 = loadMass10(r);
+    let m1 = loadMass10(r + 1u);
+    let m2 = loadMass10(r + 2u);
+    return vec2f(m0 * wza.x + m1 * wza.y + m2 * wza.z, m0 * wzb.x + m1 * wzb.y + m2 * wzb.z);
+}
+
+fn massSlabPair10(b: u32, wa: AxisW, wb: AxisW) -> vec2f {
+    let r0 = massRowPair10(b, wa.z, wb.z);
+    let r1 = massRowPair10(b + 10u, wa.z, wb.z);
+    let r2 = massRowPair10(b + 20u, wa.z, wb.z);
+    return vec2f(wa.y.x * r0.x + wa.y.y * r1.x + wa.y.z * r2.x,
+                 wb.y.x * r0.y + wb.y.y * r1.y + wb.y.z * r2.y);
+}
+
+fn densityPair10(lbase: u32, wa: AxisW, wb: AxisW) -> vec2f {
+    let s0 = massSlabPair10(lbase, wa, wb);
+    let s1 = massSlabPair10(lbase + 101u, wa, wb);
+    let s2 = massSlabPair10(lbase + 202u, wa, wb);
+    var da = wa.x.x * s0.x;
+    da += wa.x.y * s1.x;
+    da += wa.x.z * s2.x;
+    var db = wb.x.x * s0.y;
+    db += wb.x.y * s1.y;
+    db += wb.x.z * s2.y;
+    return vec2f(da, db);
+}
 
 fn scatterSharedRow8(
     row: u32, wxy: f32, txy: vec3f, t2: vec3f,
@@ -92,104 +259,194 @@ fn scatterSharedRow10(
     atomicAdd(&s_vz10[row + 2u], i32(m2.z));
 }
 
-fn scatterGlobalRow(
-    row: i32, wxy: f32, txy: vec3f, t2: vec3f,
-    wz0: f32, wz1: f32, wz2: f32,
+fn scatterPairRow8(
+    row: u32,
+    wxya: f32, txya: vec3f, t2a: vec3f, wza: vec3f,
+    wxyb: f32, txyb: vec3f, t2b: vec3f, wzb: vec3f,
 ) {
-    let m0 = (txy - t2) * (wxy * wz0);
-    atomicAdd(&cells[row].vx, i32(m0.x));
-    atomicAdd(&cells[row].vy, i32(m0.y));
-    atomicAdd(&cells[row].vz, i32(m0.z));
+    let m0 = (txya - t2a) * (wxya * wza.x) + (txyb - t2b) * (wxyb * wzb.x);
+    atomicAdd(&s_vx8[row], i32(m0.x));
+    atomicAdd(&s_vy8[row], i32(m0.y));
+    atomicAdd(&s_vz8[row], i32(m0.z));
 
-    let m1 = txy * (wxy * wz1);
-    atomicAdd(&cells[row + 1].vx, i32(m1.x));
-    atomicAdd(&cells[row + 1].vy, i32(m1.y));
-    atomicAdd(&cells[row + 1].vz, i32(m1.z));
+    let m1 = txya * (wxya * wza.y) + txyb * (wxyb * wzb.y);
+    atomicAdd(&s_vx8[row + 1u], i32(m1.x));
+    atomicAdd(&s_vy8[row + 1u], i32(m1.y));
+    atomicAdd(&s_vz8[row + 1u], i32(m1.z));
 
-    let m2 = (txy + t2) * (wxy * wz2);
-    atomicAdd(&cells[row + 2].vx, i32(m2.x));
-    atomicAdd(&cells[row + 2].vy, i32(m2.y));
-    atomicAdd(&cells[row + 2].vz, i32(m2.z));
+    let m2 = (txya + t2a) * (wxya * wza.z) + (txyb + t2b) * (wxyb * wzb.z);
+    atomicAdd(&s_vx8[row + 2u], i32(m2.x));
+    atomicAdd(&s_vy8[row + 2u], i32(m2.y));
+    atomicAdd(&s_vz8[row + 2u], i32(m2.z));
 }
 
-fn p2g2GlobalParticle(p: u32, stride_x: i32, stride_y: i32, inv_fp: f32, inv_rest: f32) {
-    let pos = pos_buf[p].xyz;
+fn scatterPairRow10(
+    row: u32,
+    wxya: f32, txya: vec3f, t2a: vec3f, wza: vec3f,
+    wxyb: f32, txyb: vec3f, t2b: vec3f, wzb: vec3f,
+) {
+    let m0 = (txya - t2a) * (wxya * wza.x) + (txyb - t2b) * (wxyb * wzb.x);
+    atomicAdd(&s_vx10[row], i32(m0.x));
+    atomicAdd(&s_vy10[row], i32(m0.y));
+    atomicAdd(&s_vz10[row], i32(m0.z));
+
+    let m1 = txya * (wxya * wza.y) + txyb * (wxyb * wzb.y);
+    atomicAdd(&s_vx10[row + 1u], i32(m1.x));
+    atomicAdd(&s_vy10[row + 1u], i32(m1.y));
+    atomicAdd(&s_vz10[row + 1u], i32(m1.z));
+
+    let m2 = (txya + t2a) * (wxya * wza.z) + (txyb + t2b) * (wxyb * wzb.z);
+    atomicAdd(&s_vx10[row + 2u], i32(m2.x));
+    atomicAdd(&s_vy10[row + 2u], i32(m2.y));
+    atomicAdd(&s_vz10[row + 2u], i32(m2.z));
+}
+
+fn scatter8(lbase: u32, w: AxisW, a: Affine) {
+    let wz = w.z;
+    let tx0 = a.vc - a.t0;
+    scatterSharedRow8(lbase,       w.x.x * w.y.x, tx0 - a.t1, a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow8(lbase + 9u,  w.x.x * w.y.y, tx0,        a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow8(lbase + 18u, w.x.x * w.y.z, tx0 + a.t1, a.t2, wz.x, wz.y, wz.z);
+
+    let bx1 = lbase + 71u;
+    scatterSharedRow8(bx1,       w.x.y * w.y.x, a.vc - a.t1, a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow8(bx1 + 9u,  w.x.y * w.y.y, a.vc,        a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow8(bx1 + 18u, w.x.y * w.y.z, a.vc + a.t1, a.t2, wz.x, wz.y, wz.z);
+
+    let bx2 = lbase + 142u;
+    let tx2 = a.vc + a.t0;
+    scatterSharedRow8(bx2,       w.x.z * w.y.x, tx2 - a.t1, a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow8(bx2 + 9u,  w.x.z * w.y.y, tx2,        a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow8(bx2 + 18u, w.x.z * w.y.z, tx2 + a.t1, a.t2, wz.x, wz.y, wz.z);
+}
+
+fn scatterPair8(lbase: u32, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
+    let ta0 = a.vc - a.t0;
+    let tb0 = b.vc - b.t0;
+    scatterPairRow8(lbase,       wa.x.x * wa.y.x, ta0 - a.t1, a.t2, wa.z, wb.x.x * wb.y.x, tb0 - b.t1, b.t2, wb.z);
+    scatterPairRow8(lbase + 9u,  wa.x.x * wa.y.y, ta0,        a.t2, wa.z, wb.x.x * wb.y.y, tb0,        b.t2, wb.z);
+    scatterPairRow8(lbase + 18u, wa.x.x * wa.y.z, ta0 + a.t1, a.t2, wa.z, wb.x.x * wb.y.z, tb0 + b.t1, b.t2, wb.z);
+
+    let bx1 = lbase + 71u;
+    scatterPairRow8(bx1,       wa.x.y * wa.y.x, a.vc - a.t1, a.t2, wa.z, wb.x.y * wb.y.x, b.vc - b.t1, b.t2, wb.z);
+    scatterPairRow8(bx1 + 9u,  wa.x.y * wa.y.y, a.vc,        a.t2, wa.z, wb.x.y * wb.y.y, b.vc,        b.t2, wb.z);
+    scatterPairRow8(bx1 + 18u, wa.x.y * wa.y.z, a.vc + a.t1, a.t2, wa.z, wb.x.y * wb.y.z, b.vc + b.t1, b.t2, wb.z);
+
+    let bx2 = lbase + 142u;
+    let ta2 = a.vc + a.t0;
+    let tb2 = b.vc + b.t0;
+    scatterPairRow8(bx2,       wa.x.z * wa.y.x, ta2 - a.t1, a.t2, wa.z, wb.x.z * wb.y.x, tb2 - b.t1, b.t2, wb.z);
+    scatterPairRow8(bx2 + 9u,  wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z);
+    scatterPairRow8(bx2 + 18u, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z);
+}
+
+fn scatter10(lbase: u32, w: AxisW, a: Affine) {
+    let wz = w.z;
+    let tx0 = a.vc - a.t0;
+    scatterSharedRow10(lbase,       w.x.x * w.y.x, tx0 - a.t1, a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow10(lbase + 10u, w.x.x * w.y.y, tx0,        a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow10(lbase + 20u, w.x.x * w.y.z, tx0 + a.t1, a.t2, wz.x, wz.y, wz.z);
+
+    let bx1 = lbase + 101u;
+    scatterSharedRow10(bx1,       w.x.y * w.y.x, a.vc - a.t1, a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow10(bx1 + 10u, w.x.y * w.y.y, a.vc,        a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow10(bx1 + 20u, w.x.y * w.y.z, a.vc + a.t1, a.t2, wz.x, wz.y, wz.z);
+
+    let bx2 = lbase + 202u;
+    let tx2 = a.vc + a.t0;
+    scatterSharedRow10(bx2,       w.x.z * w.y.x, tx2 - a.t1, a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow10(bx2 + 10u, w.x.z * w.y.y, tx2,        a.t2, wz.x, wz.y, wz.z);
+    scatterSharedRow10(bx2 + 20u, w.x.z * w.y.z, tx2 + a.t1, a.t2, wz.x, wz.y, wz.z);
+}
+
+fn scatterPair10(lbase: u32, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
+    let ta0 = a.vc - a.t0;
+    let tb0 = b.vc - b.t0;
+    scatterPairRow10(lbase,       wa.x.x * wa.y.x, ta0 - a.t1, a.t2, wa.z, wb.x.x * wb.y.x, tb0 - b.t1, b.t2, wb.z);
+    scatterPairRow10(lbase + 10u, wa.x.x * wa.y.y, ta0,        a.t2, wa.z, wb.x.x * wb.y.y, tb0,        b.t2, wb.z);
+    scatterPairRow10(lbase + 20u, wa.x.x * wa.y.z, ta0 + a.t1, a.t2, wa.z, wb.x.x * wb.y.z, tb0 + b.t1, b.t2, wb.z);
+
+    let bx1 = lbase + 101u;
+    scatterPairRow10(bx1,       wa.x.y * wa.y.x, a.vc - a.t1, a.t2, wa.z, wb.x.y * wb.y.x, b.vc - b.t1, b.t2, wb.z);
+    scatterPairRow10(bx1 + 10u, wa.x.y * wa.y.y, a.vc,        a.t2, wa.z, wb.x.y * wb.y.y, b.vc,        b.t2, wb.z);
+    scatterPairRow10(bx1 + 20u, wa.x.y * wa.y.z, a.vc + a.t1, a.t2, wa.z, wb.x.y * wb.y.z, b.vc + b.t1, b.t2, wb.z);
+
+    let bx2 = lbase + 202u;
+    let ta2 = a.vc + a.t0;
+    let tb2 = b.vc + b.t0;
+    scatterPairRow10(bx2,       wa.x.z * wa.y.x, ta2 - a.t1, a.t2, wa.z, wb.x.z * wb.y.x, tb2 - b.t1, b.t2, wb.z);
+    scatterPairRow10(bx2 + 10u, wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z);
+    scatterPairRow10(bx2 + 20u, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z);
+}
+
+fn p2gGlobal(pos: vec3f, data: VelCData, inv_fp: f32, inv_rest: f32, four_dt: f32) {
     let cell_idx = floor(pos);
+    let cx = i32(cell_idx.x);
+    let cy = i32(cell_idx.y);
+    let cz = i32(cell_idx.z);
+    if (cx < 1 || cx >= box_x - 1 || cy < 1 || cy >= box_y - 1 || cz < 1 || cz >= box_z - 1) { return; }
+
     let d = pos - (cell_idx + 0.5);
-    let w0 = 0.5 * (0.5 - d) * (0.5 - d);
-    let w1 = 0.75 - d * d;
-    let w2 = 0.5 * (0.5 + d) * (0.5 + d);
-
-    let wx0 = w0.x; let wx1 = w1.x; let wx2 = w2.x;
-    let wy0 = w0.y; let wy1 = w1.y; let wy2 = w2.y;
-    let wz0 = w0.z; let wz1 = w1.z; let wz2 = w2.z;
-
-    let ix = i32(cell_idx.x);
-    let iy = i32(cell_idx.y);
-    let iz = i32(cell_idx.z);
-    let gbase = (ix - 1) * stride_x + (iy - 1) * stride_y + (iz - 1);
+    let w = axisWeights(d);
 
     var raw_density = 0.0;
-    for (var gx = 0; gx < 3; gx++) {
-        let wx = select(select(wx0, wx1, gx == 1), wx2, gx == 2);
-        let gbx = gbase + gx * stride_x;
-        let r0 = f32(cells[gbx].mass) * wz0 + f32(cells[gbx + 1].mass) * wz1 + f32(cells[gbx + 2].mass) * wz2;
-        let g1 = gbx + stride_y;
-        let r1 = f32(cells[g1].mass) * wz0 + f32(cells[g1 + 1].mass) * wz1 + f32(cells[g1 + 2].mass) * wz2;
-        let g2 = gbx + 2 * stride_y;
-        let r2 = f32(cells[g2].mass) * wz0 + f32(cells[g2 + 1].mass) * wz1 + f32(cells[g2 + 2].mass) * wz2;
-        raw_density += wx * (wy0 * r0 + wy1 * r1 + wy2 * r2);
+    let bz0 = u32(cz - 1) >> 3u;
+    for (var dx = 0; dx < 3; dx++) {
+        let ux = u32(cx + dx - 1);
+        let bx_off = (ux >> 3u) * blocks_y;
+        let lx = (ux & 7u) << 6u;
+        let wx = w.x[dx];
+        for (var dy = 0; dy < 3; dy++) {
+            let uy = u32(cy + dy - 1);
+            let bxy = (bx_off + (uy >> 3u)) * blocks_z;
+            let lxy = lx | ((uy & 7u) << 3u);
+            let wxy = wx * w.y[dy];
+            var bz = bz0;
+            var s1 = brick_mass.map[bxy + bz];
+            for (var dz = 0; dz < 3; dz++) {
+                let uz = u32(cz + dz - 1);
+                let nbz = uz >> 3u;
+                if (nbz != bz) { bz = nbz; s1 = brick_mass.map[bxy + bz]; }
+                if (s1 > 0) {
+                    let ci = ((u32(s1) - 1u) << 9u) | lxy | (uz & 7u);
+                    raw_density += wxy * w.z[dz] * f32(brick_mass.cells[ci]);
+                }
+            }
+        }
     }
+    raw_density *= inv_fp;
 
-    let vp = vel_buf[p];
-    let v0 = unpack2x16float(vp.x);
-    let v1 = unpack2x16float(vp.y);
-    let vel = vec3f(v0, v1.x);
-    let c8 = v1.y;
-
-    let cp = c_mats[p];
-    let p0 = unpack2x16float(cp.x);
-    let p1 = unpack2x16float(cp.y);
-    let p2 = unpack2x16float(cp.z);
-    let p3 = unpack2x16float(cp.w);
-
-    let density = raw_density * inv_fp;
-    let volume = 1.0 / density;
-    let ratio = density * inv_rest;
-    let r2 = ratio * ratio;
-    let pressure = max(-0.0, stiffness * (r2 * r2 * ratio - 1.0));
-
-    let c0 = p0.x; let c1 = p0.y; let c2 = p1.x;
-    let c3 = p1.y; let c4 = p2.x; let c5 = p2.y;
-    let c6 = p3.x; let c7 = p3.y;
-
-    let dt = sim_state.sim_dt;
-    let alpha = 4.0 * dt * volume * dynamic_viscosity;
-    let p_diag = 4.0 * dt * volume * pressure;
-    let s01 = c3 + c1;
-    let s02 = c6 + c2;
-    let s12 = c7 + c5;
-
-    let t0 = vec3f(c0 - 2.0 * alpha * c0 + p_diag, c1 - alpha * s01, c2 - alpha * s02) * fixed_point_multiplier;
-    let t1 = vec3f(c3 - alpha * s01, c4 - 2.0 * alpha * c4 + p_diag, c5 - alpha * s12) * fixed_point_multiplier;
-    let t2 = vec3f(c6 - alpha * s02, c7 - alpha * s12, c8 - 2.0 * alpha * c8 + p_diag) * fixed_point_multiplier;
-    let vc = fma(-vec3f(d.z), t2, fma(-vec3f(d.y), t1, fma(-vec3f(d.x), t0, vel * fixed_point_multiplier)));
-
-    let tx0 = vc - t0;
-    scatterGlobalRow(gbase,              wx0 * wy0, tx0 - t1, t2, wz0, wz1, wz2);
-    scatterGlobalRow(gbase + stride_y,   wx0 * wy1, tx0,      t2, wz0, wz1, wz2);
-    scatterGlobalRow(gbase + 2*stride_y, wx0 * wy2, tx0 + t1, t2, wz0, wz1, wz2);
-
-    let gb1 = gbase + stride_x;
-    scatterGlobalRow(gb1,              wx1 * wy0, vc - t1, t2, wz0, wz1, wz2);
-    scatterGlobalRow(gb1 + stride_y,   wx1 * wy1, vc,      t2, wz0, wz1, wz2);
-    scatterGlobalRow(gb1 + 2*stride_y, wx1 * wy2, vc + t1, t2, wz0, wz1, wz2);
-
-    let gb2 = gbase + 2 * stride_x;
-    let tx2 = vc + t0;
-    scatterGlobalRow(gb2,              wx2 * wy0, tx2 - t1, t2, wz0, wz1, wz2);
-    scatterGlobalRow(gb2 + stride_y,   wx2 * wy1, tx2,      t2, wz0, wz1, wz2);
-    scatterGlobalRow(gb2 + 2*stride_y, wx2 * wy2, tx2 + t1, t2, wz0, wz1, wz2);
+    let a = particleAffine(data, d, raw_density, inv_rest, four_dt);
+    for (var dx = 0; dx < 3; dx++) {
+        let ux = u32(cx + dx - 1);
+        let bx_off = (ux >> 3u) * blocks_y;
+        let lx = (ux & 7u) << 6u;
+        let wx = w.x[dx];
+        let tx = a.vc + f32(dx - 1) * a.t0;
+        for (var dy = 0; dy < 3; dy++) {
+            let uy = u32(cy + dy - 1);
+            let bxy = (bx_off + (uy >> 3u)) * blocks_z;
+            let lxy = lx | ((uy & 7u) << 3u);
+            let wxy = wx * w.y[dy];
+            let txy = tx + f32(dy - 1) * a.t1;
+            var bz = bz0;
+            var s1 = brick_mass.map[bxy + bz];
+            for (var dz = 0; dz < 3; dz++) {
+                let uz = u32(cz + dz - 1);
+                let nbz = uz >> 3u;
+                if (nbz != bz) { bz = nbz; s1 = brick_mass.map[bxy + bz]; }
+                if (s1 > 0) {
+                    let ci = ((u32(s1) - 1u) << 9u) | lxy | (uz & 7u);
+                    if (brick_mass.cells[ci] > 0) {
+                        let m = (txy + f32(dz - 1) * a.t2) * (wxy * w.z[dz]);
+                        atomicAdd(&brick_vel.cells[ci].vx, i32(m.x));
+                        atomicAdd(&brick_vel.cells[ci].vy, i32(m.y));
+                        atomicAdd(&brick_vel.cells[ci].vz, i32(m.z));
+                    }
+                }
+            }
+        }
+    }
 }
 
 @compute @workgroup_size(128)
@@ -197,163 +454,163 @@ fn p2g_2_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
+    let e = wg.x + wg.y * 32768u;
+    if (e >= b6_indirect.w) { return; }
     let lid = lid_v.x;
-    if (wg.x == 0u && lid == 0u) {
-        atomicStore(&other_indirect[0], 0u);
-    }
 
-    let b = active_b6[wg.x];
-    let bz = b % b6_z;
-    let rem = b / b6_z;
-    let by = rem % b6_y;
-    let bx = rem / b6_y;
-    let ox = i32(bx * 6u);
-    let oy = i32(by * 6u);
-    let oz = i32(bz * 6u);
-    let stride_y = box_z;
-    let stride_x = box_y * box_z;
-
-    let ty0 = (lid >> 3u) & 7u;
-    let tz0 = lid & 7u;
-    let tx_init = lid >> 6u;
-    let gy0 = oy + i32(ty0) - 1;
-    let gz0 = oz + i32(tz0) - 1;
-    let yz_in = gy0 >= 0 && gy0 < box_y && gz0 >= 0 && gz0 < box_z;
-    let yz_off = gy0 * stride_y + gz0;
-    let base_si = ty0 * 9u + tz0;
-
-    for (var k = 0u; k < 4u; k++) {
-        let tx = tx_init + k * 2u;
-        let si = tx * 75u + base_si;
-        let gx = ox + i32(tx) - 1;
-        var m = 0.0;
-        if (yz_in && gx >= 0 && gx < box_x) {
-            m = f32(cells[gx * stride_x + yz_off].mass);
-        }
-        s_mass8[si] = m;
-        atomicStore(&s_vx8[si], 0);
-        atomicStore(&s_vy8[si], 0);
-        atomicStore(&s_vz8[si], 0);
-    }
-    workgroupBarrier();
-
-    let range = bin_ranges[b];
-    let start = range.x;
-    let end = range.y;
-    let count = end - start;
-    let n_iters = (count + 127u) >> 7u;
-    let warp = lid >> 5u;
-    let w_step = max(n_iters >> 2u, 1u);
-    let iter0 = (warp * w_step) % max(n_iters, 1u);
-
+    let ab = active_bins[e];
+    let start = ab.y;
+    let end = ab.z;
+    let origin = ab.w;
+    let ox = i32(origin >> 20u);
+    let oy = i32((origin >> 10u) & 1023u);
+    let oz = i32(origin & 1023u);
+    let interior = ox >= 1 && ox + 6 < box_x && oy >= 1 && oy + 6 < box_y && oz >= 1 && oz + 6 < box_z;
     let inv_fp = 1.0 / fixed_point_multiplier;
+    let blocks_yz = blocks_y * blocks_z;
+
+    {
+        let ty0 = (lid >> 3u) & 7u;
+        let tz0 = lid & 7u;
+        let tx_init = lid >> 6u;
+        let gy0 = oy + i32(ty0) - 1;
+        let gz0 = oz + i32(tz0) - 1;
+        let base_si = ty0 * 9u + tz0;
+        let yz_in = gy0 >= 0 && gy0 < box_y && gz0 >= 0 && gz0 < box_z;
+        let ugy = u32(max(gy0, 0));
+        let ugz = u32(max(gz0, 0));
+        let byz = (ugy >> 3u) * blocks_z + (ugz >> 3u);
+        let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
+        var cur_bx = 0xFFFFFFFFu;
+        var cur_s1 = 0;
+
+        if (interior) {
+            let base_s = tx_init * 71u + base_si;
+            for (var k = 0u; k < 4u; k++) {
+                let gx = u32(ox + i32(tx_init + k * 2u) - 1);
+                let nbx = gx >> 3u;
+                if (nbx != cur_bx) { cur_bx = nbx; cur_s1 = brick_mass.map[nbx * blocks_yz + byz]; }
+                let si = base_s + k * 142u;
+                if (cur_s1 > 0) {
+                    storeMass8(si, ((u32(cur_s1) - 1u) << 9u) | ((gx & 7u) << 6u) | lyz, inv_fp);
+                } else {
+                    zeroMass8(si);
+                }
+            }
+        } else {
+            for (var k = 0u; k < 4u; k++) {
+                let tx = tx_init + k * 2u;
+                let si = tx * 71u + base_si;
+                let gx = ox + i32(tx) - 1;
+                if (yz_in && gx >= 0 && gx < box_x) {
+                    let ugx = u32(gx);
+                    let nbx = ugx >> 3u;
+                    if (nbx != cur_bx) { cur_bx = nbx; cur_s1 = brick_mass.map[nbx * blocks_yz + byz]; }
+                    if (cur_s1 > 0) {
+                        storeMass8(si, ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | lyz, inv_fp);
+                    } else {
+                        zeroMass8(si);
+                    }
+                } else {
+                    zeroMass8(si);
+                }
+            }
+        }
+    }
+    workgroupBarrier();
+
+    let count = end - start;
+    let nq = ab.x >> 20u;
+    let np = (ab.x >> 10u) & 1023u;
+    let ns = ab.x & 1023u;
+    let np_all = 2u * nq + np;
+    let n_in = 2u * np_all + ns;
+    let n_oob = count - n_in;
+    let o = vec3i(ox, oy, oz);
     let inv_rest = 1.0 / rest_density;
+    let four_dt = 4.0 * sim_state.sim_dt;
 
-    for (var it = 0u; it < n_iters; it++) {
-        let k = it + iter0;
-        let real_it = select(k, k - n_iters, k >= n_iters);
-        let p = start + (real_it << 7u) + lid;
-        if (p >= end) { continue; }
+    for (var pi = lid; pi < np_all; pi += 128u) {
+        let pa = group_perm[start + 2u * pi];
+        let pb = group_perm[start + 2u * pi + 1u];
+        let pva = pos_buf[pa];
+        let pvb = pos_buf[pb];
+        let raw_a = vel_cmat_buf[u32(pva.w)];
+        let raw_b = vel_cmat_buf[u32(pvb.w)];
+        let cell = floor(pva.xyz);
+        let l = vec3u(vec3i(cell) - o);
+        let lbase = l.x * 71u + l.y * 9u + l.z;
+        let da = pva.xyz - (cell + 0.5);
+        let db = pvb.xyz - (cell + 0.5);
+        let wa = axisWeights(da);
+        let wb = axisWeights(db);
+        let dens = densityPair8(lbase, wa, wb);
+        let fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
+        let fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
+        if (p2g2_pair_scatter) {
+            scatterPair8(lbase, wa, fa, wb, fb);
+        } else {
+            scatter8(lbase, wa, fa);
+            scatter8(lbase, wb, fb);
+        }
+    }
 
-        let pos = pos_buf[p].xyz;
-        let cell_idx = floor(pos);
-        let d = pos - (cell_idx + 0.5);
-        let w0 = 0.5 * (0.5 - d) * (0.5 - d);
-        let w1 = 0.75 - d * d;
-        let w2 = 0.5 * (0.5 + d) * (0.5 + d);
+    let s_base_g = start + 2u * np_all;
+    for (var si = lid; si < ns; si += 128u) {
+        let pv = pos_buf[group_perm[s_base_g + si]];
+        let data = loadVelC(u32(pv.w));
+        let cell = floor(pv.xyz);
+        let l = vec3u(vec3i(cell) - o);
+        let lbase = l.x * 71u + l.y * 9u + l.z;
+        let d = pv.xyz - (cell + 0.5);
+        let w = axisWeights(d);
+        scatter8(lbase, w, particleAffine(data, d, density8(lbase, w), inv_rest, four_dt));
+    }
 
-        let wx0 = w0.x; let wx1 = w1.x; let wx2 = w2.x;
-        let wy0 = w0.y; let wy1 = w1.y; let wy2 = w2.y;
-        let wz0 = w0.z; let wz1 = w1.z; let wz2 = w2.z;
-
-        let lx = u32(i32(cell_idx.x) - ox);
-        let ly = u32(i32(cell_idx.y) - oy);
-        let lz = u32(i32(cell_idx.z) - oz);
-        let lbase = lx * 75u + ly * 9u + lz;
-
-        let r00 = s_mass8[lbase] * wz0 + s_mass8[lbase + 1u] * wz1 + s_mass8[lbase + 2u] * wz2;
-        let r01 = s_mass8[lbase + 9u] * wz0 + s_mass8[lbase + 10u] * wz1 + s_mass8[lbase + 11u] * wz2;
-        let r02 = s_mass8[lbase + 18u] * wz0 + s_mass8[lbase + 19u] * wz1 + s_mass8[lbase + 20u] * wz2;
-        var raw_density = wx0 * (wy0 * r00 + wy1 * r01 + wy2 * r02);
-
-        let b1 = lbase + 75u;
-        let r10 = s_mass8[b1] * wz0 + s_mass8[b1 + 1u] * wz1 + s_mass8[b1 + 2u] * wz2;
-        let r11 = s_mass8[b1 + 9u] * wz0 + s_mass8[b1 + 10u] * wz1 + s_mass8[b1 + 11u] * wz2;
-        let r12 = s_mass8[b1 + 18u] * wz0 + s_mass8[b1 + 19u] * wz1 + s_mass8[b1 + 20u] * wz2;
-        raw_density += wx1 * (wy0 * r10 + wy1 * r11 + wy2 * r12);
-
-        let b2 = lbase + 150u;
-        let r20 = s_mass8[b2] * wz0 + s_mass8[b2 + 1u] * wz1 + s_mass8[b2 + 2u] * wz2;
-        let r21 = s_mass8[b2 + 9u] * wz0 + s_mass8[b2 + 10u] * wz1 + s_mass8[b2 + 11u] * wz2;
-        let r22 = s_mass8[b2 + 18u] * wz0 + s_mass8[b2 + 19u] * wz1 + s_mass8[b2 + 20u] * wz2;
-        raw_density += wx2 * (wy0 * r20 + wy1 * r21 + wy2 * r22);
-
-        let vp = vel_buf[p];
-        let v0 = unpack2x16float(vp.x);
-        let v1 = unpack2x16float(vp.y);
-        let vel = vec3f(v0, v1.x);
-        let c8 = v1.y;
-
-        let cp = c_mats[p];
-        let p0 = unpack2x16float(cp.x);
-        let p1 = unpack2x16float(cp.y);
-        let p2 = unpack2x16float(cp.z);
-        let p3 = unpack2x16float(cp.w);
-
-        let density = raw_density * inv_fp;
-        let volume = 1.0 / density;
-        let ratio = density * inv_rest;
-        let r2 = ratio * ratio;
-        let pressure = max(-0.0, stiffness * (r2 * r2 * ratio - 1.0));
-
-        let c0 = p0.x; let c1 = p0.y; let c2 = p1.x;
-        let c3 = p1.y; let c4 = p2.x; let c5 = p2.y;
-        let c6 = p3.x; let c7 = p3.y;
-
-        let dt = sim_state.sim_dt;
-    let alpha = 4.0 * dt * volume * dynamic_viscosity;
-        let p_diag = 4.0 * dt * volume * pressure;
-        let s01 = c3 + c1;
-        let s02 = c6 + c2;
-        let s12 = c7 + c5;
-
-        let t0 = vec3f(c0 - 2.0 * alpha * c0 + p_diag, c1 - alpha * s01, c2 - alpha * s02) * fixed_point_multiplier;
-        let t1 = vec3f(c3 - alpha * s01, c4 - 2.0 * alpha * c4 + p_diag, c5 - alpha * s12) * fixed_point_multiplier;
-        let t2 = vec3f(c6 - alpha * s02, c7 - alpha * s12, c8 - 2.0 * alpha * c8 + p_diag) * fixed_point_multiplier;
-        let vc = fma(-vec3f(d.z), t2, fma(-vec3f(d.y), t1, fma(-vec3f(d.x), t0, vel * fixed_point_multiplier)));
-
-        let tx0 = vc - t0;
-        scatterSharedRow8(lbase,       wx0 * wy0, tx0 - t1, t2, wz0, wz1, wz2);
-        scatterSharedRow8(lbase + 9u,  wx0 * wy1, tx0,      t2, wz0, wz1, wz2);
-        scatterSharedRow8(lbase + 18u, wx0 * wy2, tx0 + t1, t2, wz0, wz1, wz2);
-
-        let bx1 = lbase + 75u;
-        scatterSharedRow8(bx1,       wx1 * wy0, vc - t1, t2, wz0, wz1, wz2);
-        scatterSharedRow8(bx1 + 9u,  wx1 * wy1, vc,      t2, wz0, wz1, wz2);
-        scatterSharedRow8(bx1 + 18u, wx1 * wy2, vc + t1, t2, wz0, wz1, wz2);
-
-        let bx2 = lbase + 150u;
-        let tx2 = vc + t0;
-        scatterSharedRow8(bx2,       wx2 * wy0, tx2 - t1, t2, wz0, wz1, wz2);
-        scatterSharedRow8(bx2 + 9u,  wx2 * wy1, tx2,      t2, wz0, wz1, wz2);
-        scatterSharedRow8(bx2 + 18u, wx2 * wy2, tx2 + t1, t2, wz0, wz1, wz2);
+    if (n_oob > 0u) {
+        for (var oi = lid; oi < n_oob; oi += 128u) {
+            let pv = pos_buf[group_perm[start + n_in + oi]];
+            p2gGlobal(pv.xyz, loadVelC(u32(pv.w)), inv_fp, inv_rest, four_dt);
+        }
     }
 
     workgroupBarrier();
 
-    for (var k = 0u; k < 4u; k++) {
-        let tx = tx_init + k * 2u;
-        let si = tx * 75u + base_si;
-        let vx = atomicLoad(&s_vx8[si]);
-        let vy = atomicLoad(&s_vy8[si]);
-        let vz = atomicLoad(&s_vz8[si]);
-        if (s_mass8[si] > 0.0 && (vx | vy | vz) != 0) {
-            let gx = ox + i32(tx) - 1;
-            if (yz_in && gx >= 0 && gx < box_x) {
-                let gi = gx * stride_x + yz_off;
-                if (vx != 0) { atomicAdd(&cells[gi].vx, vx); }
-                if (vy != 0) { atomicAdd(&cells[gi].vy, vy); }
-                if (vz != 0) { atomicAdd(&cells[gi].vz, vz); }
+    {
+        let ty0 = (lid >> 3u) & 7u;
+        let tz0 = lid & 7u;
+        let tx_init = lid >> 6u;
+        let gy0 = oy + i32(ty0) - 1;
+        let gz0 = oz + i32(tz0) - 1;
+        let base_si = ty0 * 9u + tz0;
+        let yz_in = gy0 >= 0 && gy0 < box_y && gz0 >= 0 && gz0 < box_z;
+        let ugy = u32(max(gy0, 0));
+        let ugz = u32(max(gz0, 0));
+        let byz = (ugy >> 3u) * blocks_z + (ugz >> 3u);
+        let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
+        var cur_bx = 0xFFFFFFFFu;
+        var cur_s1 = 0;
+        for (var k = 0u; k < 4u; k++) {
+            let tx = tx_init + k * 2u;
+            let si = tx * 71u + base_si;
+            if (loadMass8(si) > 0.0) {
+                let vx = atomicLoad(&s_vx8[si]);
+                let vy = atomicLoad(&s_vy8[si]);
+                let vz = atomicLoad(&s_vz8[si]);
+                if ((vx | vy | vz) != 0) {
+                    let gx = ox + i32(tx) - 1;
+                    if (interior || (yz_in && gx >= 0 && gx < box_x)) {
+                        let ugx = u32(gx);
+                        let nbx = ugx >> 3u;
+                        if (nbx != cur_bx) { cur_bx = nbx; cur_s1 = brick_mass.map[nbx * blocks_yz + byz]; }
+                        if (cur_s1 > 0) {
+                            let gi = ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | lyz;
+                            if (vx != 0) { atomicAdd(&brick_vel.cells[gi].vx, vx); }
+                            if (vy != 0) { atomicAdd(&brick_vel.cells[gi].vy, vy); }
+                            if (vz != 0) { atomicAdd(&brick_vel.cells[gi].vz, vz); }
+                        }
+                    }
+                }
             }
         }
     }
@@ -364,169 +621,159 @@ fn p2g_2_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
+    let e = wg.x + wg.y * 32768u;
+    if (e >= b6_indirect.w) { return; }
     let lid = lid_v.x;
-    if (wg.x == 0u && lid == 0u) {
-        atomicStore(&other_indirect[0], 0u);
-    }
 
-    let b = active_b6[wg.x];
-    let bz = b % b6_z;
-    let rem = b / b6_z;
-    let by = rem % b6_y;
-    let bx = rem / b6_y;
-    let ox = i32(bx * 6u);
-    let oy = i32(by * 6u);
-    let oz = i32(bz * 6u);
-    let stride_y = box_z;
-    let stride_x = box_y * box_z;
-
-    // Cooperative load of 10x10x10 halo (16,000 B <= 16,384 B) covering ix in [ox-1..ox+6]!
-    for (var i = lid; i < 1000u; i += 256u) {
-        let tx = (i * 41u) >> 12u;
-        let rem10 = i - tx * 100u;
-        let ty = (rem10 * 205u) >> 11u;
-        let tz = rem10 - ty * 10u;
-        let gx = ox + i32(tx) - 2;
-        let gy = oy + i32(ty) - 2;
-        let gz = oz + i32(tz) - 2;
-        var m = 0.0;
-        if (gx >= 0 && gx < box_x && gy >= 0 && gy < box_y && gz >= 0 && gz < box_z) {
-            m = f32(cells[gx * stride_x + gy * stride_y + gz].mass);
-        }
-        s_mass10[i] = m;
-        atomicStore(&s_vx10[i], 0);
-        atomicStore(&s_vy10[i], 0);
-        atomicStore(&s_vz10[i], 0);
-    }
-    workgroupBarrier();
-
-    let range = bin_ranges[b];
-    let start = range.x;
-    let end = range.y;
-    let count = end - start;
-    let n_iters = (count + 255u) >> 8u;
-    let warp = lid >> 5u;
-    let w_step = max(n_iters >> 3u, 1u);
-    let iter0 = (warp * w_step) % max(n_iters, 1u);
-
+    let ab = active_bins[e];
+    let start = ab.y;
+    let end = ab.z;
+    let orig = ab.w;
+    let ox = i32(orig >> 20u);
+    let oy = i32((orig >> 10u) & 1023u);
+    let oz = i32(orig & 1023u);
+    let interior = ox >= 2 && ox + 7 < box_x && oy >= 2 && oy + 7 < box_y && oz >= 2 && oz + 7 < box_z;
     let inv_fp = 1.0 / fixed_point_multiplier;
-    let inv_rest = 1.0 / rest_density;
+    var cur_bi = 0xFFFFFFFFu;
+    var cur_s1 = 0;
 
-    for (var it = 0u; it < n_iters; it++) {
-        let k = it + iter0;
-        let real_it = select(k, k - n_iters, k >= n_iters);
-        let p = start + (real_it << 8u) + lid;
-        if (p >= end) { continue; }
-
-        let pos = pos_buf[p].xyz;
-        let cell_idx = floor(pos);
-        let plx = i32(cell_idx.x) - ox + 1;
-        let ply = i32(cell_idx.y) - oy + 1;
-        let plz = i32(cell_idx.z) - oz + 1;
-
-        if (u32(plx) >= 8u || u32(ply) >= 8u || u32(plz) >= 8u) {
-            p2g2GlobalParticle(p, stride_x, stride_y, inv_fp, inv_rest);
-            continue;
-        }
-
-        let d = pos - (cell_idx + 0.5);
-        let w0 = 0.5 * (0.5 - d) * (0.5 - d);
-        let w1 = 0.75 - d * d;
-        let w2 = 0.5 * (0.5 + d) * (0.5 + d);
-
-        let wx0 = w0.x; let wx1 = w1.x; let wx2 = w2.x;
-        let wy0 = w0.y; let wy1 = w1.y; let wy2 = w2.y;
-        let wz0 = w0.z; let wz1 = w1.z; let wz2 = w2.z;
-
-        let lbase = u32(plx) * 100u + u32(ply) * 10u + u32(plz);
-
-        let r00 = s_mass10[lbase] * wz0 + s_mass10[lbase + 1u] * wz1 + s_mass10[lbase + 2u] * wz2;
-        let r01 = s_mass10[lbase + 10u] * wz0 + s_mass10[lbase + 11u] * wz1 + s_mass10[lbase + 12u] * wz2;
-        let r02 = s_mass10[lbase + 20u] * wz0 + s_mass10[lbase + 21u] * wz1 + s_mass10[lbase + 22u] * wz2;
-        var raw_density = wx0 * (wy0 * r00 + wy1 * r01 + wy2 * r02);
-
-        let b1 = lbase + 100u;
-        let r10 = s_mass10[b1] * wz0 + s_mass10[b1 + 1u] * wz1 + s_mass10[b1 + 2u] * wz2;
-        let r11 = s_mass10[b1 + 10u] * wz0 + s_mass10[b1 + 11u] * wz1 + s_mass10[b1 + 12u] * wz2;
-        let r12 = s_mass10[b1 + 20u] * wz0 + s_mass10[b1 + 21u] * wz1 + s_mass10[b1 + 22u] * wz2;
-        raw_density += wx1 * (wy0 * r10 + wy1 * r11 + wy2 * r12);
-
-        let b2 = lbase + 200u;
-        let r20 = s_mass10[b2] * wz0 + s_mass10[b2 + 1u] * wz1 + s_mass10[b2 + 2u] * wz2;
-        let r21 = s_mass10[b2 + 10u] * wz0 + s_mass10[b2 + 11u] * wz1 + s_mass10[b2 + 12u] * wz2;
-        let r22 = s_mass10[b2 + 20u] * wz0 + s_mass10[b2 + 21u] * wz1 + s_mass10[b2 + 22u] * wz2;
-        raw_density += wx2 * (wy0 * r20 + wy1 * r21 + wy2 * r22);
-
-        let vp = vel_buf[p];
-        let v0 = unpack2x16float(vp.x);
-        let v1 = unpack2x16float(vp.y);
-        let vel = vec3f(v0, v1.x);
-        let c8 = v1.y;
-
-        let cp = c_mats[p];
-        let p0 = unpack2x16float(cp.x);
-        let p1 = unpack2x16float(cp.y);
-        let p2 = unpack2x16float(cp.z);
-        let p3 = unpack2x16float(cp.w);
-
-        let density = raw_density * inv_fp;
-        let volume = 1.0 / density;
-        let ratio = density * inv_rest;
-        let r2 = ratio * ratio;
-        let pressure = max(-0.0, stiffness * (r2 * r2 * ratio - 1.0));
-
-        let c0 = p0.x; let c1 = p0.y; let c2 = p1.x;
-        let c3 = p1.y; let c4 = p2.x; let c5 = p2.y;
-        let c6 = p3.x; let c7 = p3.y;
-
-        let dt = sim_state.sim_dt;
-    let alpha = 4.0 * dt * volume * dynamic_viscosity;
-        let p_diag = 4.0 * dt * volume * pressure;
-        let s01 = c3 + c1;
-        let s02 = c6 + c2;
-        let s12 = c7 + c5;
-
-        let t0 = vec3f(c0 - 2.0 * alpha * c0 + p_diag, c1 - alpha * s01, c2 - alpha * s02) * fixed_point_multiplier;
-        let t1 = vec3f(c3 - alpha * s01, c4 - 2.0 * alpha * c4 + p_diag, c5 - alpha * s12) * fixed_point_multiplier;
-        let t2 = vec3f(c6 - alpha * s02, c7 - alpha * s12, c8 - 2.0 * alpha * c8 + p_diag) * fixed_point_multiplier;
-        let vc = fma(-vec3f(d.z), t2, fma(-vec3f(d.y), t1, fma(-vec3f(d.x), t0, vel * fixed_point_multiplier)));
-
-        let tx0 = vc - t0;
-        scatterSharedRow10(lbase,       wx0 * wy0, tx0 - t1, t2, wz0, wz1, wz2);
-        scatterSharedRow10(lbase + 10u, wx0 * wy1, tx0,      t2, wz0, wz1, wz2);
-        scatterSharedRow10(lbase + 20u, wx0 * wy2, tx0 + t1, t2, wz0, wz1, wz2);
-
-        let bx1 = lbase + 100u;
-        scatterSharedRow10(bx1,       wx1 * wy0, vc - t1, t2, wz0, wz1, wz2);
-        scatterSharedRow10(bx1 + 10u, wx1 * wy1, vc,      t2, wz0, wz1, wz2);
-        scatterSharedRow10(bx1 + 20u, wx1 * wy2, vc + t1, t2, wz0, wz1, wz2);
-
-        let bx2 = lbase + 200u;
-        let tx2 = vc + t0;
-        scatterSharedRow10(bx2,       wx2 * wy0, tx2 - t1, t2, wz0, wz1, wz2);
-        scatterSharedRow10(bx2 + 10u, wx2 * wy1, tx2,      t2, wz0, wz1, wz2);
-        scatterSharedRow10(bx2 + 20u, wx2 * wy2, tx2 + t1, t2, wz0, wz1, wz2);
-    }
-
-    workgroupBarrier();
-
-    for (var i = lid; i < 1000u; i += 256u) {
-        let vx = atomicLoad(&s_vx10[i]);
-        let vy = atomicLoad(&s_vy10[i]);
-        let vz = atomicLoad(&s_vz10[i]);
-        if (s_mass10[i] > 0.0 && (vx | vy | vz) != 0) {
+    if (interior) {
+        for (var i = lid; i < 1000u; i += 256u) {
             let tx = (i * 41u) >> 12u;
             let rem10 = i - tx * 100u;
             let ty = (rem10 * 205u) >> 11u;
             let tz = rem10 - ty * 10u;
+            let si = i + tx;
+            let ugx = u32(ox + i32(tx) - 2);
+            let ugy = u32(oy + i32(ty) - 2);
+            let ugz = u32(oz + i32(tz) - 2);
+            let bi = ((ugx >> 3u) * blocks_y + (ugy >> 3u)) * blocks_z + (ugz >> 3u);
+            if (bi != cur_bi) { cur_bi = bi; cur_s1 = brick_mass.map[bi]; }
+            if (cur_s1 > 0) {
+                let gi = ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
+                storeMass10(si, gi, inv_fp);
+            } else {
+                zeroMass10(si);
+            }
+        }
+    } else {
+        for (var i = lid; i < 1000u; i += 256u) {
+            let tx = (i * 41u) >> 12u;
+            let rem10 = i - tx * 100u;
+            let ty = (rem10 * 205u) >> 11u;
+            let tz = rem10 - ty * 10u;
+            let si = i + tx;
             let gx = ox + i32(tx) - 2;
             let gy = oy + i32(ty) - 2;
             let gz = oz + i32(tz) - 2;
             if (gx >= 0 && gx < box_x && gy >= 0 && gy < box_y && gz >= 0 && gz < box_z) {
-                let gi = gx * stride_x + gy * stride_y + gz;
-                if (vx != 0) { atomicAdd(&cells[gi].vx, vx); }
-                if (vy != 0) { atomicAdd(&cells[gi].vy, vy); }
-                if (vz != 0) { atomicAdd(&cells[gi].vz, vz); }
+                let ugx = u32(gx);
+                let ugy = u32(gy);
+                let ugz = u32(gz);
+                let bi = ((ugx >> 3u) * blocks_y + (ugy >> 3u)) * blocks_z + (ugz >> 3u);
+                if (bi != cur_bi) { cur_bi = bi; cur_s1 = brick_mass.map[bi]; }
+                if (cur_s1 > 0) {
+                    let gi = ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
+                    storeMass10(si, gi, inv_fp);
+                } else {
+                    zeroMass10(si);
+                }
+            } else {
+                zeroMass10(si);
+            }
+        }
+    }
+    workgroupBarrier();
+
+    let count = end - start;
+    let nq = ab.x >> 20u;
+    let np = (ab.x >> 10u) & 1023u;
+    let ns = ab.x & 1023u;
+    let np_all = 2u * nq + np;
+    let n_in = 2u * np_all + ns;
+    let n_oob = count - n_in;
+    let o = vec3i(ox, oy, oz);
+    let inv_rest = 1.0 / rest_density;
+    let four_dt = 4.0 * sim_state.sim_dt;
+
+    for (var pi = lid; pi < np_all; pi += 256u) {
+        let pa = group_perm[start + 2u * pi];
+        let pb = group_perm[start + 2u * pi + 1u];
+        let raw_a = vel_cmat_buf[pa];
+        let raw_b = vel_cmat_buf[pb];
+        let pos_a = pos_buf[pa].xyz;
+        let pos_b = pos_buf[pb].xyz;
+        let cell = floor(pos_a);
+        let l = vec3u(vec3i(cell) - o + 1);
+        let lbase = l.x * 101u + l.y * 10u + l.z;
+        let da = pos_a - (cell + 0.5);
+        let db = pos_b - (cell + 0.5);
+        let wa = axisWeights(da);
+        let wb = axisWeights(db);
+        let dens = densityPair10(lbase, wa, wb);
+        let fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
+        let fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
+        if (p2g2_pair_scatter) {
+            scatterPair10(lbase, wa, fa, wb, fb);
+        } else {
+            scatter10(lbase, wa, fa);
+            scatter10(lbase, wb, fb);
+        }
+    }
+
+    let s_base_g = start + 2u * np_all;
+    for (var si = lid; si < ns; si += 256u) {
+        let p = group_perm[s_base_g + si];
+        let data = loadVelC(p);
+        let pos = pos_buf[p].xyz;
+        let cell = floor(pos);
+        let l = vec3u(vec3i(cell) - o + 1);
+        let lbase = l.x * 101u + l.y * 10u + l.z;
+        let d = pos - (cell + 0.5);
+        let w = axisWeights(d);
+        scatter10(lbase, w, particleAffine(data, d, density10(lbase, w), inv_rest, four_dt));
+    }
+
+    if (n_oob > 0u) {
+        for (var oi = lid; oi < n_oob; oi += 256u) {
+            let p = group_perm[start + n_in + oi];
+            p2gGlobal(pos_buf[p].xyz, loadVelC(p), inv_fp, inv_rest, four_dt);
+        }
+    }
+
+    workgroupBarrier();
+
+    {
+        var f_bi = 0xFFFFFFFFu;
+        var f_s1 = 0;
+        for (var i = lid; i < 1000u; i += 256u) {
+            let tx = (i * 41u) >> 12u;
+            let si = i + tx;
+            if (loadMass10(si) > 0.0) {
+                let vx = atomicLoad(&s_vx10[si]);
+                let vy = atomicLoad(&s_vy10[si]);
+                let vz = atomicLoad(&s_vz10[si]);
+                if ((vx | vy | vz) != 0) {
+                    let rem10 = i - tx * 100u;
+                    let ty = (rem10 * 205u) >> 11u;
+                    let tz = rem10 - ty * 10u;
+                    let gx = ox + i32(tx) - 2;
+                    let gy = oy + i32(ty) - 2;
+                    let gz = oz + i32(tz) - 2;
+                    if (interior || (gx >= 0 && gx < box_x && gy >= 0 && gy < box_y && gz >= 0 && gz < box_z)) {
+                        let ugx = u32(gx);
+                        let ugy = u32(gy);
+                        let ugz = u32(gz);
+                        let bi = ((ugx >> 3u) * blocks_y + (ugy >> 3u)) * blocks_z + (ugz >> 3u);
+                        if (bi != f_bi) { f_bi = bi; f_s1 = brick_mass.map[bi]; }
+                        if (f_s1 > 0) {
+                            let gi = ((u32(f_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
+                            if (vx != 0) { atomicAdd(&brick_vel.cells[gi].vx, vx); }
+                            if (vy != 0) { atomicAdd(&brick_vel.cells[gi].vy, vy); }
+                            if (vz != 0) { atomicAdd(&brick_vel.cells[gi].vz, vz); }
+                        }
+                    }
+                }
             }
         }
     }
