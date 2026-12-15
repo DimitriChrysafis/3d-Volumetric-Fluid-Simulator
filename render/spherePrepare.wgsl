@@ -1,3 +1,25 @@
+// Bin-driven Hi-Z visibility prepare + compaction (@workgroup_size(256), dispatchWorkgroupsIndirect):
+// - One workgroup per surviving 256-particle sub-chunk from bin_cull (surviving[0].x = chunk count, 2D grid)
+// - Read-only unified dynamic W x H hiz pyramid: mega (64px), super (16px), coarse (4px), fmin2 (2px), fine cover (1px)
+// - Zero-bypass close-up mega culling + exact near-plane frustum culling + submerged interior culling (Fluid mode)
+// - Pixel-center exact fine scan with fmin2 2x2-min open bbox + circle-span + interior px-skip emitting a per-splat rect (unorm8x4)
+// - Zero-barrier subgroupBallot compaction (subgroups) or portable workgroup atomic compaction
+
+override box_x: i32 = 228;
+override box_y: i32 = 246;
+override box_z: i32 = 318;
+override blocks_y: u32 = 31u;
+override blocks_z: u32 = 40u;
+override submerge_thr: i32 = 943718;
+override submerge_center_thr: i32 = 1468006;
+
+struct BrickMass {
+    map: array<i32, 35964>,
+    bricks: array<u32, 10240>,
+    hdr: array<u32, 4>,
+    cells: array<i32>,
+}
+
 struct RenderUniforms {
     texel_size: vec2f,
     sphere_size: f32,
@@ -28,20 +50,64 @@ struct CullParams {
     pad2: u32,
 }
 
-const TILE_GRID: i32 = 1024;
-const TILE_GRID_F: f32 = 1024.0;
-const HALF_GRID_F: f32 = 512.0;
+struct HiZParams {
+    w: u32,
+    h: u32,
+    pad_w: u32,
+    pad_h: u32,
+    coarse_w: u32,
+    coarse_h: u32,
+    super_w: u32,
+    super_h: u32,
+    mega_w: u32,
+    mega_h: u32,
+    off_coarse: u32,
+    off_super: u32,
+    off_mega: u32,
+    off_coarse_fmin: u32,
+    off_fmin2: u32,
+    fmin2_w: u32,
+}
+
+// Rect edges sit 1/16 px past the open pixel box so rasterizer vertex snapping never drops a covered pixel
+const RECT_PAD_PX: f32 = 0.0625;
 
 @group(0) @binding(0) var<storage, read> particles: array<vec4f>;
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
-@group(0) @binding(3) var<storage, read> cover: array<u32>;
+@group(0) @binding(3) var<storage, read> hiz: array<u32>;
 @group(0) @binding(4) var<storage, read_write> visible: array<VisibleInstance>;
 @group(0) @binding(5) var<storage, read_write> draw_args: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> coarse: array<u32>;
+@group(0) @binding(6) var<storage, read> surviving: array<vec2<u32>>;
+@group(0) @binding(7) var<storage, read_write> rects: array<u32>;
+@group(0) @binding(8) var<uniform> hiz_params: HiZParams;
+@group(0) @binding(9) var<uniform> cam_water: vec4f;
+@group(0) @binding(10) var<storage, read> brick_mass: BrickMass;
 
 fn depth_key(dist: f32) -> u32 {
     return 0x7f800000u - bitcast<u32>(dist);
+}
+
+fn load_mass(gx: i32, gy: i32, gz: i32) -> i32 {
+    let bi = ((u32(gx) >> 3u) * blocks_y + (u32(gy) >> 3u)) * blocks_z + (u32(gz) >> 3u);
+    let s1 = brick_mass.map[bi];
+    if (s1 <= 0) { return 0; }
+    let ci = ((u32(s1) - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
+    return brick_mass.cells[ci];
+}
+
+fn is_submerged_interior(pos_sim: vec3f) -> bool {
+    let gc = vec3i(floor(pos_sim));
+    if (gc.x < 1 || gc.x >= box_x - 1 || gc.y < 1 || gc.y >= box_y - 1 || gc.z < 1 || gc.z >= box_z - 1) {
+        return false;
+    }
+    let thr = submerge_thr;
+    return load_mass(gc.x, gc.y, gc.z) >= submerge_center_thr
+        && load_mass(gc.x, gc.y + 1, gc.z) >= thr
+        && load_mass(gc.x, gc.y, gc.z + 1) >= thr
+        && load_mass(gc.x, gc.y, gc.z - 1) >= thr
+        && load_mass(gc.x + 1, gc.y, gc.z) >= thr
+        && load_mass(gc.x - 1, gc.y, gc.z) >= thr;
 }
 
 fn value_to_color(value: f32) -> vec3<f32> {
@@ -75,59 +141,56 @@ fn value_to_color(value: f32) -> vec3<f32> {
     return base_color;
 }
 
-@compute @workgroup_size(256)
-fn build_coarse(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= 65536u) { return; }
-    let cx = id.x & 255u;
-    let cy = id.x >> 8u;
-    let fx = cx << 2u;
-    let fy = cy << 2u;
-    var m = 0xffffffffu;
-    for (var dy = 0u; dy < 4u; dy++) {
-        let row = ((fy + dy) << 10u) + fx;
-        let m0 = min(cover[row], cover[row + 1u]);
-        let m1 = min(cover[row + 2u], cover[row + 3u]);
-        m = min(m, min(m0, m1));
-        if (m == 0u) { break; }
-    }
-    coarse[id.x] = m;
-}
-
+/*WG_DECLS*/
 var<workgroup> wg_count: atomic<u32>;
 var<workgroup> wg_base: u32;
+/*END_WG_DECLS*/
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn prepare(
-    @builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    /*PREP_BUILTIN*/ /*END_PREP_BUILTIN*/
 ) {
-    if (lid.x == 0u) {
-        atomicStore(&wg_count, 0u);
-    }
-    workgroupBarrier();
+    let lid = lid_v.x;
+    let n_chunks = surviving[0].x;
+    let chunk_lin = wg.x + wg.y * 32768u;
 
-    let in_range = id.x < cull_params.particle_count;
-    var is_visible = in_range;
+    // Camera-aware F2B traversal emits visible spheres front-to-back (X > Y > Z priority):
+    // reversed views walk the surviving sub-chunks and their lanes backwards
+    let v02 = uniforms.view_matrix[0][2];
+    let v12 = uniforms.view_matrix[1][2];
+    let rev = select(
+        select(uniforms.view_matrix[2][2] > 0.0, v12 > 0.0, abs(v12) >= 0.15),
+        v02 > 0.0,
+        abs(v02) >= 0.15,
+    );
+
+    var is_visible = false;
     var view_pos = vec3f(0.0);
     var speed = 0.0;
+    var rect = 0xFF00FF00u;
 
-    if (in_range) {
-        // Camera-aware F2B traversal emits visible spheres front-to-back (reduces Late-Z overdraw!)
-        let v02 = uniforms.view_matrix[0][2];
-        let rev = select(uniforms.view_matrix[2][2] > 0.0, v02 > 0.0, abs(v02) >= 0.15);
-        let pid = select(id.x, cull_params.particle_count - 1u - id.x, rev);
+    if (chunk_lin < n_chunks) {
+        let span = surviving[1u + select(chunk_lin, n_chunks - 1u - chunk_lin, rev)];
+        let cnt = span.y - span.x;
+        let pid = select(span.x + lid, span.y - 1u - lid, rev);
+        if (lid < cnt && pid < cull_params.particle_count) {
+            is_visible = true;
+            let ps = particles[pid];
+            speed = ps.w;
 
-        let ps = particles[pid];
-        speed = ps.w;
+            let base_r = uniforms.half_size;
+            let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
+            let radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
+            let real_position = ps.xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
+            view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
+            let d = -view_pos.z;
 
-        let base_r = uniforms.half_size;
-        let radius = select(base_r, max(0.88, base_r * 1.50), uniforms.fluid_style != 0u);
-        let real_position = ps.xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
-        view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
-        let d = -view_pos.z;
+            let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
+            let near_cull = mix(0.15, 2.8, submerge);
 
-        if (d > radius + 0.2) {
-            if (d - radius > 50000.0) {
+            if (d <= near_cull || d - radius > 50000.0) {
                 is_visible = false;
             } else {
                 let inv_d = 1.0 / d;
@@ -140,90 +203,199 @@ fn prepare(
 
                 if (nx + rx < -1.0 || nx - rx > 1.0 || ny + ry < -1.0 || ny - ry > 1.0) {
                     is_visible = false;
-                } else {
-                    let u = (nx * 0.5 + 0.5) * TILE_GRID_F;
-                    let v = (ny * 0.5 + 0.5) * TILE_GRID_F;
-                    let tr_x = rx * HALF_GRID_F;
-                    let tr_y = ry * HALF_GRID_F;
+                } else if (submerge > 0.35 && is_submerged_interior(ps.xyz)) {
+                    is_visible = false;
+                } else if (d > radius + 0.2) {
+                    let wf = f32(hiz_params.w);
+                    let hf = f32(hiz_params.h);
+                    let cx = (nx * 0.5 + 0.5) * wf;
+                    let cy = (ny * 0.5 + 0.5) * hf;
+                    let rx_px = rx * wf * 0.5;
+                    let ry_px = ry * hf * 0.5;
 
-                    let tx0 = max(0, i32(floor(u - tr_x)));
-                    let tx1 = min(TILE_GRID - 1, i32(floor(u + tr_x)));
-                    let ty0 = max(0, i32(floor(v - tr_y)));
-                    let ty1 = min(TILE_GRID - 1, i32(floor(v + tr_y)));
+                    var px0 = max(0, i32(ceil(cx - rx_px - 0.52)));
+                    var px1 = min(i32(hiz_params.w) - 1, i32(floor(cx + rx_px - 0.48)));
+                    var py0 = max(0, i32(ceil(cy - ry_px - 0.52)));
+                    var py1 = min(i32(hiz_params.h) - 1, i32(floor(cy + ry_px - 0.48)));
 
-                    if (tx0 <= tx1 && ty0 <= ty1) {
+                    if (px0 > px1 || py0 > py1) {
+                        is_visible = false;
+                    } else {
                         let front_dist = max(0.01, d - radius - 0.01);
                         let front_key = depth_key(front_dist);
 
-                        // Coarse Hi-Z ALWAYS runs (even zoomed close -> -56% to -74% zoomed visible spheres!)
-                        let cx0 = u32(tx0) >> 2u;
-                        let cx1 = u32(tx1) >> 2u;
-                        let cy0 = u32(ty0) >> 2u;
-                        let cy1 = u32(ty1) >> 2u;
+                        let cx0 = u32(px0) >> 2u;
+                        let cx1 = u32(px1) >> 2u;
+                        let cy0 = u32(py0) >> 2u;
+                        let cy1 = u32(py1) >> 2u;
+
                         var coarse_occluded = true;
-                        for (var cy = cy0; cy <= cy1; cy++) {
-                            let crow = cy << 8u;
-                            for (var cx = cx0; cx <= cx1; cx++) {
-                                if (coarse[crow + cx] <= front_key) {
-                                    coarse_occluded = false;
-                                    break;
+                        var higher_occluded = false;
+
+                        // Tier 3 (mega 64px) + Tier 2 (super 16px) for close-up wide spheres
+                        if ((cx1 - cx0) >= 4u || (cy1 - cy0) >= 4u) {
+                            let sx0 = cx0 >> 2u;
+                            let sx1 = cx1 >> 2u;
+                            let sy0 = cy0 >> 2u;
+                            let sy1 = cy1 >> 2u;
+                            if ((sx1 - sx0) >= 2u || (sy1 - sy0) >= 2u) {
+                                let mx0 = sx0 >> 2u;
+                                let mx1 = sx1 >> 2u;
+                                let my0 = sy0 >> 2u;
+                                let my1 = sy1 >> 2u;
+                                let m_off = hiz_params.off_mega;
+                                let mw = hiz_params.mega_w;
+                                higher_occluded = true;
+                                for (var my = my0; my <= my1; my++) {
+                                    let mrow = m_off + my * mw;
+                                    for (var mx = mx0; mx <= mx1; mx++) {
+                                        if (hiz[mrow + mx] <= front_key) {
+                                            higher_occluded = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!higher_occluded) { break; }
                                 }
                             }
-                            if (!coarse_occluded) { break; }
+                            if (!higher_occluded && (sx1 - sx0) <= 8u && (sy1 - sy0) <= 8u) {
+                                let s_off = hiz_params.off_super;
+                                let sw = hiz_params.super_w;
+                                higher_occluded = true;
+                                for (var sy = sy0; sy <= sy1; sy++) {
+                                    let srow = s_off + sy * sw;
+                                    for (var sx = sx0; sx <= sx1; sx++) {
+                                        if (hiz[srow + sx] <= front_key) {
+                                            higher_occluded = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!higher_occluded) { break; }
+                                }
+                            }
+                        }
+
+                        if (!higher_occluded) {
+                            if ((cx1 - cx0) > 8u || (cy1 - cy0) > 8u) {
+                                coarse_occluded = false;
+                            } else {
+                                let c_off = hiz_params.off_coarse;
+                                let cw = hiz_params.coarse_w;
+                                for (var cy_i = cy0; cy_i <= cy1; cy_i++) {
+                                    let crow = c_off + cy_i * cw;
+                                    for (var cx_i = cx0; cx_i <= cx1; cx_i++) {
+                                        if (hiz[crow + cx_i] <= front_key) {
+                                            coarse_occluded = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!coarse_occluded) { break; }
+                                }
+                            }
                         }
 
                         if (coarse_occluded) {
                             is_visible = false;
-                        } else if ((tx1 - tx0) <= 12 && (ty1 - ty0) <= 12) {
-                            // Exact-circle fine occlusion (skips empty AABB corners + exact per-tile bulge!)
-                            let inv_trx = 1.0 / max(tr_x, 1e-4);
-                            let inv_try = 1.0 / max(tr_y, 1e-4);
-                            var occluded = true;
-                            for (var ty = ty0; ty <= ty1; ty++) {
-                                let dy_near = max(0.0, max(f32(ty) - v, v - f32(ty + 1))) * inv_try;
-                                let dy2 = dy_near * dy_near;
-                                if (dy2 >= 1.0) { continue; }
-                                let row = u32(ty) << 10u;
-                                for (var tx = tx0; tx <= tx1; tx++) {
-                                    let dx_near = max(0.0, max(f32(tx) - u, u - f32(tx + 1))) * inv_trx;
-                                    let r2_near = dx_near * dx_near + dy2;
-                                    if (r2_near >= 1.0) { continue; }
-                                    let c = cover[row + u32(tx)];
-                                    if (c > front_key) { continue; }
-                                    let tile_key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_near) - 0.01));
-                                    if (c <= tile_key) {
-                                        occluded = false;
-                                        break;
+                        } else if ((px1 - px0) <= 24 && (py1 - py0) <= 24) {
+                            var fmin2_open = true;
+                            if ((px1 - px0) > 2 || (py1 - py0) > 2) {
+                                // fmin2 open-block bbox with interior fx2 skip
+                                var bx2_0 = i32(hiz_params.w);
+                                var bx2_1 = -1;
+                                var by2_0 = i32(hiz_params.h);
+                                var by2_1 = -1;
+                                let f2_off = hiz_params.off_fmin2;
+                                let f2w = hiz_params.fmin2_w;
+                                for (var fy2 = py0 >> 1u; fy2 <= (py1 >> 1u); fy2++) {
+                                    let brow = f2_off + u32(fy2) * f2w;
+                                    for (var fx2 = px0 >> 1u; fx2 <= (px1 >> 1u); fx2++) {
+                                        if (hiz[brow + u32(fx2)] <= front_key) {
+                                            bx2_0 = min(bx2_0, fx2);
+                                            bx2_1 = max(bx2_1, fx2);
+                                            by2_0 = min(by2_0, fy2);
+                                            by2_1 = fy2;
+                                            fx2 = bx2_1;
+                                        }
                                     }
                                 }
-                                if (!occluded) { break; }
+                                if (bx2_1 < 0) {
+                                    fmin2_open = false;
+                                } else {
+                                    px0 = max(px0, bx2_0 << 1u);
+                                    px1 = min(px1, (bx2_1 << 1u) + 1);
+                                    py0 = max(py0, by2_0 << 1u);
+                                    py1 = min(py1, (by2_1 << 1u) + 1);
+                                }
                             }
-                            if (occluded) {
+
+                            if (!fmin2_open) {
                                 is_visible = false;
+                            } else {
+                                // Pixel-center exact fine scan over open fmin2 bbox with circle row span + interior px skip
+                                let inv_rx = 1.0 / max(rx_px, 1e-4);
+                                let inv_ry = 1.0 / max(ry_px, 1e-4);
+                                let pw = hiz_params.pad_w;
+                                var ox0 = i32(hiz_params.w);
+                                var ox1 = -1;
+                                var oy0 = i32(hiz_params.h);
+                                var oy1 = -1;
+                                for (var py = py0; py <= py1; py++) {
+                                    let dy_near = max(0.0, abs(f32(py) + 0.5 - cy) - 0.02) * inv_ry;
+                                    let dy2 = dy_near * dy_near;
+                                    if (dy2 >= 1.0) { continue; }
+                                    let x_span = sqrt(1.0 - dy2) * rx_px + 0.025;
+                                    let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
+                                    let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
+                                    let row = u32(py) * pw;
+                                    for (var px = rx0; px <= rx1; px++) {
+                                        let dx_near = max(0.0, abs(f32(px) + 0.5 - cx) - 0.02) * inv_rx;
+                                        let r2_near = dx_near * dx_near + dy2;
+                                        if (r2_near >= 1.0) { continue; }
+                                        let c = hiz[row + u32(px)];
+                                        if (c != 0u) {
+                                            if (c > front_key) { continue; }
+                                            let tile_key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_near) - 0.01));
+                                            if (c > tile_key) { continue; }
+                                        }
+                                        ox0 = min(ox0, px);
+                                        ox1 = max(ox1, px);
+                                        oy0 = min(oy0, py);
+                                        oy1 = py;
+                                        px = ox1;
+                                    }
+                                }
+                                if (ox1 < 0) {
+                                    is_visible = false;
+                                } else if (rx_px >= 1e-4 && ry_px >= 1e-4) {
+                                    // Outward-rounded open-pixel rect in quad uv (pixel P <-> uv (P - c) / r_px)
+                                    let c0 = vec2f(cx, cy);
+                                    let sc = vec2f(inv_rx, inv_ry);
+                                    let lo = clamp((vec2f(f32(ox0), f32(oy0)) - RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
+                                    let hi = clamp((vec2f(f32(ox1 + 1), f32(oy1 + 1)) + RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
+                                    let ql = vec2u(clamp(floor((lo + 1.0) * 127.5 - 0.05), vec2f(0.0), vec2f(255.0)));
+                                    let qh = vec2u(clamp(ceil((hi + 1.0) * 127.5 + 0.05), vec2f(0.0), vec2f(255.0)));
+                                    rect = ql.x | (qh.x << 8u) | (ql.y << 16u) | (qh.y << 24u);
+                                }
                             }
                         }
                     }
                 }
             }
-        } else if (d <= -radius) {
-            is_visible = false;
         }
     }
 
+    /*COMPACT_BODY*/
     var local_slot = 0u;
     if (is_visible) {
         local_slot = atomicAdd(&wg_count, 1u);
     }
-
     workgroupBarrier();
 
-    if (lid.x == 0u) {
+    if (lid == 0u) {
         let n = atomicLoad(&wg_count);
         if (n > 0u) {
             wg_base = atomicAdd(&draw_args[1], n);
         }
     }
-
     workgroupBarrier();
 
     if (is_visible) {
@@ -235,5 +407,7 @@ fn prepare(
             packed = pack4x8unorm(vec4f(color, speed * 0.35));
         }
         visible[wg_base + local_slot] = VisibleInstance(view_pos, packed);
+        rects[wg_base + local_slot] = rect;
     }
+    /*END_COMPACT_BODY*/
 }
