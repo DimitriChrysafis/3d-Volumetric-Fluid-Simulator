@@ -1,15 +1,48 @@
-import { Camera } from './camera.js?v=20261214a';
-import { MLSMPMSimulator, mlsmpmParticleStructSize } from './mls-mpm/mls-mpm.js?v=20261214a';
-import { FluidRenderer } from './render/fluidRender.js?v=20261214a';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261214a';
+import { Camera } from './camera.js?v=20261214l';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261214l';
+import { FluidRenderer } from './render/fluidRender.js?v=20261214l';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261214l';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
   FLUME_CENTER_X, FLUME_HALF_W, FLUME_MID_Y, FLUME_MID_Z,
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG,
-  RIVER_CONFIG, slopeTrig, fromFlumeLocal, toFlumeLocal, clampBlockLocal,
+  RIVER_CONFIG, slopeTrig, fromFlumeLocal, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261214a';
+} from './scenes.js?v=20261214l';
+
+function normalizeRenderScale(raw) {
+  if (raw === null || raw === undefined || raw === '') return '1.0x';
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'auto') return 'Auto';
+  if (s === '0.5' || s === '0.5x') return '0.5x';
+  if (s === '0.75' || s === '0.75x') return '0.75x';
+  if (s === '1' || s === '1.0' || s === '1.0x') return '1.0x';
+  return '1.0x';
+}
+
+function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode) {
+  const rawDpr = window.devicePixelRatio || 2.0;
+  let effDpr = Math.min(rawDpr, 2.0);
+  let scale = 1.0;
+  if (scaleMode === 'Auto') {
+    effDpr = Math.min(rawDpr, (!gpuCaps.subgroups || !gpuCaps.f16) ? 1.25 : 2.0);
+    const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+    const tierPx = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16)
+      ? 4.0e6
+      : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16)) ? 2.0e6 : 1.5e6;
+    const uncappedPx = (effDpr * canvas.clientWidth) * (effDpr * canvas.clientHeight);
+    if (uncappedPx > tierPx) scale = Math.sqrt(tierPx / uncappedPx);
+  } else if (scaleMode === '0.75x') {
+    scale = 0.75;
+  } else if (scaleMode === '0.5x') {
+    scale = 0.5;
+  }
+  const maxDim = device.limits.maxTextureDimension2D || 8192;
+  const width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * canvas.clientWidth)));
+  const height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * canvas.clientHeight)));
+  return { width, height };
+}
 
 async function init() {
   const canvas = document.querySelector('canvas');
@@ -30,11 +63,39 @@ async function init() {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) throw new Error('WebGPU adapter is not available in this browser session.');
 
-  const device = await adapter.requestDevice({
-    requiredLimits: {
-      maxBufferSize: adapter.limits.maxBufferSize,
-      maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+  const minGridBytes = 63058416;
+  if (adapter.limits.maxBufferSize < minGridBytes || adapter.limits.maxStorageBufferBindingSize < minGridBytes) {
+    throw new Error(`GPU adapter buffer limits are below the ${(minGridBytes / 1048576).toFixed(0)} MiB simulation grid requirement.`);
+  }
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const allowSubgroups = urlParams.get('subgroups') !== '0';
+  const allowF16 = urlParams.get('f16') !== '0';
+  const profileEnabled = urlParams.get('profile') === '1';
+  const requiredFeatures = [];
+  if (allowSubgroups && adapter.features.has('subgroups')) requiredFeatures.push('subgroups');
+  if (allowF16 && adapter.features.has('shader-f16')) requiredFeatures.push('shader-f16');
+  if (profileEnabled && adapter.features.has('timestamp-query')) requiredFeatures.push('timestamp-query');
+
+  const coreLimitDefaults = {
+    maxBufferSize: 268435456,
+    maxStorageBufferBindingSize: 134217728,
+    maxStorageBuffersPerShaderStage: 8,
+    maxBuffersPerBindGroup: 8,
+    maxStorageTexturesPerShaderStage: 4,
+    maxStorageTexturesPerBindGroup: 4,
+  };
+  const requiredLimits = {};
+  for (const [key, defaultVal] of Object.entries(coreLimitDefaults)) {
+    const adapterVal = adapter.limits[key];
+    if (typeof adapterVal === 'number' && adapterVal > defaultVal) {
+      requiredLimits[key] = adapterVal;
     }
+  }
+
+  const device = await adapter.requestDevice({
+    requiredFeatures,
+    requiredLimits,
   });
   device.addEventListener('uncapturederror', (ev) => {
     const msg = ev.error?.message || String(ev.error);
@@ -43,17 +104,33 @@ async function init() {
     if (window.__wgpuErrors.length < 6) window.__wgpuErrors.push(msg);
   });
 
+  const sgMin = adapter.info?.subgroupMinSize ?? 0;
+  const sgMax = adapter.info?.subgroupMaxSize ?? 0;
+  const hasSubgroups = device.features.has('subgroups');
+  const hasSubgroupId = hasSubgroups && (navigator.gpu.wgslLanguageFeatures?.has('subgroup_id') ?? false);
+  const gpuCaps = {
+    subgroups: hasSubgroups && sgMin >= 4 && sgMax <= 128,
+    subgroupsMax32: hasSubgroups && sgMin >= 4 && sgMax <= 32,
+    subgroupsScan256: hasSubgroupId && sgMin >= 16 && sgMax <= 128,
+    f16: device.features.has('shader-f16'),
+    timestampQuery: device.features.has('timestamp-query'),
+    transientAttachment: 'TRANSIENT_ATTACHMENT' in GPUTextureUsage ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0,
+    sgMin,
+    sgMax,
+  };
+
   const context = canvas.getContext('webgpu');
   if (!context) throw new Error('WebGPU canvas context unavailable.');
 
-  const dpr = Math.min(window.devicePixelRatio || 2.0, 2.0);
-  canvas.width = Math.max(1, Math.round(dpr * canvas.clientWidth));
-  canvas.height = Math.max(1, Math.round(dpr * canvas.clientHeight));
+  const initialRenderScale = normalizeRenderScale(urlParams.get('scale'));
+  const initSize = computeCanvasBackingSize(canvas, device, gpuCaps, initialRenderScale);
+  canvas.width = initSize.width;
+  canvas.height = initSize.height;
 
   const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format: presentationFormat, alphaMode: 'opaque' });
 
-  return { canvas, device, presentationFormat, context };
+  return { canvas, device, presentationFormat, context, gpuCaps, urlParams, profileEnabled, initialRenderScale };
 }
 
 // Reusable scratch buffers for zero-GC raycasting
@@ -63,6 +140,7 @@ const _motherCenter = [0, 0, 0];
 const _hitPos = [0, 0, 0];
 const _planeOut = { x: 0, s: 0 };
 const _pickOut = { idx: -1, hitMother: false };
+const _snapOut = { x: 0, s: 0, pos: [0, 0, 0] };
 
 function computeSimRayInto(rect, clientX, clientY, outRo, outRd) {
   const u = (clientX - rect.left) / rect.width;
@@ -147,47 +225,61 @@ async function main() {
   }
 
   try {
-    const { canvas, device, presentationFormat, context } = await init();
+    const { canvas, device, presentationFormat, context, gpuCaps, urlParams, profileEnabled, initialRenderScale } = await init();
     const fpsBadgeEl = document.getElementById('fps-badge');
+    const profileHudEl = document.getElementById('profile-hud');
     let fpsFrames = 0;
     let fpsLastSampleMs = performance.now();
+    let lastFpsShown = -1;
 
     const canvasElement = document.getElementById('fluidCanvas');
     let canvasRect = canvasElement.getBoundingClientRect();
     const fov = 45 * Math.PI / 180;
-    const particleRadius = 0.78;
-    const particleDiameter = 2 * particleRadius;
     const zoomRate = 11.0;
 
     renderUniformsViews.texel_size.set([1.0 / canvas.width, 1.0 / canvas.height]);
-    renderUniformsViews.sphere_size.set([particleDiameter, particleRadius]);
     renderUniformsViews.fluid_params.set([1.0, 0.30, 1.0, 0.0]);
 
-    const urlParams = new URLSearchParams(window.location.search);
+    const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+    const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16) & ~1);
+    const minCap = Math.min(50000, gpuMaxCap) & ~1;
     const paramParticles = parseInt(urlParams.get('particles') || '', 10);
-    if (Number.isFinite(paramParticles) && paramParticles >= 50000) {
-      const clamped = Math.min(numParticlesMax, paramParticles);
-      const scale = clamped / RIVER_CONFIG.particles;
-      RIVER_CONFIG.particles = clamped;
-      RIVER_CONFIG.initialBurst = Math.min(90000, Math.round(RIVER_CONFIG.initialBurst * scale));
-      RIVER_CONFIG.emitRate = Math.round(RIVER_CONFIG.emitRate * scale);
-      RIVER_CONFIG.recycleRate = Math.round(RIVER_CONFIG.recycleRate * scale);
+    const requestedParticles = Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
+    const finalParticles = Math.max(minCap, Math.min(gpuMaxCap, requestedParticles)) & ~1;
+    if (finalParticles !== requestedParticles) {
+      console.warn(`Particle count ${requestedParticles.toLocaleString()} clamped to ${finalParticles.toLocaleString()} (GPU limit ${gpuMaxCap.toLocaleString()}).`);
     }
-    const particleCapacity = Math.min(numParticlesMax, Math.max(50000, RIVER_CONFIG.particles));
+    if (finalParticles !== 2000000) {
+      const scale = finalParticles / 2000000;
+      RIVER_CONFIG.particles = finalParticles;
+      RIVER_CONFIG.initialBurst = Math.min(finalParticles, Math.max(1, Math.round(RIVER_CONFIG.initialBurst * scale)));
+      RIVER_CONFIG.emitRate = Math.max(1, Math.round(RIVER_CONFIG.emitRate * scale));
+      RIVER_CONFIG.recycleRate = Math.max(1, Math.round(RIVER_CONFIG.recycleRate * scale));
+    }
+    const particleCapacity = finalParticles;
+
+    // 500K-16M parity: radius ~ density^(-1/3) on the 0.01 slider grid (1.24 @ 500K, 0.98 @ 1M, 0.78 @ 2M,
+    // 0.68 @ 3M, 0.62 @ 4M, 0.57 @ 5M, 0.54 @ 6M, 0.49 @ 8M, 0.46 @ 10M, 0.43 @ 12M, 0.39 @ 16M), per-splat thickness ~ density^(1/6)
+    const densityScale = particleCapacity / 2000000;
+    const densityInvCbrt = Math.pow(densityScale, -1 / 3);
+    const paramRadius = parseFloat(urlParams.get('radius') || '');
+    const particleRadius = Number.isFinite(paramRadius) && paramRadius > 0
+      ? Math.max(0.25, Math.min(1.8, paramRadius))
+      : Math.max(0.25, Math.min(1.8, Math.round(0.78 * densityInvCbrt * 100) / 100));
+    const particleDiameter = 2 * particleRadius;
+    const fluidRadius = Math.max(0.80 * densityInvCbrt, particleRadius * 1.50);
+    renderUniformsViews.sphere_size[0] = fluidRadius;
+    renderUniformsViews.sphere_size[1] = particleRadius;
+    renderUniformsViews.absorption[0] = Math.pow(densityScale, 1 / 6);
 
     const posBuffer = device.createBuffer({
-      label: 'position + speed buffer',
+      label: 'position + speed buffer (16B)',
       size: 16 * particleCapacity,
-      usage: GPUBufferUsage.STORAGE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
     });
-    const velBuffer = device.createBuffer({
-      label: 'packed f16 velocity + c8 buffer',
-      size: 8 * particleCapacity,
-      usage: GPUBufferUsage.STORAGE,
-    });
-    const particleBuffer = device.createBuffer({
-      label: 'packed cmat buffer',
-      size: mlsmpmParticleStructSize * particleCapacity,
+    const velCmatBuffer = device.createBuffer({
+      label: 'unified packed vel + APIC C buffer (16B)',
+      size: 16 * particleCapacity,
       usage: GPUBufferUsage.STORAGE,
     });
     const renderUniformBuffer = device.createBuffer({
@@ -242,14 +334,22 @@ async function main() {
     }
 
     const simulator = new MLSMPMSimulator(
-      posBuffer, velBuffer, particleBuffer, blockBuffer, duckBuffer,
-      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH, particleCapacity
+      posBuffer, velCmatBuffer, blockBuffer, duckBuffer,
+      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH, particleCapacity, gpuCaps
     );
     await simulator.initialize();
 
     const renderer = new FluidRenderer(
       device, canvas, presentationFormat, particleRadius, fov,
-      simulator.posBufs, renderUniformBuffer, blockBuffer, duckBuffer
+      simulator.posBufs, renderUniformBuffer, blockBuffer, duckBuffer, gpuCaps,
+      simulator.cellMassBuffer, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
+      {
+        activeBinsBuffer: simulator.activeBinsBuffer,
+        renderBinBoundsBuffer: simulator.renderBinBoundsBuffer,
+        b6IndirectBuffer: simulator.b6IndirectBuffer,
+        maxActiveBins: simulator.maxActiveBins,
+        groupPermBuffer: simulator.groupPermBuffer,
+      }
     );
     await renderer.initialize();
 
@@ -306,10 +406,7 @@ async function main() {
       simulator.flumeCos = flumeTrig.cos;
       simulator.flumeSin = flumeTrig.sin;
       for (const b of blocks) {
-        const wp = fromFlumeLocal(b.x, 0.0, b.s, flumeTrig);
-        b.pos[0] = wp[0];
-        b.pos[1] = wp[1];
-        b.pos[2] = wp[2];
+        fromFlumeLocalInto(b.x, 0.0, b.s, flumeTrig, b.pos);
       }
       blocksDirty = true;
       sceneVisualDirty = true;
@@ -371,8 +468,8 @@ async function main() {
       simulator.resetRiver(RIVER_CONFIG, boxSize);
       simulator.uploadDucks(createInitialDucks(12, slopeDeg));
       renderer.invalidateCull();
+      renderer.invalidateBins();
       syncBlocksToGpu();
-      sceneVisualDirty = true;
       updateParticleCounter(performance.now(), true);
     }
 
@@ -467,11 +564,15 @@ async function main() {
         else if (Math.abs(x - rightEdgeX) < 6.0) x = rightEdgeX;
       }
 
-      let clamped = clampBlockLocal(x, s, a.halfX, a.halfZ);
-      x = clamped.x;
-      s = clamped.s;
+      const minX = FLUME_CENTER_X - FLUME_HALF_W + a.halfX;
+      const maxX = FLUME_CENTER_X + FLUME_HALF_W - a.halfX;
+      const minS = -108.0 + a.halfZ;
+      const maxS = 120.0 - a.halfZ;
+      x = Math.max(minX, Math.min(maxX, x));
+      s = Math.max(minS, Math.min(maxS, s));
 
       for (let pass = 0; pass < 2; pass++) {
+        let moved = false;
         for (let j = 0; j < blocks.length; j++) {
           if (j === idx) continue;
           const b = blocks[j];
@@ -480,11 +581,14 @@ async function main() {
           if (overlapX > 0.05 && overlapS > 0.05) {
             if (overlapX < overlapS) x += (x >= b.x ? overlapX : -overlapX);
             else s += (s >= b.s ? overlapS : -overlapS);
+            moved = true;
           }
         }
-        clamped = clampBlockLocal(x, s, a.halfX, a.halfZ);
-        x = clamped.x;
-        s = clamped.s;
+        const px = x, ps = s;
+        x = Math.max(minX, Math.min(maxX, x));
+        s = Math.max(minS, Math.min(maxS, s));
+        if (x !== px || s !== ps) moved = true;
+        if (!moved) break;
       }
 
       if (snappedPartner >= 0) {
@@ -499,8 +603,12 @@ async function main() {
         }
       }
 
-      const wp = fromFlumeLocal(x, 0.0, s, flumeTrig);
-      return { x, s, pos: wp };
+      _snapOut.x = x;
+      _snapOut.s = s;
+      _snapOut.pos[0] = x;
+      _snapOut.pos[1] = FLUME_MID_Y - s * flumeTrig.sin;
+      _snapOut.pos[2] = FLUME_MID_Z + s * flumeTrig.cos;
+      return _snapOut;
     }
 
     function pickTargetInto(clientX, clientY) {
@@ -511,12 +619,14 @@ async function main() {
       const tMother = raySphereIntersect(_rayRo, _rayRd, _motherCenter, 17.0);
 
       let bestIdx = -1;
-      let bestT = tMother > 0 ? tMother : Infinity;
-      for (let i = 0; i < blocks.length; i++) {
-        const t = rayWoodBlockIntersect(_rayRo, _rayRd, blocks[i], flumeTrig);
-        if (t > 0 && t < bestT) {
-          bestT = t;
-          bestIdx = i;
+      if (settings.movableBlocks) {
+        let bestT = tMother > 0 ? tMother : Infinity;
+        for (let i = 0; i < blocks.length; i++) {
+          const t = rayWoodBlockIntersect(_rayRo, _rayRd, blocks[i], flumeTrig);
+          if (t > 0 && t < bestT) {
+            bestT = t;
+            bestIdx = i;
+          }
         }
       }
       _pickOut.idx = bestIdx;
@@ -533,30 +643,31 @@ async function main() {
       _hitPos[0] = ro[0] + rd[0] * t;
       _hitPos[1] = ro[1] + rd[1] * t;
       _hitPos[2] = ro[2] + rd[2] * t;
-      const q = toFlumeLocal(_hitPos, flumeTrig);
+      const dy = _hitPos[1] - FLUME_MID_Y;
+      const dz = _hitPos[2] - FLUME_MID_Z;
       _planeOut.x = _hitPos[0];
-      _planeOut.s = q[2];
+      _planeOut.s = -dy * flumeTrig.sin + dz * flumeTrig.cos;
       return _planeOut;
     }
 
     function cancelBlockInteraction() {
       pendingMove = false;
-      let changed = false;
+      let blockVisualChanged = false;
       if (selectedIdx >= 0) {
         blocks[selectedIdx].vel[0] = 0;
         blocks[selectedIdx].vel[1] = 0;
         blocks[selectedIdx].vel[2] = 0;
         for (const b of blocks) b.snapped = 0;
         selectedIdx = -1;
-        changed = true;
+        blockVisualChanged = true;
       }
-      if (hoveredIdx >= 0 || hoveringMother) {
+      if (hoveredIdx >= 0) {
         hoveredIdx = -1;
-        hoveringMother = false;
-        changed = true;
+        blockVisualChanged = true;
       }
+      hoveringMother = false;
       canvasElement.classList.remove('dragging-cam', 'dragging-ob', 'hover-ob');
-      if (changed) {
+      if (blockVisualChanged) {
         blocksDirty = true;
         sceneVisualDirty = true;
       }
@@ -575,7 +686,14 @@ async function main() {
         if (hit) {
           const b = blocks[selectedIdx];
           const ox = b.pos[0], oy = b.pos[1], oz = b.pos[2];
+          const hadVel = b.vel[0] !== 0 || b.vel[1] !== 0 || b.vel[2] !== 0;
+          let oldSnapMask = 0;
+          for (let j = 0; j < blocks.length; j++) if (blocks[j].snapped) oldSnapMask |= (1 << j);
           const res = snapAndPlaceBlock(selectedIdx, hit.x + dragOffsetX, hit.s + dragOffsetS);
+          let newSnapMask = 0;
+          for (let j = 0; j < blocks.length; j++) if (blocks[j].snapped) newSnapMask |= (1 << j);
+          const posChanged = res.pos[0] !== ox || res.pos[1] !== oy || res.pos[2] !== oz;
+          const snapChanged = newSnapMask !== oldSnapMask;
           b.x = res.x;
           b.s = res.s;
           b.pos[0] = res.pos[0];
@@ -584,8 +702,8 @@ async function main() {
           b.vel[0] = Math.max(-2.6, Math.min(2.6, (b.pos[0] - ox) * 0.55));
           b.vel[1] = Math.max(-2.6, Math.min(2.6, (b.pos[1] - oy) * 0.55));
           b.vel[2] = Math.max(-2.6, Math.min(2.6, (b.pos[2] - oz) * 0.55));
-          blocksDirty = true;
-          sceneVisualDirty = true;
+          if (posChanged || snapChanged) sceneVisualDirty = true;
+          if (posChanged || snapChanged || hadVel) blocksDirty = true;
         }
         return;
       }
@@ -669,6 +787,58 @@ async function main() {
     let savedNormalScale = 1.0;
     let timeScaleCtrl = null;
     let fluidModeCtrl = null;
+    let renderScaleCtrl = null;
+    let fastSmoothCtrl = null;
+    let particleRadiusCtrl = null;
+
+    const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16)
+      ? 'High'
+      : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) ? 'Mid' : 'Compact');
+    const maxBufLabel = maxSingleBuf >= 1073741824
+      ? `${(maxSingleBuf / 1073741824).toFixed(1)}G`
+      : `${Math.round(maxSingleBuf / 1048576)}M`;
+    const featTags = [
+      gpuCaps.subgroups ? 'sg' : null,
+      gpuCaps.f16 ? 'f16' : null,
+      gpuCaps.timestampQuery ? 'ts' : null,
+    ].filter(Boolean).join('+') || 'core';
+
+    const profileState = {
+      enabled: profileEnabled,
+      hasTimestampQuery: gpuCaps.timestampQuery,
+      gpuMs: 0,
+      gpuMsEma: -1,
+      cpuMs: 0,
+      cpuMsEma: -1,
+      fps: 0,
+      visCount: -1,
+      width: canvas.width,
+      height: canvas.height,
+      renderScale: initialRenderScale,
+      vramTier,
+      maxSingleBufBytes: maxSingleBuf,
+      gpuMaxCap,
+      samples: 0,
+    };
+
+    let profileGpuPending = false;
+    let profileVisReadbackBuf = null;
+    let profileVisPending = false;
+    let profileLastVisCopyMs = 0;
+    let profileLastHudMs = 0;
+    if (profileEnabled) {
+      if (profileHudEl) {
+        profileHudEl.style.display = 'block';
+        profileHudEl.textContent = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${initialRenderScale}) · ${vramTier} (${maxBufLabel} ${featTags})`;
+      }
+      if (renderer.drawArgsBuffer && (renderer.drawArgsBuffer.usage & GPUBufferUsage.COPY_SRC)) {
+        profileVisReadbackBuf = device.createBuffer({
+          label: 'profile visible count readback',
+          size: 4,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+      }
+    }
 
     function applyFluidMode(on) {
       const enabled = !!on;
@@ -677,6 +847,34 @@ async function main() {
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
       renderer.invalidateCull();
+    }
+
+    function applyCanvasResolution() {
+      canvasRect = canvasElement.getBoundingClientRect();
+      const { width: newW, height: newH } = computeCanvasBackingSize(canvas, device, gpuCaps, settings.renderScale);
+      if (newW !== canvas.width || newH !== canvas.height) {
+        canvas.width = newW;
+        canvas.height = newH;
+        renderUniformsViews.texel_size.set([1.0 / newW, 1.0 / newH]);
+        camera.setProjection(canvasElement, fov);
+        renderUniformsDirty = true;
+        sceneVisualDirty = true;
+        renderer.invalidateCull();
+        profileState.width = newW;
+        profileState.height = newH;
+      }
+    }
+
+    function applyRenderScale(mode) {
+      settings.renderScale = normalizeRenderScale(mode);
+      profileState.renderScale = settings.renderScale;
+      applyCanvasResolution();
+    }
+
+    function applyFastSmooth(on) {
+      const enabled = !!on;
+      settings.fastSmooth = enabled;
+      renderer.setFastSmooth?.(enabled);
     }
 
     function applyTimeScale(val) {
@@ -689,26 +887,41 @@ async function main() {
     function applyParticleRadius(r) {
       const clamped = Math.max(0.25, Math.min(1.8, r));
       settings.particleRadius = clamped;
-      renderUniformsViews.sphere_size.set([clamped * 2.0, clamped]);
+      const fluidRadius = Math.max(0.80 * densityInvCbrt, clamped * 1.50);
+      renderUniformsViews.sphere_size[0] = fluidRadius;
+      renderUniformsViews.sphere_size[1] = clamped;
       renderUniformsDirty = true;
       renderer.invalidateCull();
     }
 
+    let lastLightCos = NaN;
+    let lastLightSin = NaN;
     function applyLighting() {
       const rad = settings.lightAngle * Math.PI / 180.0;
+      const ca = Math.cos(rad);
+      const sa = Math.sin(rad);
       renderUniformsViews.fluid_params.set([
         settings.lightIntensity,
         settings.rimGlow,
-        Math.cos(rad),
-        Math.sin(rad),
+        ca,
+        sa,
       ]);
       renderUniformsDirty = true;
-      sceneVisualDirty = true;
+      if (ca !== lastLightCos || sa !== lastLightSin) {
+        lastLightCos = ca;
+        lastLightSin = sa;
+        sceneVisualDirty = true;
+      }
     }
 
     const startFluidMode = urlParams.get('mode') === 'fluid';
+    const startFastSmooth = urlParams.get('fastSmooth') === '1';
     const settings = {
       fluidMode: startFluidMode,
+      particlePreset: String(RIVER_CONFIG.particles),
+      renderScale: initialRenderScale,
+      fastSmooth: startFastSmooth,
+      movableBlocks: false,
       slope: DEFAULT_SLOPE_DEG,
       timeScale: 1.0,
       particleRadius: particleRadius,
@@ -720,17 +933,139 @@ async function main() {
       resetBlocks: () => resetBlocksOnly(),
       isPaused: false,
       cameraMode: 'orbit',
+      flySpeed: camera.flyBaseSpeed,
       resetView: () => resetCameraView(),
     };
     if (startFluidMode) applyFluidMode(true);
+    if (startFastSmooth) applyFastSmooth(true);
 
     let pauseCtrl = null;
+    let movableBlocksCtrl = null;
+    let cameraModeCtrl = null;
+    let flySpeedCtrl = null;
+    const flySpeedEl = document.getElementById('fly-speed');
+    const flyHintEl = document.getElementById('fly-hint');
+    const crosshairEl = document.getElementById('crosshair');
+    let flyLockErrorText = '';
+    let flyLockErrorTimer = 0;
+
+    function syncFlyHud() {
+      const inFly = camera.mode === 'fly';
+      const locked = inFly && camera.isLocked;
+      canvasElement.classList.toggle('fly-unlocked', inFly && !locked);
+      canvasElement.classList.toggle('fly-locked', locked);
+      if (crosshairEl) crosshairEl.style.display = locked ? 'block' : 'none';
+      if (flySpeedEl) {
+        if (inFly) {
+          const eff = Math.round(camera.getEffectiveFlySpeed());
+          const tag = camera.keys.fast ? 'Boost' : 'Fly';
+          flySpeedEl.textContent = `${tag} ${eff} u/s` + (locked ? ' · Esc unlock' : '');
+          flySpeedEl.style.display = 'block';
+        } else {
+          flySpeedEl.style.display = 'none';
+        }
+      }
+      if (flyHintEl) {
+        if (inFly && !locked) {
+          flyHintEl.textContent = flyLockErrorText || 'Click canvas to immerse cursor · Arrows fly · Space/C up/down · Shift boost · Wheel speed · V orbit';
+          flyHintEl.style.display = 'block';
+        } else {
+          flyHintEl.style.display = 'none';
+        }
+      }
+    }
+
+    function applyCameraMode(mode, opts) {
+      const next = mode === 'fly' ? 'fly' : 'orbit';
+      settings.cameraMode = next;
+      camera.focusCanvas();
+      if (next === 'fly') cancelBlockInteraction();
+      flyLockErrorText = '';
+      camera.setMode(next, opts);
+      if (next === 'orbit') {
+        resetCameraView();
+      }
+      if (cameraModeCtrl) cameraModeCtrl.updateDisplay();
+      syncFlyHud();
+      requestAnimationFrame(() => camera.focusCanvas());
+    }
+
+    function applyMovableBlocks(on) {
+      settings.movableBlocks = !!on;
+      if (settings.movableBlocks && camera.mode === 'fly') {
+        applyCameraMode('orbit');
+      }
+      if (!settings.movableBlocks) cancelBlockInteraction();
+    }
+
+    camera.onStateChange = () => {
+      if (camera.isLocked) flyLockErrorText = '';
+      settings.flySpeed = Math.round(camera.flyBaseSpeed);
+      if (flySpeedCtrl) flySpeedCtrl.updateDisplay();
+      syncFlyHud();
+    };
+    camera.onLockError = () => {
+      flyLockErrorText = 'Click canvas to immerse cursor (or drag to look) · Arrows fly · V orbit';
+      syncFlyHud();
+      clearTimeout(flyLockErrorTimer);
+      flyLockErrorTimer = setTimeout(() => {
+        flyLockErrorText = '';
+        syncFlyHud();
+      }, 3000);
+    };
+    camera.onLockedClick = () => {
+      if (settings.isPaused) return;
+      const cx = canvasRect.left + canvasRect.width * 0.5;
+      const cy = canvasRect.top + canvasRect.height * 0.5;
+      computeSimRayInto(canvasRect, cx, cy, _rayRo, _rayRd);
+      _motherCenter[0] = FLUME_CENTER_X;
+      _motherCenter[1] = flumeTrig.topY + 12.2;
+      _motherCenter[2] = flumeTrig.topZ - 8.5;
+      if (raySphereIntersect(_rayRo, _rayRd, _motherCenter, 17.0) > 0) {
+        simulator.motherBounce = 1.0;
+        triggerDropDuckFlock(8);
+      }
+    };
+
     if (window.dat) {
       const gui = new window.dat.GUI({ width: 235 });
-      fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(v => applyFluidMode(v));
+      fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(v => { applyFluidMode(v); camera.focusCanvas(); });
+      const presetCandidates = [
+        ['500K', 500000],
+        ['1M', 1000000],
+        ['2M', 2000000],
+        ['3M', 3000000],
+        ['4M', 4000000],
+        ['5M', 5000000],
+        ['6M', 6000000],
+        ['8M', 8000000],
+        ['10M', 10000000],
+        ['12M', 12000000],
+        ['16M', 16000000],
+      ];
+      const particlePresets = {};
+      for (const [label, count] of presetCandidates) {
+        if (count <= gpuMaxCap) particlePresets[label] = String(count);
+      }
+      if (!Object.values(particlePresets).includes(settings.particlePreset)) {
+        const p = RIVER_CONFIG.particles;
+        const customLabel = p < 1e6 ? `${Math.round(p / 1e3)}K` : `${(p / 1e6).toFixed(2)}M`;
+        particlePresets[customLabel] = settings.particlePreset;
+      }
+      gui.add(settings, 'particlePreset', particlePresets).name('Particles').onChange((val) => {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set('particles', String(val));
+        nextUrl.searchParams.delete('radius');
+        if (settings.fluidMode) nextUrl.searchParams.set('mode', 'fluid');
+        else nextUrl.searchParams.delete('mode');
+        window.location.assign(nextUrl.toString());
+      });
+      renderScaleCtrl = gui.add(settings, 'renderScale', ['Auto', '1.0x', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
+      fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { applyFastSmooth(v); camera.focusCanvas(); });
+      movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(v => { applyMovableBlocks(v); camera.focusCanvas(); });
       gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(v => applySlope(v));
       timeScaleCtrl = gui.add(settings, 'timeScale', 0.05, 1.0, 0.05).name('Slow Mode (S)').onChange(v => applyTimeScale(v));
-      gui.add(settings, 'particleRadius', 0.30, 1.60, 0.02).name('Particle Radius').onChange(v => applyParticleRadius(v));
+      particleRadiusCtrl = gui.add(settings, 'particleRadius', 0.30, 1.60, 0.01).name('Particle Radius').onChange(v => applyParticleRadius(v));
       gui.add(settings, 'lightIntensity', 0.30, 2.00, 0.05).name('Light Intensity').onChange(() => applyLighting());
       gui.add(settings, 'rimGlow', 0.00, 1.50, 0.05).name('Rim Glow').onChange(() => applyLighting());
       gui.add(settings, 'lightAngle', -180, 180, 5).name('Light Angle (°)').onChange(() => applyLighting());
@@ -739,17 +1074,31 @@ async function main() {
       gui.add(settings, 'resetBlocks').name('Reset Wood Planks');
       pauseCtrl = gui.add(settings, 'isPaused').name('Pause (P)').onChange((paused) => {
         if (paused) cancelBlockInteraction();
+        camera.focusCanvas();
       });
-      gui.add(settings, 'cameraMode', ['orbit', 'coolcal']).name('Camera').onChange(v => camera.setMode(v));
+      cameraModeCtrl = gui.add(settings, 'cameraMode', { 'Orbit': 'orbit', 'Free Fly': 'fly' }).name('Camera (V)').onChange(v => applyCameraMode(v));
+      flySpeedCtrl = gui.add(settings, 'flySpeed', 10, 400, 5).name('Fly Speed').onChange(v => {
+        camera.setFlySpeed(v);
+        camera.focusCanvas();
+      });
       gui.add(settings, 'resetView').name('Reset View');
     }
 
     document.addEventListener('keydown', (event) => {
-      if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'SELECT')) return;
+      const tgt = event.target;
+      const isTextInput = tgt && tgt.tagName === 'INPUT' && tgt.type !== 'checkbox' && tgt.type !== 'button' && tgt.type !== 'range';
+      if (!camera.isLocked && isTextInput) return;
       if (event.code === 'KeyF') {
         if (event.repeat) return;
         applyFluidMode(!settings.fluidMode);
         if (fluidModeCtrl) fluidModeCtrl.updateDisplay();
+      } else if (event.code === 'KeyM') {
+        if (event.repeat) return;
+        applyMovableBlocks(!settings.movableBlocks);
+        if (movableBlocksCtrl) movableBlocksCtrl.updateDisplay();
+      } else if (event.code === 'KeyV') {
+        if (event.repeat) return;
+        applyCameraMode(camera.mode === 'fly' ? 'orbit' : 'fly');
       } else if (event.code === 'KeyP') {
         if (event.repeat) return;
         settings.isPaused = !settings.isPaused;
@@ -766,22 +1115,14 @@ async function main() {
         if (timeScaleCtrl) timeScaleCtrl.updateDisplay();
       }
       else if (event.code === 'KeyU') triggerDropDuckFlock();
-      else if (event.code === 'KeyR') resetRiverOnly();
+      else if (event.code === 'KeyR') {
+        if (event.repeat) return;
+        resetRiverOnly();
+      }
     });
 
     window.addEventListener('resize', () => {
-      canvasRect = canvasElement.getBoundingClientRect();
-      const curDpr = Math.min(window.devicePixelRatio || 2.0, 2.0);
-      const newW = Math.max(1, Math.round(curDpr * canvas.clientWidth));
-      const newH = Math.max(1, Math.round(curDpr * canvas.clientHeight));
-      if (newW !== canvas.width || newH !== canvas.height) {
-        canvas.width = newW;
-        canvas.height = newH;
-        renderUniformsViews.texel_size.set([1.0 / newW, 1.0 / newH]);
-        camera.setProjection(canvasElement, fov);
-        renderUniformsDirty = true;
-        sceneVisualDirty = true;
-      }
+      applyCanvasResolution();
     });
 
     resetRiverOnly();
@@ -790,12 +1131,21 @@ async function main() {
     window.__riverBench = {
       simulator,
       renderer,
+      camera,
       settings,
       blocks,
+      gpuCaps,
+      profile: profileState,
       setFluidMode: (on) => { applyFluidMode(on); if (fluidModeCtrl) fluidModeCtrl.updateDisplay(); },
+      setRenderScale: (v) => { applyRenderScale(v); if (renderScaleCtrl) renderScaleCtrl.updateDisplay(); },
+      setFastSmooth: (on) => { applyFastSmooth(on); if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay(); },
+      setMovableBlocks: (on) => { applyMovableBlocks(on); if (movableBlocksCtrl) movableBlocksCtrl.updateDisplay(); },
+      setCameraMode: (mode, opts) => applyCameraMode(mode, opts),
+      setFlySpeed: (v) => camera.setFlySpeed(v),
       setSlope: (deg) => { settings.slope = deg; applySlope(deg); },
       setTimeScale: (v) => { applyTimeScale(v); if (timeScaleCtrl) timeScaleCtrl.updateDisplay(); },
-      setRadius: (r) => applyParticleRadius(r),
+      setRadius: (r) => { applyParticleRadius(r); if (particleRadiusCtrl) particleRadiusCtrl.updateDisplay(); },
+      setThickScale: (v) => { renderUniformsViews.absorption[0] = v; renderUniformsDirty = true; },
       setLighting: (i, rim, ang) => { settings.lightIntensity = i; settings.rimGlow = rim; settings.lightAngle = ang; applyLighting(); },
       spawnDucks: (n) => triggerDropDuckFlock(n || 8),
       resetRiver: () => resetRiverOnly(),
@@ -803,7 +1153,8 @@ async function main() {
     };
 
     const prepareCullHook = (enc, count) => renderer.prepareCull(enc, count);
-    const appendCullHook = (pass, count, posIdx) => renderer.appendCull(pass, count, posIdx);
+    const probeCamHook = (pass) => renderer.appendCamWaterProbe(pass);
+    const appendCullHook = (pass, count, posIdx) => renderer.appendCull(pass, count, posIdx, true, true);
 
     let lastTime = performance.now();
     function frame() {
@@ -834,7 +1185,6 @@ async function main() {
 
       if (settings.fluidMode && !settings.isPaused) {
         renderUniformsViews.sim_time[0] = simulator.simTime;
-        renderUniformsDirty = true;
       }
 
       const cameraChanged = camera.dirty;
@@ -842,29 +1192,85 @@ async function main() {
         device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformsValues);
         camera.dirty = false;
         renderUniformsDirty = false;
+      } else if (settings.fluidMode && !settings.isPaused) {
+        device.queue.writeBuffer(renderUniformBuffer, 300, renderUniformsViews.sim_time);
       }
 
       const sceneDirty = cameraChanged || sceneVisualDirty;
       sceneVisualDirty = false;
 
+      const profileCpuStart = profileEnabled ? performance.now() : 0;
       const commandEncoder = device.createCommandEncoder();
+      renderer.prepareSceneCache(commandEncoder, sceneDirty);
       if (!settings.isPaused) {
-        simulator.execute(commandEncoder, deltaTime, prepareCullHook, appendCullHook);
+        simulator.execute(commandEncoder, deltaTime, prepareCullHook, appendCullHook, probeCamHook);
       } else if (simulator.numParticles > 0 && (cameraChanged || !renderer.cullValid)) {
         renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx);
       }
-      renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, sceneDirty);
+      let queuedVisReadback = false;
+      if (profileVisReadbackBuf && !profileVisPending && (now - profileLastVisCopyMs) >= 250) {
+        commandEncoder.copyBufferToBuffer(renderer.drawArgsBuffer, 4, profileVisReadbackBuf, 0, 4);
+        profileVisPending = true;
+        profileLastVisCopyMs = now;
+        queuedVisReadback = true;
+      }
+      renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, false);
       device.queue.submit([commandEncoder.finish()]);
       simulator.pollDuckStats();
+
+      if (profileEnabled) {
+        const tSubmit = performance.now();
+        const cpuMs = tSubmit - profileCpuStart;
+        profileState.cpuMs = cpuMs;
+        profileState.cpuMsEma = profileState.cpuMsEma < 0 ? cpuMs : (profileState.cpuMsEma * 0.85 + cpuMs * 0.15);
+        if (!profileGpuPending) {
+          profileGpuPending = true;
+          device.queue.onSubmittedWorkDone().then(() => {
+            const gpuMs = performance.now() - tSubmit;
+            profileGpuPending = false;
+            profileState.gpuMs = gpuMs;
+            profileState.gpuMsEma = profileState.gpuMsEma < 0 ? gpuMs : (profileState.gpuMsEma * 0.85 + gpuMs * 0.15);
+            profileState.samples++;
+          }).catch(() => {
+            profileGpuPending = false;
+          });
+        }
+        if (queuedVisReadback) {
+          profileVisReadbackBuf.mapAsync(GPUMapMode.READ).then(() => {
+            const v = new Uint32Array(profileVisReadbackBuf.getMappedRange())[0];
+            profileVisReadbackBuf.unmap();
+            profileState.visCount = v;
+            profileVisPending = false;
+          }).catch(() => {
+            profileVisPending = false;
+          });
+        }
+      }
 
       updateParticleCounter(now);
       fpsFrames++;
       const fpsElapsed = now - fpsLastSampleMs;
       if (fpsElapsed >= 500) {
         const fps = Math.round((fpsFrames * 1000) / fpsElapsed);
-        if (fpsBadgeEl) fpsBadgeEl.textContent = `${fps} FPS`;
+        profileState.fps = fps;
+        if (fps !== lastFpsShown) {
+          if (fpsBadgeEl) fpsBadgeEl.textContent = `${fps} FPS`;
+          lastFpsShown = fps;
+        }
         fpsFrames = 0;
         fpsLastSampleMs = now;
+      }
+      if (profileEnabled && profileHudEl && (now - profileLastHudMs) >= 250) {
+        profileLastHudMs = now;
+        const gpuStr = profileState.gpuMsEma >= 0 ? `${profileState.gpuMsEma.toFixed(1)}ms` : '--ms';
+        const cpuStr = profileState.cpuMsEma >= 0 ? `${profileState.cpuMsEma.toFixed(1)}ms` : '--ms';
+        const fpsStr = profileState.fps > 0 ? `${profileState.fps}` : '--';
+        const visStr = profileState.visCount >= 0
+          ? (profileState.visCount >= 1e6
+            ? ` · vis ${(profileState.visCount / 1e6).toFixed(2)}M`
+            : ` · vis ${Math.round(profileState.visCount / 1e3)}K`)
+          : '';
+        profileHudEl.textContent = `GPU ${gpuStr} · CPU ${cpuStr} · ${fpsStr} FPS · ${canvas.width}x${canvas.height} (${settings.renderScale})${visStr} · ${vramTier} (${maxBufLabel} ${featTags})`;
       }
       requestAnimationFrame(frame);
     }

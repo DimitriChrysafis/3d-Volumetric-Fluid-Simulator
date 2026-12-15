@@ -19,12 +19,19 @@
             height: 100%;
             display: block;
             cursor: grab;
+            outline: none;
         }
         canvas.dragging-cam, canvas.dragging-ob {
             cursor: grabbing;
         }
         canvas.hover-ob {
             cursor: pointer;
+        }
+        canvas.fly-unlocked {
+            cursor: crosshair;
+        }
+        canvas.fly-locked {
+            cursor: none;
         }
         #error-message {
             display: none;
@@ -61,6 +68,39 @@
         #particle-counter {
             top: 42px;
         }
+        #profile-hud {
+            top: 74px;
+            display: none;
+            color: #fcd34d;
+        }
+        #fly-speed {
+            bottom: 12px;
+            display: none;
+            color: #93c5fd;
+        }
+        #fly-hint {
+            left: 50%;
+            bottom: 12px;
+            transform: translateX(-50%);
+            display: none;
+            white-space: nowrap;
+            font-weight: 500;
+        }
+        #crosshair {
+            position: fixed;
+            left: 50%;
+            top: 50%;
+            width: 6px;
+            height: 6px;
+            margin-left: -3px;
+            margin-top: -3px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.55);
+            box-shadow: 0 0 0 1px rgba(10, 18, 28, 0.45);
+            pointer-events: none;
+            display: none;
+            z-index: 120;
+        }
         .dg.ac {
             z-index: 150 !important;
         }
@@ -74,7 +114,11 @@
     </div>
     <div id="fps-badge" class="hud-pill">-- FPS</div>
     <div id="particle-counter" class="hud-pill"></div>
-    <canvas id="fluidCanvas"></canvas>
-    <script type="module" src="main.js?v=20261214a"></script>
+    <div id="profile-hud" class="hud-pill"></div>
+    <div id="fly-speed" class="hud-pill"></div>
+    <div id="fly-hint" class="hud-pill"></div>
+    <div id="crosshair"></div>
+    <canvas id="fluidCanvas" tabindex="0"></canvas>
+    <script type="module" src="main.js?v=20261214l"></script>
 </body>
 </html>
