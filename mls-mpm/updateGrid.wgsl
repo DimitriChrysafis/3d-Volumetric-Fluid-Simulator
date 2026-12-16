@@ -115,11 +115,11 @@ fn applyDuckFluidCoupling(p: vec3f, v_in: vec3f, nd: u32, ts: f32) -> vec3f {
     return v;
 }
 
-fn processCell(idx: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd: u32) -> vec2<u32> {
-    let cv = brick_vel.cells[idx];
+fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd: u32) -> vec2<u32> {
     let ts = blocks.time_scale;
     let sim_dt = dt * ts;
     let inv_mass = 1.0 / f32(mass);
+    let cv = brick_vel.cells[ci];
     let vx = f32(cv.vx) * inv_mass;
     let vy = f32(cv.vy) * inv_mass - 0.34 * sim_dt;
     let vz = f32(cv.vz) * inv_mass;

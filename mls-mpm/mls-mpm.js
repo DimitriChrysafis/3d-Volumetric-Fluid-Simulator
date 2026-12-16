@@ -260,7 +260,8 @@ export class MLSMPMSimulator {
             const mod = this.device.createShaderModule({ label, code });
             return Promise.all([
                 this.device.createComputePipelineAsync({ label: `${label} g2p_sub0`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub0', constants: g2pSub1Constants } }),
-                this.device.createComputePipelineAsync({ label: `${label} g2p_sub1`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub1', constants: g2pSub1Constants } }),
+                this.device.createComputePipelineAsync({ label: `${label} g2p_sub1`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub1', constants: { ...g2pSub1Constants, write_speed_sub1: 1 } } }),
+                this.device.createComputePipelineAsync({ label: `${label} g2p_sub1_mid`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub1', constants: { ...g2pSub1Constants, write_speed_sub1: 0 } } }),
                 withHist
                     ? this.device.createComputePipelineAsync({ label: `${label} g2p_sub1_hist`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub1_hist', constants: g2pHistConstants } })
                     : Promise.resolve(null),
@@ -436,8 +437,9 @@ fn scatterQuadPair${n}(lbase: u32, do_write: bool, pair_ok: bool, wa: AxisW, a: 
             var fa = Affine(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
             var fb = Affine(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
             if (valid) {
-                let pa = group_perm[start + 2u * pi];
-                let pb = group_perm[start + 2u * pi + 1u];
+                let pair = group_perm[start + pi];
+                let pa = start + (pair & 0xFFFFu);
+                let pb = start + (pair >> 16u);
                 let pva = pos_buf[pa];
                 let pvb = pos_buf[pb];
                 let raw_a = vel_cmat_buf[u32(pva.w)];
@@ -459,10 +461,11 @@ fn scatterQuadPair${n}(lbase: u32, do_write: bool, pair_ok: bool, wa: AxisW, a: 
             let do_write = valid && (!pair_ok || (sg_lid & 1u) == 0u);
             scatterQuadPair8(lbase, do_write, pair_ok, wa, fa, wb, fb);
         }
-        let p_base_g = start + 2u * nq2;
+        let p_base_w = start + nq2;
         for (var pi = lid; pi < np; pi += 128u) {
-            let pa = group_perm[p_base_g + 2u * pi];
-            let pb = group_perm[p_base_g + 2u * pi + 1u];
+            let pair = group_perm[p_base_w + pi];
+            let pa = start + (pair & 0xFFFFu);
+            let pb = start + (pair >> 16u);
             let pva = pos_buf[pa];
             let pvb = pos_buf[pb];
             let raw_a = vel_cmat_buf[u32(pva.w)];
@@ -481,8 +484,9 @@ fn scatterQuadPair${n}(lbase: u32, do_write: bool, pair_ok: bool, wa: AxisW, a: 
         }
     } else {
         for (var pi = lid; pi < np_all; pi += 128u) {
-            let pa = group_perm[start + 2u * pi];
-            let pb = group_perm[start + 2u * pi + 1u];
+            let pair = group_perm[start + pi];
+            let pa = start + (pair & 0xFFFFu);
+            let pb = start + (pair >> 16u);
             let pva = pos_buf[pa];
             let pvb = pos_buf[pb];
             let raw_a = vel_cmat_buf[u32(pva.w)];
@@ -693,7 +697,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         ] = finalSort;
         [this.p2g1Sub0Pipeline, this.p2g1Sub1Pipeline] = finalP2G1;
         [this.p2g2Sub0Pipeline, this.p2g2Sub1Pipeline] = finalP2G2;
-        [this.g2pSub0Pipeline, this.g2pSub1Pipeline, this.g2pSub1HistPipeline] = finalG2P;
+        [this.g2pSub0Pipeline, this.g2pSub1Pipeline, this.g2pSub1MidPipeline, this.g2pSub1HistPipeline] = finalG2P;
         this.usingG2PHist = !!(this.usingSortSubgroups && this.g2pSub1HistPipeline && this.recycleFixupPipeline);
         this.emitPipeline = emitPipeline;
         this.clearGridPipeline = clearGridAllPipeline;
@@ -986,6 +990,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         });
         this.g2pSub0BindGroups = [0, 1].map((idx) => makeG2PBG(this.g2pSub0Pipeline, idx));
         this.g2pSub1BindGroups = [0, 1].map((idx) => makeG2PBG(this.g2pSub1Pipeline, idx));
+        this.g2pSub1MidBindGroups = [0, 1].map((idx) => makeG2PBG(this.g2pSub1MidPipeline, idx));
         if (this.g2pSub1HistPipeline) {
             this.g2pSub1HistBindGroups = [0, 1].map((idx) => this.device.createBindGroup({
                 layout: this.g2pSub1HistPipeline.getBindGroupLayout(0),
@@ -1442,7 +1447,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
 
         // Single Mega Compute Pass: fused emit+sort + Bit-Exact Half-G2P2G 2-substep MPM + ducks + Hi-Z cull
         let computePass = profiler
-            ? profiler.beginCompute(commandEncoder, profiler.splitPasses ? (doSort ? 'sort' : (runEmit ? 'emit' : 'clearGrid')) : 'megaCompute')
+            ? profiler.beginCompute(commandEncoder, profiler.splitPasses ? (doSort ? 'sort' : (runEmit ? 'emit' : 'clearGrid_0')) : 'megaCompute')
             : commandEncoder.beginComputePass();
 
         const pWgX = Math.min(particleGroups, 32768);
@@ -1494,12 +1499,12 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             const isLast = (i === numSubsteps - 1);
             const isFreshSorted = doSort && (i === 0);
 
-            if (profiler && (doSort || runEmit || i > 0)) computePass = profiler.nextCompute(commandEncoder, computePass, 'clearGrid');
+            if (profiler && (doSort || runEmit || i > 0)) computePass = profiler.nextCompute(commandEncoder, computePass, i === 0 ? 'clearGrid_0' : 'clearGrid_1');
             computePass.setPipeline(this.clearGridPipeline);
             computePass.setBindGroup(0, this.clearGridBindGroups[curInd]);
             computePass.dispatchWorkgroupsIndirect(this.indirectArgsBufs[prevInd], 0);
 
-            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'allocBricks');
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, i === 0 ? 'allocBricks_0' : 'allocBricks_1');
             if (isFreshSorted) {
                 computePass.setPipeline(this.allocBricksSub0Pipeline);
                 computePass.setBindGroup(0, this.allocBricksSub0BindGroups[curInd]);
@@ -1509,7 +1514,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             }
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
 
-            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_1_sub0' : 'p2g_1_sub1');
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_1_sub0' : (i === 0 ? 'p2g_1_sub1_0' : 'p2g_1_sub1_1'));
             if (isFreshSorted) {
                 computePass.setPipeline(this.p2g1Sub0Pipeline);
                 computePass.setBindGroup(0, this.p2g1Sub0BindGroups[bi]);
@@ -1523,7 +1528,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 onAfterFinalMass(computePass);
             }
 
-            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_2_sub0' : 'p2g_2_sub1');
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_2_sub0' : (i === 0 ? 'p2g_2_sub1_0' : 'p2g_2_sub1_1'));
             if (isFreshSorted) {
                 computePass.setPipeline(this.p2g2Sub0Pipeline);
                 computePass.setBindGroup(0, this.p2g2Sub0BindGroups[bi]);
@@ -1533,7 +1538,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             }
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
 
-            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'updateGrid');
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, i === 0 ? 'updateGrid_0' : 'updateGrid_1');
             computePass.setPipeline(singleSubstep ? this.updateGridSlowPipeline : this.updateGridPipeline);
             computePass.setBindGroup(0, singleSubstep ? this.updateGridSlowBindGroup : this.updateGridBindGroup);
             computePass.dispatchWorkgroupsIndirect(this.indirectArgsBufs[curInd], 0);
@@ -1545,7 +1550,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 computePass.dispatchWorkgroups(duckCount);
             }
 
-            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'g2p_sub0' : (isLast && runG2PHist ? 'g2p_sub1_hist' : 'g2p_sub1'));
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'g2p_sub0' : (isLast && runG2PHist ? 'g2p_sub1_hist' : (i === 0 ? 'g2p_sub1_0' : 'g2p_sub1_1')));
             if (isFreshSorted) {
                 computePass.setPipeline(this.g2pSub0Pipeline);
                 computePass.setBindGroup(0, this.g2pSub0BindGroups[bi]);
@@ -1557,6 +1562,9 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 this.preHistCount = this.numParticles;
                 this.preHistCos = this.flumeCos;
                 this.preHistSin = this.flumeSin;
+            } else if (!isLast) {
+                computePass.setPipeline(this.g2pSub1MidPipeline);
+                computePass.setBindGroup(0, this.g2pSub1MidBindGroups[bi]);
             } else {
                 computePass.setPipeline(this.g2pSub1Pipeline);
                 computePass.setBindGroup(0, this.g2pSub1BindGroups[bi]);

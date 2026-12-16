@@ -83,6 +83,11 @@ fn loadVelC(idx: u32) -> VelCData {
     return unpackVelC(vel_cmat_buf[idx]);
 }
 
+fn loadPerm(start: u32, idx: u32) -> u32 {
+    let w = group_perm[start + (idx >> 1u)];
+    return start + select(w & 0xFFFFu, w >> 16u, (idx & 1u) != 0u);
+}
+
 struct AxisW {
     x: vec3f,
     y: vec3f,
@@ -548,8 +553,9 @@ fn p2g_2_sub0(
 
     /*P2G2_SUB0_PAIRS*/
     for (var pi = lid; pi < np_all; pi += 128u) {
-        let pa = group_perm[start + 2u * pi];
-        let pb = group_perm[start + 2u * pi + 1u];
+        let pair = group_perm[start + pi];
+        let pa = start + (pair & 0xFFFFu);
+        let pb = start + (pair >> 16u);
         let pva = pos_buf[pa];
         let pvb = pos_buf[pb];
         let raw_a = vel_cmat_buf[u32(pva.w)];
@@ -573,9 +579,9 @@ fn p2g_2_sub0(
     }
     /*END_P2G2_SUB0_PAIRS*/
 
-    let s_base_g = start + 2u * np_all;
+    let s_base_l = 2u * np_all;
     for (var si = lid; si < ns; si += 128u) {
-        let pv = pos_buf[group_perm[s_base_g + si]];
+        let pv = pos_buf[loadPerm(start, s_base_l + si)];
         let data = loadVelC(u32(pv.w));
         let cell = floor(pv.xyz);
         let l = vec3u(vec3i(cell) - o);
@@ -587,7 +593,7 @@ fn p2g_2_sub0(
 
     if (n_oob > 0u) {
         for (var oi = lid; oi < n_oob; oi += 128u) {
-            let pv = pos_buf[group_perm[start + n_in + oi]];
+            let pv = pos_buf[loadPerm(start, n_in + oi)];
             p2gGlobal(pv.xyz, loadVelC(u32(pv.w)), inv_fp, inv_rest, four_dt);
         }
     }
@@ -727,8 +733,9 @@ fn p2g_2_sub1(
     let four_dt = 4.0 * sim_state.sim_dt;
 
     for (var pi = lid; pi < np_all; pi += 256u) {
-        let pa = group_perm[start + 2u * pi];
-        let pb = group_perm[start + 2u * pi + 1u];
+        let pair = group_perm[start + pi];
+        let pa = start + (pair & 0xFFFFu);
+        let pb = start + (pair >> 16u);
         let raw_a = vel_cmat_buf[pa];
         let raw_b = vel_cmat_buf[pb];
         let pos_a = pos_buf[pa].xyz;
@@ -751,9 +758,9 @@ fn p2g_2_sub1(
         }
     }
 
-    let s_base_g = start + 2u * np_all;
+    let s_base_l = 2u * np_all;
     for (var si = lid; si < ns; si += 256u) {
-        let p = group_perm[s_base_g + si];
+        let p = loadPerm(start, s_base_l + si);
         let data = loadVelC(p);
         let pos = pos_buf[p].xyz;
         let cell = floor(pos);
@@ -766,7 +773,7 @@ fn p2g_2_sub1(
 
     if (n_oob > 0u) {
         for (var oi = lid; oi < n_oob; oi += 256u) {
-            let p = group_perm[start + n_in + oi];
+            let p = loadPerm(start, n_in + oi);
             p2gGlobal(pos_buf[p].xyz, loadVelC(p), inv_fp, inv_rest, four_dt);
         }
     }

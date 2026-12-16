@@ -39,6 +39,7 @@ override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
 override b6_y: u32 = 41u;
 override b6_z: u32 = 53u;
+override write_speed_sub1: bool = true;
 
 @group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;
 @group(0) @binding(1) var<storage, read_write> vel_cmat_buf: array<vec4<u32>>;
@@ -69,6 +70,7 @@ var<workgroup> wg_max_x: atomic<u32>;
 var<workgroup> wg_max_y: atomic<u32>;
 var<workgroup> wg_max_z: atomic<u32>;
 var<workgroup> wg_d_idx: array<u32, 16>;
+var<workgroup> wg_sdf_flags: u32;
 
 const DUCK_INV_ELLIPSOID = vec3f(1.1627907, 1.7241379, 0.9259259);
 
@@ -316,6 +318,15 @@ struct G2PEnv {
     nd: u32,
 }
 
+fn computeSub1AabbFlags(bb: vec2<u32>, ox: i32, oy: i32, oz: i32, max_move: f32) -> u32 {
+    let bb_lo = vec3i(i32((bb.x >> 20u) & 1023u), i32((bb.x >> 10u) & 1023u), i32(bb.x & 1023u));
+    let bb_hi = vec3i(i32((bb.y >> 20u) & 1023u), i32((bb.y >> 10u) & 1023u), i32(bb.y & 1023u));
+    let bb_valid = all(bb_lo <= bb_hi);
+    let aabb_lo = select(vec3f(f32(ox - 1), f32(oy - 1), f32(oz - 1)), vec3f(bb_lo), bb_valid);
+    let aabb_hi = select(vec3f(f32(ox + 7), f32(oy + 7), f32(oz + 7)), vec3f(bb_hi + vec3i(1)), bb_valid);
+    return computeWgSdfFlagsAabb(aabb_lo, aabb_hi, max_move, 0.65);
+}
+
 fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool, is_sub0: bool) -> vec3u {
     var velocity = r.v;
     if (dot(velocity, velocity) == 0.0) {
@@ -494,12 +505,18 @@ fn g2p_sub0(
             }
         }
     }
+    let sim_dt = sim_state.sim_dt;
+    let aabb_lo = vec3f(f32(ox), f32(oy), f32(oz));
+    if (lid == 0u) {
+        wg_sdf_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), 4.2 * sim_dt, 0.65);
+    }
     workgroupBarrier();
 
     let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
-    let sim_dt = sim_state.sim_dt;
-    let aabb_lo = vec3f(f32(ox), f32(oy), f32(oz));
-    let wg_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), 4.2 * sim_dt + 0.90 * f32(nd), 0.65);
+    var wg_flags = wg_sdf_flags;
+    if (nd > 0u) {
+        wg_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), 4.2 * sim_dt + 0.90 * f32(nd), 0.65);
+    }
     let real_box_size = sim_state.real_box_size;
     let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
@@ -582,8 +599,8 @@ fn g2p_sub1(
         atomicStore(&wg_min_z, 1023u);
     }
 
+    let bb = bin_bounds[e];
     {
-        let bb = bin_bounds[e];
         let lx0 = max(i32((bb.x >> 20u) & 1023u) - ox + 1, 0);
         let lx1 = min(i32((bb.y >> 20u) & 1023u) - ox + 1, 7);
         let ly0 = max(i32((bb.x >> 10u) & 1023u) - oy + 1, 0);
@@ -669,17 +686,17 @@ fn g2p_sub1(
             }
         }
     }
+    let sim_dt = sim_state.sim_dt;
+    if (lid == 0u) {
+        wg_sdf_flags = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt);
+    }
     workgroupBarrier();
 
     let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
-    let sim_dt = sim_state.sim_dt;
-    let bb_post = bin_bounds[e];
-    let bb_lo = vec3i(i32((bb_post.x >> 20u) & 1023u), i32((bb_post.x >> 10u) & 1023u), i32(bb_post.x & 1023u));
-    let bb_hi = vec3i(i32((bb_post.y >> 20u) & 1023u), i32((bb_post.y >> 10u) & 1023u), i32(bb_post.y & 1023u));
-    let bb_valid = all(bb_lo <= bb_hi);
-    let aabb_lo = select(vec3f(f32(ox - 1), f32(oy - 1), f32(oz - 1)), vec3f(bb_lo), bb_valid);
-    let aabb_hi = select(vec3f(f32(ox + 7), f32(oy + 7), f32(oz + 7)), vec3f(bb_hi + vec3i(1)), bb_valid);
-    let wg_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_hi, 4.2 * sim_dt + 0.90 * f32(nd), 0.65);
+    var wg_flags = wg_sdf_flags;
+    if (nd > 0u) {
+        wg_flags = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd));
+    }
     let real_box_size = sim_state.real_box_size;
     let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
@@ -708,7 +725,7 @@ fn g2p_sub1(
             } else {
                 r = gatherGlobal(pos);
             }
-            let c = g2pFinish(p, pos, r, wg_flags, env, true, false);
+            let c = g2pFinish(p, pos, r, wg_flags, env, write_speed_sub1, false);
             lmin = min(lmin, c); lmax = max(lmax, c);
             pos = pos_next;
         }
@@ -758,6 +775,35 @@ struct RecycleBins {
 
 var<workgroup> wg_hist_iters: u32;
 
+fn histPeel(my_bin: u32, in_range: bool, is_first: bool) {
+    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
+    let m0 = in_range && (my_bin == b0);
+    let cnt0 = subgroupAdd(select(0u, 1u, m0));
+    if (is_first && b0 != 0xFFFFFFFFu) {
+        atomicAdd(&b6_counts[b0], cnt0);
+    }
+
+    let rem1 = in_range && !m0;
+    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
+    let m1 = rem1 && (my_bin == b1);
+    let cnt1 = subgroupAdd(select(0u, 1u, m1));
+    if (is_first && b1 != 0xFFFFFFFFu) {
+        atomicAdd(&b6_counts[b1], cnt1);
+    }
+
+    let rem2 = rem1 && !m1;
+    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
+    let m2 = rem2 && (my_bin == b2);
+    let cnt2 = subgroupAdd(select(0u, 1u, m2));
+    if (is_first && b2 != 0xFFFFFFFFu) {
+        atomicAdd(&b6_counts[b2], cnt2);
+    }
+
+    if (rem2 && !m2) {
+        atomicAdd(&b6_counts[my_bin], 1u);
+    }
+}
+
 @compute @workgroup_size(128)
 fn g2p_sub1_hist(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -776,14 +822,13 @@ fn g2p_sub1_hist(
 
     let wg_center = vec3f(f32(ox) + 3.0, f32(oy) + 3.0, f32(oz) + 3.0);
     if (lid == 0u) {
-        wg_hist_iters = (end - start + 127u) >> 7u;
         atomicStore(&wg_min_x, 1023u);
         atomicStore(&wg_min_y, 1023u);
         atomicStore(&wg_min_z, 1023u);
     }
 
+    let bb = bin_bounds[e];
     {
-        let bb = bin_bounds[e];
         let lx0 = max(i32((bb.x >> 20u) & 1023u) - ox + 1, 0);
         let lx1 = min(i32((bb.y >> 20u) & 1023u) - ox + 1, 7);
         let ly0 = max(i32((bb.x >> 10u) & 1023u) - oy + 1, 0);
@@ -869,18 +914,17 @@ fn g2p_sub1_hist(
             }
         }
     }
-    workgroupBarrier();
-    let n_iters = workgroupUniformLoad(&wg_hist_iters);
-
-    let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
     let sim_dt = sim_state.sim_dt;
-    let bb_post = bin_bounds[e];
-    let bb_lo = vec3i(i32((bb_post.x >> 20u) & 1023u), i32((bb_post.x >> 10u) & 1023u), i32(bb_post.x & 1023u));
-    let bb_hi = vec3i(i32((bb_post.y >> 20u) & 1023u), i32((bb_post.y >> 10u) & 1023u), i32(bb_post.y & 1023u));
-    let bb_valid = all(bb_lo <= bb_hi);
-    let aabb_lo = select(vec3f(f32(ox - 1), f32(oy - 1), f32(oz - 1)), vec3f(bb_lo), bb_valid);
-    let aabb_hi = select(vec3f(f32(ox + 7), f32(oy + 7), f32(oz + 7)), vec3f(bb_hi + vec3i(1)), bb_valid);
-    let wg_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_hi, 4.2 * sim_dt + 0.90 * f32(nd), 0.65);
+    workgroupBarrier();
+    if (lid == 0u) {
+        let nd0 = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
+        let flg = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd0));
+        wg_hist_iters = (((end - start + 127u) >> 7u) << 20u) | (nd0 << 12u) | flg;
+    }
+    let hist_meta = workgroupUniformLoad(&wg_hist_iters);
+    let n_iters = hist_meta >> 20u;
+    let nd = (hist_meta >> 12u) & 0xFFu;
+    let wg_flags = hist_meta & 0xFFFu;
     let real_box_size = sim_state.real_box_size;
     let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
@@ -924,33 +968,7 @@ fn g2p_sub1_hist(
             let bz = (c.z * 10923u) >> 16u;
             my_bin = (bx * b6_y + by) * b6_z + bz;
         }
-
-        let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
-        let m0 = in_range && (my_bin == b0);
-        let cnt0 = subgroupAdd(select(0u, 1u, m0));
-        if (is_first && b0 != 0xFFFFFFFFu) {
-            atomicAdd(&b6_counts[b0], cnt0);
-        }
-
-        let rem1 = in_range && !m0;
-        let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
-        let m1 = rem1 && (my_bin == b1);
-        let cnt1 = subgroupAdd(select(0u, 1u, m1));
-        if (is_first && b1 != 0xFFFFFFFFu) {
-            atomicAdd(&b6_counts[b1], cnt1);
-        }
-
-        let rem2 = rem1 && !m1;
-        let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
-        let m2 = rem2 && (my_bin == b2);
-        let cnt2 = subgroupAdd(select(0u, 1u, m2));
-        if (is_first && b2 != 0xFFFFFFFFu) {
-            atomicAdd(&b6_counts[b2], cnt2);
-        }
-
-        if (rem2 && !m2) {
-            atomicAdd(&b6_counts[my_bin], 1u);
-        }
+        histPeel(my_bin, in_range, is_first);
     }
 
     let lmin_x = lmin.x; let lmin_y = lmin.y; let lmin_z = lmin.z;

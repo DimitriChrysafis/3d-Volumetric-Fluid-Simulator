@@ -334,8 +334,12 @@ fn p2g_1_sub0(
     for (var i = lid; i < /*P2G1_SUB0_CLEAR*/328u/*END_P2G1_SUB0_CLEAR*/; i += 128u) {
         atomicStore(&s_mass8[i], 0);
     }
-    for (var i = lid; i < count; i += 128u) {
-        group_perm[start + i] = s_perm[i];
+    let n_words = (count + 1u) >> 1u;
+    for (var i = lid; i < n_words; i += 128u) {
+        let a = s_perm[2u * i] - start;
+        let has_b = (2u * i + 1u) < count;
+        let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
+        group_perm[start + i] = a | (b << 16u);
     }
     workgroupBarrier();
 
@@ -541,8 +545,12 @@ fn p2g_1_sub1(
     for (var i = lid; i < /*P2G1_SUB1_CLEAR*/656u/*END_P2G1_SUB1_CLEAR*/; i += 128u) {
         atomicStore(&s_mass10[i], 0);
     }
-    for (var i = lid; i < count; i += 128u) {
-        group_perm[start + i] = s_perm[i];
+    let n_words = (count + 1u) >> 1u;
+    for (var i = lid; i < n_words; i += 128u) {
+        let a = s_perm[2u * i] - start;
+        let has_b = (2u * i + 1u) < count;
+        let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
+        group_perm[start + i] = a | (b << 16u);
     }
     workgroupBarrier();
 
@@ -608,28 +616,24 @@ fn p2g_1_sub1(
 
     let interior = ox >= 2 && ox + 7 < box_x && oy >= 2 && oy + 7 < box_y && oz >= 2 && oz + 7 < box_z;
 
-    if (lid < 100u) {
-        let ty = (lid * 205u) >> 11u;
-        let tz = lid - ty * 10u;
-        let gy = oy + i32(ty) - 2;
-        let gz = oz + i32(tz) - 2;
-        if (interior || (gy >= 0 && gy < box_y && gz >= 0 && gz < box_z)) {
-            let ugy = u32(gy);
-            let ugz = u32(gz);
-            let dbyz = ((ugy >> 3u) - by0) * 3u + ((ugz >> 3u) - bz0);
-            let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
-            let base_si = ty * 10u + tz;
-            for (var tx = 0u; tx < 10u; tx++) {
-                let m = atomicLoad(&s_mass10[tx * 101u + base_si]);
-                if (m != 0) {
-                    let gx = ox + i32(tx) - 2;
-                    if (interior || (gx >= 0 && gx < box_x)) {
-                        let ugx = u32(gx);
-                        let bbase = s_bbase27[((ugx >> 3u) - bx0) * 9u + dbyz];
-                        if (bbase >= 0) {
-                            atomicAdd(&brick_mass.cells[u32(bbase) | ((ugx & 7u) << 6u) | lyz], m);
-                        }
-                    }
+    for (var i = lid; i < 1000u; i += 128u) {
+        let tx = (i * 41u) >> 12u;
+        let si = i + tx;
+        let m = atomicLoad(&s_mass10[si]);
+        if (m != 0) {
+            let rem10 = i - tx * 100u;
+            let ty = (rem10 * 205u) >> 11u;
+            let tz = rem10 - ty * 10u;
+            let gx = ox + i32(tx) - 2;
+            let gy = oy + i32(ty) - 2;
+            let gz = oz + i32(tz) - 2;
+            if (interior || (gx >= 0 && gx < box_x && gy >= 0 && gy < box_y && gz >= 0 && gz < box_z)) {
+                let ugx = u32(gx);
+                let ugy = u32(gy);
+                let ugz = u32(gz);
+                let bbase = s_bbase27[((ugx >> 3u) - bx0) * 9u + ((ugy >> 3u) - by0) * 3u + ((ugz >> 3u) - bz0)];
+                if (bbase >= 0) {
+                    atomicAdd(&brick_mass.cells[u32(bbase) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u)], m);
                 }
             }
         }
