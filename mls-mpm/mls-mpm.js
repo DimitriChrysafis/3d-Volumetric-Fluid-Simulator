@@ -4,7 +4,7 @@ import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216a';
 export const mlsmpmParticleStructSize = 24;
 
 export class MLSMPMSimulator {
-    constructor(posBuffer, velCmatBuffer, obstacleBuffer, duckBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth, particleCapacity = numParticlesMax, gpuCaps = null) {
+    constructor(posBuffer, velCmatBuffer, obstacleBuffer, duckBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth, particleCapacity = numParticlesMax, gpuCaps = null, opts = null) {
         this.device = device;
         this.gpuCaps = gpuCaps || { subgroups: false, subgroupsMax32: false, subgroupsScan256: false, f16: false, transientAttachment: 0 };
         this.particleCapacity = Math.min(numParticlesMax, Math.max(1, particleCapacity));
@@ -30,7 +30,15 @@ export class MLSMPMSimulator {
         this.numB6 = this.b6X * this.b6Y * this.b6Z;
         this.numB6Groups = Math.ceil(this.numB6 / 1024);
         this.heavyBinThreshold = 512;
-        this.maxChunkParticles = 1024;
+        const reqMaxChunk = opts?.maxChunkParticles;
+        this.maxChunkParticles = (reqMaxChunk === 1024 || reqMaxChunk === 2048)
+            ? reqMaxChunk
+            : (this.particleCapacity >= 4000000 ? 2048 : 1024);
+        this.p2g2QuadScatter = (typeof opts?.p2g2Quad === 'boolean')
+            ? opts.p2g2Quad
+            : (2000000 / this.particleCapacity <= 0.67);
+        const reqP2G2Wg = opts?.p2g2Wg;
+        this.p2g2Wg = (reqP2G2Wg === 128 || reqP2G2Wg === 256) ? reqP2G2Wg : 128;
         this.maxActiveBins = this.numB6 + Math.ceil(this.particleCapacity / this.maxChunkParticles) + 1024;
         if (this.numB6Groups > 1024) {
             throw new Error(`numB6Groups (${this.numB6Groups}) exceeds 1024 scan limit`);
@@ -90,7 +98,7 @@ export class MLSMPMSimulator {
         this.needsFullClear = true;
         this.sortPending = true;
         this.framesSinceSort = 0;
-        this.sortInterval = 3;
+        this.sortInterval = (this.particleCapacity >= 4000000) ? 4 : 3;
         this.initialBurstPending = 0;
         this.cannonPending = 0;
         this.cannonCarry = 0;
@@ -197,6 +205,7 @@ export class MLSMPMSimulator {
             blocks_x: this.blocksX,
             blocks_y: this.blocksY,
             blocks_z: this.blocksZ,
+            p2g2_quad_scatter: this.p2g2QuadScatter ? 1 : 0,
         };
         const g2pSub1Constants = {
             box_x: this.boxWidth,
@@ -291,24 +300,19 @@ export class MLSMPMSimulator {
         const p2g1Base = useMagicF2I
             ? p2g_1.replace(blockRe('P2G1_F2I'), 'fn f2i(x: f32) -> i32 { return bitcast<i32>(x + 12582912.0) - 0x4B400000; }')
             : p2g_1;
-        const p2g1SgScan = (arr, baseArr, limit, guard) => `
-    let k4 = 4u * lid;
-    var c = vec4<u32>(0u);
-    ${guard ? `if (lid < ${limit}u) {` : '{'}
-        c = vec4<u32>(u32(atomicLoad(&${arr}[k4])), u32(atomicLoad(&${arr}[k4 + 1u])),
-                      u32(atomicLoad(&${arr}[k4 + 2u])), u32(atomicLoad(&${arr}[k4 + 3u])));
+        const p2g1SgScanSub0 = `
+    var c = 0u;
+    if (lid < 216u) {
+        c = u32(atomicLoad(&s_mass8[lid]));
     }
-    let q = c >> vec4<u32>(2u);
-    let p = (c >> vec4<u32>(1u)) & vec4<u32>(1u);
-    let s = c & vec4<u32>(1u);
-    let qps = ((q.x + q.y + q.z + q.w) << 20u) | ((p.x + p.y + p.z + p.w) << 10u) | (s.x + s.y + s.z + s.w);
+    let qps = ((c >> 2u) << 20u) | (((c >> 1u) & 1u) << 10u) | (c & 1u);
     let lane_excl = subgroupExclusiveAdd(qps);
     if (sg_lid == sg_size - 1u) {
         s_sg[sg_id] = lane_excl + qps;
     }
     workgroupBarrier();
 
-    let v_sg = select(0u, s_sg[min(sg_lid, 7u)], sg_lid < num_sg);
+    let v_sg = select(0u, s_sg[min(sg_lid, 15u)], sg_lid < num_sg);
     let sg_pref = subgroupExclusiveAdd(v_sg);
     let wg_qps = subgroupAdd(v_sg);
     let my_sg_base = subgroupShuffle(sg_pref, sg_id);
@@ -316,20 +320,37 @@ export class MLSMPMSimulator {
         active_bins[e].x = wg_qps;
         atomicStore(&s_out, 0u);
     }
-    ${guard ? `if (lid < ${limit}u) {` : '{'}
-        let base_qps = my_sg_base + lane_excl;
-        var qb = base_qps >> 20u;
-        var pb = (base_qps >> 10u) & 1023u;
-        var sb = base_qps & 1023u;
-        for (var j = 0u; j < 4u; j++) {
-            let cj = c[j];
-            ${baseArr}[k4 + j] = (qb << 20u) | (pb << 10u) | sb;
-            atomicStore(&${arr}[k4 + j], i32((cj & 3u) << 16u));
-            qb += cj >> 2u;
-            pb += (cj >> 1u) & 1u;
-            sb += cj & 1u;
-        }
+    if (lid < 216u) {
+        s_base8[lid] = my_sg_base + lane_excl;
+        atomicStore(&s_mass8[lid], i32((c & 3u) << 16u));
     }
+    workgroupBarrier();`;
+        const p2g1SgScanSub1 = `
+    let k2 = 2u * lid;
+    let c0 = u32(atomicLoad(&s_mass10[k2]));
+    let c1 = u32(atomicLoad(&s_mass10[k2 + 1u]));
+    let qps0 = ((c0 >> 2u) << 20u) | (((c0 >> 1u) & 1u) << 10u) | (c0 & 1u);
+    let qps1 = ((c1 >> 2u) << 20u) | (((c1 >> 1u) & 1u) << 10u) | (c1 & 1u);
+    let qps = qps0 + qps1;
+    let lane_excl = subgroupExclusiveAdd(qps);
+    if (sg_lid == sg_size - 1u) {
+        s_sg[sg_id] = lane_excl + qps;
+    }
+    workgroupBarrier();
+
+    let v_sg = select(0u, s_sg[min(sg_lid, 15u)], sg_lid < num_sg);
+    let sg_pref = subgroupExclusiveAdd(v_sg);
+    let wg_qps = subgroupAdd(v_sg);
+    let my_sg_base = subgroupShuffle(sg_pref, sg_id);
+    if (lid == 0u) {
+        active_bins[e].x = wg_qps;
+        atomicStore(&s_out, 0u);
+    }
+    let base0 = my_sg_base + lane_excl;
+    s_base10[k2] = base0;
+    s_base10[k2 + 1u] = base0 + qps0;
+    atomicStore(&s_mass10[k2], i32((c0 & 3u) << 16u));
+    atomicStore(&s_mass10[k2 + 1u], i32((c1 & 3u) << 16u));
     workgroupBarrier();`;
 
         let p2g1Pipes = null;
@@ -337,12 +358,12 @@ export class MLSMPMSimulator {
         const p2g1Variants = [];
         if (this.gpuCaps.subgroupsScan256) {
             const p2g1SgScanCode = 'enable subgroups;\nrequires subgroup_id;\n' + p2g1Base
-                .replace(blockRe('P2G1_SG_DECL'), 'var<workgroup> s_sg: array<u32, 8>;')
+                .replace(blockRe('P2G1_SG_DECL'), 'var<workgroup> s_sg: array<u32, 16>;')
                 .replace(blockRe('P2G1_LID_PARAMS'), '@builtin(subgroup_id) sg_id: u32, @builtin(num_subgroups) num_sg: u32, @builtin(subgroup_invocation_id) sg_lid: u32, @builtin(subgroup_size) sg_size: u32,')
                 .replace(blockRe('P2G1_LID_INIT'), 'let lid = sg_id * sg_size + sg_lid;')
-                .replace(blockRe('P2G1_SUB0_SCAN'), p2g1SgScan('s_mass8', 's_base8', 54, true))
+                .replace(blockRe('P2G1_SUB0_SCAN'), p2g1SgScanSub0)
                 .replace(blockRe('P2G1_SUB0_CLEAR'), '216u')
-                .replace(blockRe('P2G1_SUB1_SCAN'), p2g1SgScan('s_mass10', 's_base10', 128, false))
+                .replace(blockRe('P2G1_SUB1_SCAN'), p2g1SgScanSub1)
                 .replace(blockRe('P2G1_SUB1_CLEAR'), '512u');
             p2g1Variants.push([p2g1SgScanCode, 'p2g_1_sg']);
         }
@@ -370,183 +391,35 @@ fn storeMass${n}(si: u32, gi: u32, inv_fp: f32) {
 }
 fn zeroMass${n}(si: u32) { s_mass${n}[si] = 0.0h; }
 fn loadMass${n}(si: u32) -> f32 { return f32(s_mass${n}[si]); }`;
-        const quadPairFn = (n, ys, xs) => `
-fn scatterQuadPairRow${n}(
-    row: u32, do_write: bool, pair_ok: bool,
-    wxya: f32, txya: vec3f, t2a: vec3f, wza: vec3f,
-    wxyb: f32, txyb: vec3f, t2b: vec3f, wzb: vec3f,
-) {
-    let f0 = (txya - t2a) * (wxya * wza.x) + (txyb - t2b) * (wxyb * wzb.x);
-    let m0 = vec3<i32>(i32(f0.x), i32(f0.y), i32(f0.z));
-    let p0 = subgroupShuffleXor(m0, 1u);
-    if (do_write) {
-        let q0 = m0 + select(vec3<i32>(0), p0, pair_ok);
-        atomicAdd(&s_vx${n}[row], q0.x);
-        atomicAdd(&s_vy${n}[row], q0.y);
-        atomicAdd(&s_vz${n}[row], q0.z);
-    }
-
-    let f1 = txya * (wxya * wza.y) + txyb * (wxyb * wzb.y);
-    let m1 = vec3<i32>(i32(f1.x), i32(f1.y), i32(f1.z));
-    let p1 = subgroupShuffleXor(m1, 1u);
-    if (do_write) {
-        let q1 = m1 + select(vec3<i32>(0), p1, pair_ok);
-        atomicAdd(&s_vx${n}[row + 1u], q1.x);
-        atomicAdd(&s_vy${n}[row + 1u], q1.y);
-        atomicAdd(&s_vz${n}[row + 1u], q1.z);
-    }
-
-    let f2 = (txya + t2a) * (wxya * wza.z) + (txyb + t2b) * (wxyb * wzb.z);
-    let m2 = vec3<i32>(i32(f2.x), i32(f2.y), i32(f2.z));
-    let p2 = subgroupShuffleXor(m2, 1u);
-    if (do_write) {
-        let q2 = m2 + select(vec3<i32>(0), p2, pair_ok);
-        atomicAdd(&s_vx${n}[row + 2u], q2.x);
-        atomicAdd(&s_vy${n}[row + 2u], q2.y);
-        atomicAdd(&s_vz${n}[row + 2u], q2.z);
-    }
-}
-
-fn scatterQuadPair${n}(lbase: u32, do_write: bool, pair_ok: bool, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
-    let ta0 = a.vc - a.t0;
-    let tb0 = b.vc - b.t0;
-    scatterQuadPairRow${n}(lbase,            do_write, pair_ok, wa.x.x * wa.y.x, ta0 - a.t1, a.t2, wa.z, wb.x.x * wb.y.x, tb0 - b.t1, b.t2, wb.z);
-    scatterQuadPairRow${n}(lbase + ${ys}u,   do_write, pair_ok, wa.x.x * wa.y.y, ta0,        a.t2, wa.z, wb.x.x * wb.y.y, tb0,        b.t2, wb.z);
-    scatterQuadPairRow${n}(lbase + ${ys * 2}u, do_write, pair_ok, wa.x.x * wa.y.z, ta0 + a.t1, a.t2, wa.z, wb.x.x * wb.y.z, tb0 + b.t1, b.t2, wb.z);
-
-    let bx1 = lbase + ${xs}u;
-    scatterQuadPairRow${n}(bx1,            do_write, pair_ok, wa.x.y * wa.y.x, a.vc - a.t1, a.t2, wa.z, wb.x.y * wb.y.x, b.vc - b.t1, b.t2, wb.z);
-    scatterQuadPairRow${n}(bx1 + ${ys}u,   do_write, pair_ok, wa.x.y * wa.y.y, a.vc,        a.t2, wa.z, wb.x.y * wb.y.y, b.vc,        b.t2, wb.z);
-    scatterQuadPairRow${n}(bx1 + ${ys * 2}u, do_write, pair_ok, wa.x.y * wa.y.z, a.vc + a.t1, a.t2, wa.z, wb.x.y * wb.y.z, b.vc + b.t1, b.t2, wb.z);
-
-    let bx2 = lbase + ${xs * 2}u;
-    let ta2 = a.vc + a.t0;
-    let tb2 = b.vc + b.t0;
-    scatterQuadPairRow${n}(bx2,            do_write, pair_ok, wa.x.z * wa.y.x, ta2 - a.t1, a.t2, wa.z, wb.x.z * wb.y.x, tb2 - b.t1, b.t2, wb.z);
-    scatterQuadPairRow${n}(bx2 + ${ys}u,   do_write, pair_ok, wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z);
-    scatterQuadPairRow${n}(bx2 + ${ys * 2}u, do_write, pair_ok, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z);
-}`;
-        const p2g2Sub0SgPairs = `
-    if (p2g2_pair_scatter) {
-        for (var q_base = 0u; q_base < nq2; q_base += 128u) {
-            let pi = q_base + lid;
-            let valid = pi < nq2;
-            var lbase = 0u;
-            var wa = AxisW(vec3f(0.0), vec3f(0.0), vec3f(0.0));
-            var wb = AxisW(vec3f(0.0), vec3f(0.0), vec3f(0.0));
-            var fa = Affine(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
-            var fb = Affine(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
-            if (valid) {
-                let pair = group_perm[start + pi];
-                let pa = start + (pair & 0xFFFFu);
-                let pb = start + (pair >> 16u);
-                let pva = pos_buf[pa];
-                let pvb = pos_buf[pb];
-                let raw_a = vel_cmat_buf[u32(pva.w)];
-                let raw_b = vel_cmat_buf[u32(pvb.w)];
-                let cell = floor(pva.xyz);
-                let l = vec3u(vec3i(cell) - o);
-                lbase = l.x * 71u + l.y * 9u + l.z;
-                let da = pva.xyz - (cell + 0.5);
-                let db = pvb.xyz - (cell + 0.5);
-                wa = axisWeights(da);
-                wb = axisWeights(db);
-                let dens = densityPair8(lbase, wa, wb);
-                fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
-                fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
-            }
-            let tag = select(0xFFFFFFFFu, lbase, valid);
-            let peer_tag = subgroupShuffleXor(tag, 1u);
-        let pair_ok = valid && (peer_tag == tag);
-            let do_write = valid && (!pair_ok || (sg_lid & 1u) == 0u);
-            scatterQuadPair8(lbase, do_write, pair_ok, wa, fa, wb, fb);
-        }
-        let p_base_w = start + nq2;
-        for (var pi = lid; pi < np; pi += 128u) {
-            let pair = group_perm[p_base_w + pi];
-            let pa = start + (pair & 0xFFFFu);
-            let pb = start + (pair >> 16u);
-            let pva = pos_buf[pa];
-            let pvb = pos_buf[pb];
-            let raw_a = vel_cmat_buf[u32(pva.w)];
-            let raw_b = vel_cmat_buf[u32(pvb.w)];
-            let cell = floor(pva.xyz);
-            let l = vec3u(vec3i(cell) - o);
-            let lbase = l.x * 71u + l.y * 9u + l.z;
-            let da = pva.xyz - (cell + 0.5);
-            let db = pvb.xyz - (cell + 0.5);
-            let wa = axisWeights(da);
-            let wb = axisWeights(db);
-            let dens = densityPair8(lbase, wa, wb);
-            let fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
-            let fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
-            scatterPair8(lbase, wa, fa, wb, fb);
-        }
-    } else {
-        for (var pi = lid; pi < np_all; pi += 128u) {
-            let pair = group_perm[start + pi];
-            let pa = start + (pair & 0xFFFFu);
-            let pb = start + (pair >> 16u);
-            let pva = pos_buf[pa];
-            let pvb = pos_buf[pb];
-            let raw_a = vel_cmat_buf[u32(pva.w)];
-            let raw_b = vel_cmat_buf[u32(pvb.w)];
-            let cell = floor(pva.xyz);
-            let l = vec3u(vec3i(cell) - o);
-            let lbase = l.x * 71u + l.y * 9u + l.z;
-            let da = pva.xyz - (cell + 0.5);
-            let db = pvb.xyz - (cell + 0.5);
-            let wa = axisWeights(da);
-            let wb = axisWeights(db);
-            let dens = densityPair8(lbase, wa, wb);
-            let fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
-            let fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
-            scatter8(lbase, wa, fa);
-            scatter8(lbase, wb, fb);
-        }
-    }`;
-        const buildP2G2Code = (half, sg) => {
-            let src = p2g_2;
+        const buildP2G2Code = (half) => {
+            let src = p2g_2
+                .replace(blockRe('P2G2_SUB0_WG'), String(this.p2g2Wg))
+                .replace(blockRe('P2G2_SUB1_WG'), String(this.p2g2Wg));
             if (half) {
                 src = src
                     .replace(blockRe('P2G2_MASS_T'), 'f16')
                     .replace(blockRe('P2G2_HELPERS'), massH(8) + massH(10));
             }
-            if (sg) {
-                src = src
-                    .replace(blockRe('P2G2_SG_DECL'), 'var<workgroup> s_nq2: u32;')
-                    .replace(blockRe('P2G2_SG_FUNCS'), quadPairFn(8, 9, 71))
-                    .replace(blockRe('P2G2_SG_PARAMS'), '@builtin(subgroup_invocation_id) sg_lid: u32,')
-                    .replace(blockRe('P2G2_SG_STORE_NQ2'), 'if (lid == 0u) { s_nq2 = 2u * (ab.x >> 20u); }')
-                    .replace(blockRe('P2G2_SUB0_SYNC'), 'let nq2 = workgroupUniformLoad(&s_nq2);')
-                    .replace(blockRe('P2G2_SUB0_PAIRS'), p2g2Sub0SgPairs);
-            }
-            return (half ? 'enable f16;\n' : '') + (sg ? 'enable subgroups;\n' : '') + src;
+            return (half ? 'enable f16;\n' : '') + src;
         };
 
         let p2g2Pipes = null;
         this.usingP2G2F16 = false;
-        this.usingP2G2Subgroups = false;
-        const p2g2Variants = [];
-        if (this.gpuCaps.f16 && useMaskSubgroups) p2g2Variants.push([true, true, 'p2g_2_f16_sg']);
-        if (this.gpuCaps.f16) p2g2Variants.push([true, false, 'p2g_2_f16']);
-        if (useMaskSubgroups) p2g2Variants.push([false, true, 'p2g_2_sg']);
-        for (const [half, sg, lbl] of p2g2Variants) {
+        this.usingP2G2Quad = this.p2g2QuadScatter;
+        if (this.gpuCaps.f16) {
             this.device.pushErrorScope('validation');
             try {
-                const candidate = await compileP2G2(buildP2G2Code(half, sg), lbl);
+                const candidate = await compileP2G2(buildP2G2Code(true), 'p2g_2_f16');
                 const err = await this.device.popErrorScope();
                 if (!err) {
                     p2g2Pipes = candidate;
-                    this.usingP2G2F16 = half;
-                    this.usingP2G2Subgroups = sg;
-                    break;
+                    this.usingP2G2F16 = true;
                 } else {
-                    console.warn(`${lbl} fallback:`, err.message);
+                    console.warn('p2g_2_f16 fallback:', err.message);
                 }
             } catch (e) {
                 await this.device.popErrorScope().catch(() => {});
-                console.warn(`${lbl} fallback:`, e);
+                console.warn('p2g_2_f16 fallback:', e);
             }
         }
 
@@ -558,11 +431,18 @@ struct BrickVelF16 {
         const tilesAoSH = `
 var<workgroup> s_v8: array<vec4<f16>, 520>;
 var<workgroup> s_v10: array<vec4<f16>, 1010>;`;
+        const tilesAoSH10 = `
+var<workgroup> s_v10: array<vec4<f16>, 1010>;`;
         const helpersAoSH = `
 fn loadBrickVel(gi: u32) -> vec3f { return vec3f(brick_vel_f16.cells[gi].xyz); }
 fn storeTile8(si: u32, gi: u32) { s_v8[si] = brick_vel_f16.cells[gi]; }
 fn zeroTile8(si: u32) { s_v8[si] = vec4<f16>(0.0h); }
 fn loadTile8(si: u32) -> TileVec { return s_v8[si].xyz; }
+fn storeTile10(si: u32, gi: u32) { s_v10[si] = brick_vel_f16.cells[gi]; }
+fn zeroTile10(si: u32) { s_v10[si] = vec4<f16>(0.0h); }
+fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
+        const helpersAoSH10 = `
+fn loadBrickVel(gi: u32) -> vec3f { return vec3f(brick_vel_f16.cells[gi].xyz); }
 fn storeTile10(si: u32, gi: u32) { s_v10[si] = brick_vel_f16.cells[gi]; }
 fn zeroTile10(si: u32) { s_v10[si] = vec4<f16>(0.0h); }
 fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
@@ -574,17 +454,18 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         atomicMin(&wg_min_y, lo.y); atomicMax(&wg_max_y, hi.y);
         atomicMin(&wg_min_z, lo.z); atomicMax(&wg_max_z, hi.z);
     }`;
-        const buildG2PCode = (half, sg, hist = false) => {
-            let src = g2p;
+        const buildG2PCode = (half, sg, hist = false, baseSrc = g2p) => {
+            let src = baseSrc;
             if (!hist) {
                 src = src.replace(blockRe('G2P_HIST'), '');
             }
             if (half) {
+                const has8 = src.includes('s_vx8');
                 src = src
                     .replace(blockRe('G2P_BRICK_VEL_STRUCT'), brickVelStructH)
-                    .replace(blockRe('G2P_TILES'), tilesAoSH)
+                    .replace(blockRe('G2P_TILES'), has8 ? tilesAoSH : tilesAoSH10)
                     .replace(blockRe('G2P_T'), 'f16')
-                    .replace(blockRe('G2P_HELPERS'), helpersAoSH);
+                    .replace(blockRe('G2P_HELPERS'), has8 ? helpersAoSH : helpersAoSH10);
             }
             if (sg) {
                 src = src.replace(blockRe('G2P_BBOX_REDUCE'), bboxSG);
@@ -636,7 +517,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         ] = await Promise.all([
             sortPipes ? Promise.resolve(sortPipes) : compileSort(sortB6, 'sortB6'),
             p2g1Pipes ? Promise.resolve(p2g1Pipes) : compileP2G1(p2g1Base, 'p2g_1'),
-            p2g2Pipes ? Promise.resolve(p2g2Pipes) : compileP2G2(p2g_2, 'p2g_2'),
+            p2g2Pipes ? Promise.resolve(p2g2Pipes) : compileP2G2(buildP2G2Code(false), 'p2g_2'),
             g2pPipes ? Promise.resolve(g2pPipes) : compileG2P(buildG2PCode(false, false), 'g2p'),
             this.device.createComputePipelineAsync({
                 label: 'emit pipeline',

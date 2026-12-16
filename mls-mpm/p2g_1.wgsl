@@ -23,7 +23,7 @@ var<workgroup> s_mass8: array<atomic<i32>, 568>;
 var<workgroup> s_base8: array<u32, 216>;
 var<workgroup> s_mass10: array<atomic<i32>, 1010>;
 var<workgroup> s_base10: array<u32, 512>;
-var<workgroup> s_perm: array<u32, 1024>;
+var<workgroup> s_perm: array<u32, 2048>;
 var<workgroup> s_bbase8: array<i32, 8>;
 var<workgroup> s_bbase27: array<i32, 27>;
 var<workgroup> s_qps: u32;
@@ -209,7 +209,7 @@ fn massGlobal(c: vec3i, w: AxisW) {
     }
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn p2g_1_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
     /*P2G1_LID_PARAMS*/@builtin(local_invocation_id) lid_v: vec3<u32>,/*END_P2G1_LID_PARAMS*/
@@ -231,7 +231,7 @@ fn p2g_1_sub0(
     var keys1 = 0u;
     var keys2 = 0u;
     var it = 0u;
-    for (var p = start + lid; p < end; p += 128u) {
+    for (var p = start + lid; p < end; p += 256u) {
         let key = cellKey8(pos_buf[p].xyz, o);
         if (key < 216u) {
             atomicAdd(&s_mass8[key], 1);
@@ -311,7 +311,7 @@ fn p2g_1_sub0(
     let ns = wg_qps & 1023u;
     let n_in = 4u * nq + 2u * np + ns;
     it = 0u;
-    for (var p = start + lid; p < end; p += 128u) {
+    for (var p = start + lid; p < end; p += 256u) {
         var key: u32;
         if (it < 3u) {
             key = (keys0 >> (it * 10u)) & 1023u;
@@ -331,11 +331,11 @@ fn p2g_1_sub0(
     }
     workgroupBarrier();
 
-    for (var i = lid; i < /*P2G1_SUB0_CLEAR*/328u/*END_P2G1_SUB0_CLEAR*/; i += 128u) {
+    for (var i = lid; i < /*P2G1_SUB0_CLEAR*/328u/*END_P2G1_SUB0_CLEAR*/; i += 256u) {
         atomicStore(&s_mass8[i], 0);
     }
     let n_words = (count + 1u) >> 1u;
-    for (var i = lid; i < n_words; i += 128u) {
+    for (var i = lid; i < n_words; i += 256u) {
         let a = s_perm[2u * i] - start;
         let has_b = (2u * i + 1u) < count;
         let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
@@ -343,7 +343,7 @@ fn p2g_1_sub0(
     }
     workgroupBarrier();
 
-    for (var qi = lid; qi < nq; qi += 128u) {
+    for (var qi = lid; qi < nq; qi += 256u) {
         let gq = 4u * qi;
         let pa = s_perm[gq];
         let pb = s_perm[gq + 1u];
@@ -359,7 +359,7 @@ fn p2g_1_sub0(
         massQuad8(l.x * 71u + l.y * 9u + l.z, axisWeights(pos_a - c05), axisWeights(pos_b - c05), axisWeights(pos_c - c05), axisWeights(pos_d - c05));
     }
     let p_base_l = 4u * nq;
-    for (var pi = lid; pi < np; pi += 128u) {
+    for (var pi = lid; pi < np; pi += 256u) {
         let pa = s_perm[p_base_l + 2u * pi];
         let pb = s_perm[p_base_l + 2u * pi + 1u];
         let pos_a = pos_buf[pa].xyz;
@@ -369,7 +369,7 @@ fn p2g_1_sub0(
         massPair8(l.x * 71u + l.y * 9u + l.z, axisWeights(pos_a - c05), axisWeights(pos_buf[pb].xyz - c05));
     }
     let s_base_l = p_base_l + 2u * np;
-    for (var si = lid; si < ns; si += 128u) {
+    for (var si = lid; si < ns; si += 256u) {
         let pos = pos_buf[s_perm[s_base_l + si]].xyz;
         let cell = floor(pos);
         let l = vec3u(vec3i(cell) - o);
@@ -377,7 +377,7 @@ fn p2g_1_sub0(
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
-        for (var oi = lid; oi < n_oob; oi += 128u) {
+        for (var oi = lid; oi < n_oob; oi += 256u) {
             let pos = pos_buf[s_perm[n_in + oi]].xyz;
             let cell = floor(pos);
             massGlobal(vec3i(cell), axisWeights(pos - (cell + 0.5)));
@@ -401,7 +401,7 @@ fn p2g_1_sub0(
 
     let interior = ox >= 1 && ox + 6 < box_x && oy >= 1 && oy + 6 < box_y && oz >= 1 && oz + 6 < box_z;
 
-    for (var i = lid; i < 512u; i += 128u) {
+    for (var i = lid; i < 512u; i += 256u) {
         let tx = i >> 6u;
         let ty = (i >> 3u) & 7u;
         let tz = i & 7u;
@@ -423,7 +423,7 @@ fn p2g_1_sub0(
     }
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn p2g_1_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
     /*P2G1_LID_PARAMS*/@builtin(local_invocation_id) lid_v: vec3<u32>,/*END_P2G1_LID_PARAMS*/
@@ -445,7 +445,7 @@ fn p2g_1_sub1(
     var keys1 = 0u;
     var keys2 = 0u;
     var it = 0u;
-    for (var p = start + lid; p < end; p += 128u) {
+    for (var p = start + lid; p < end; p += 256u) {
         let key = cellKey10(pos_buf[p].xyz, o);
         if (key < 512u) {
             atomicAdd(&s_mass10[key], 1);
@@ -463,9 +463,10 @@ fn p2g_1_sub1(
 
     /*P2G1_SUB1_SCAN*/
     let k4 = 4u * lid;
-    let c = vec4<u32>(u32(atomicLoad(&s_mass10[k4])), u32(atomicLoad(&s_mass10[k4 + 1u])),
+    var c = vec4<u32>(0u);
+    if (lid < 128u) {
+        c = vec4<u32>(u32(atomicLoad(&s_mass10[k4])), u32(atomicLoad(&s_mass10[k4 + 1u])),
                       u32(atomicLoad(&s_mass10[k4 + 2u])), u32(atomicLoad(&s_mass10[k4 + 3u])));
-    {
         let q = c >> vec4<u32>(2u);
         let p = (c >> vec4<u32>(1u)) & vec4<u32>(1u);
         let s = c & vec4<u32>(1u);
@@ -499,7 +500,7 @@ fn p2g_1_sub1(
     }
     workgroupBarrier();
 
-    {
+    if (lid < 128u) {
         let base_qps = u32(atomicLoad(&s_mass10[640u + (lid >> 3u)])) + u32(atomicLoad(&s_mass10[512u + lid]));
         var qb = base_qps >> 20u;
         var pb = (base_qps >> 10u) & 1023u;
@@ -522,7 +523,7 @@ fn p2g_1_sub1(
     let ns = wg_qps & 1023u;
     let n_in = 4u * nq + 2u * np + ns;
     it = 0u;
-    for (var p = start + lid; p < end; p += 128u) {
+    for (var p = start + lid; p < end; p += 256u) {
         var key: u32;
         if (it < 3u) {
             key = (keys0 >> (it * 10u)) & 1023u;
@@ -542,11 +543,11 @@ fn p2g_1_sub1(
     }
     workgroupBarrier();
 
-    for (var i = lid; i < /*P2G1_SUB1_CLEAR*/656u/*END_P2G1_SUB1_CLEAR*/; i += 128u) {
+    for (var i = lid; i < /*P2G1_SUB1_CLEAR*/656u/*END_P2G1_SUB1_CLEAR*/; i += 256u) {
         atomicStore(&s_mass10[i], 0);
     }
     let n_words = (count + 1u) >> 1u;
-    for (var i = lid; i < n_words; i += 128u) {
+    for (var i = lid; i < n_words; i += 256u) {
         let a = s_perm[2u * i] - start;
         let has_b = (2u * i + 1u) < count;
         let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
@@ -554,7 +555,7 @@ fn p2g_1_sub1(
     }
     workgroupBarrier();
 
-    for (var qi = lid; qi < nq; qi += 128u) {
+    for (var qi = lid; qi < nq; qi += 256u) {
         let gq = 4u * qi;
         let pa = s_perm[gq];
         let pb = s_perm[gq + 1u];
@@ -570,7 +571,7 @@ fn p2g_1_sub1(
         massQuad10(l.x * 101u + l.y * 10u + l.z, axisWeights(pos_a - c05), axisWeights(pos_b - c05), axisWeights(pos_c - c05), axisWeights(pos_d - c05));
     }
     let p_base_l = 4u * nq;
-    for (var pi = lid; pi < np; pi += 128u) {
+    for (var pi = lid; pi < np; pi += 256u) {
         let pa = s_perm[p_base_l + 2u * pi];
         let pb = s_perm[p_base_l + 2u * pi + 1u];
         let pos_a = pos_buf[pa].xyz;
@@ -580,7 +581,7 @@ fn p2g_1_sub1(
         massPair10(l.x * 101u + l.y * 10u + l.z, axisWeights(pos_a - c05), axisWeights(pos_buf[pb].xyz - c05));
     }
     let s_base_l = p_base_l + 2u * np;
-    for (var si = lid; si < ns; si += 128u) {
+    for (var si = lid; si < ns; si += 256u) {
         let pos = pos_buf[s_perm[s_base_l + si]].xyz;
         let cell = floor(pos);
         let l = vec3u(vec3i(cell) - o + 1);
@@ -588,7 +589,7 @@ fn p2g_1_sub1(
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
-        for (var oi = lid; oi < n_oob; oi += 128u) {
+        for (var oi = lid; oi < n_oob; oi += 256u) {
             let pos = pos_buf[s_perm[n_in + oi]].xyz;
             let cell = floor(pos);
             massGlobal(vec3i(cell), axisWeights(pos - (cell + 0.5)));
@@ -616,7 +617,7 @@ fn p2g_1_sub1(
 
     let interior = ox >= 2 && ox + 7 < box_x && oy >= 2 && oy + 7 < box_y && oz >= 2 && oz + 7 < box_z;
 
-    for (var i = lid; i < 1000u; i += 128u) {
+    for (var i = lid; i < 1000u; i += 256u) {
         let tx = (i * 41u) >> 12u;
         let si = i + tx;
         let m = atomicLoad(&s_mass10[si]);

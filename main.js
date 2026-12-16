@@ -372,9 +372,16 @@ async function main() {
       return true;
     }
 
+    const paramMaxChunk = parseInt(urlParams.get('maxChunk') || '', 10);
+    const paramP2G2Wg = parseInt(urlParams.get('p2g2Wg') || '', 10);
+    const simOpts = {
+      maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048) ? paramMaxChunk : undefined,
+      p2g2Quad: urlParams.has('p2g2Quad') ? (urlParams.get('p2g2Quad') !== '0') : undefined,
+      p2g2Wg: (paramP2G2Wg === 128 || paramP2G2Wg === 256) ? paramP2G2Wg : undefined,
+    };
     const simulator = new MLSMPMSimulator(
       posBuffer, velCmatBuffer, blockBuffer, duckBuffer,
-      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH, particleCapacity, gpuCaps
+      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH, particleCapacity, gpuCaps, simOpts
     );
     await simulator.initialize();
 
@@ -393,7 +400,7 @@ async function main() {
     await renderer.initialize();
 
     const paramSort = parseInt(urlParams.get('sortInterval') || '', 10);
-    if (Number.isFinite(paramSort) && paramSort >= 1 && paramSort <= 4) {
+    if (Number.isFinite(paramSort) && paramSort >= 1 && paramSort <= 6) {
       simulator.sortInterval = paramSort;
     }
 

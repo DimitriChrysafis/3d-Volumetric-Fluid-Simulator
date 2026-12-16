@@ -291,7 +291,7 @@ fn bin_cull(
     }
     let keep = mode == 1u || (mode == 2u && atomicLoad(&w_keep) != 0u);
 
-    // Survivors: split [ab.y, ab.z) into 256-particle sub-chunks (<= 4 for <= 1024-particle bins)
+    // Survivors: split [ab.y, ab.z) into 256-particle sub-chunks (<= 8 for <= 2048-particle bins)
     let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
     if (keep && lid == 0u) {
         w_slot = atomicAdd(&survive_count[0], n_sub);
