@@ -4,7 +4,7 @@
 //    with fmin2 fast reject and per-splat open-pixel quad rects, live cell_mass submergence probe
 // 2. Cached raymarched static scene pre-pass (runs ONLY when camera, slope, or wood planks change!)
 // 3. Particles Mode: Single TBDR-friendly render pass with optional shader-f16 flat varyings (32B vs 52B)
-// 4. Fluid Mode: Merged 4-MRT BG+Ducks+FluidDepth pass (TRANSIENT depth) -> GPU-Driven strided Thickness w/ half-res Early-Z ->
+// 4. Fluid Mode: Merged 4-MRT BG+Ducks+FluidDepth pass (TRANSIENT depth) -> GPU-Driven strided Thickness w/ quarter-res Early-Z ->
 //                Single-Pass Tiled Compute Narrow-Range Filter (classify -> H2 -> V2 -> fused H1+V1) -> f16/f32 Water Composite
 
 import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216a';
@@ -40,9 +40,8 @@ export class FluidRenderer {
         this.hiZPadH = 0;
         this.hiZMegaW = 0;
         this.hiZMegaH = 0;
-        this.hiZCoverBytes = 0;
-        this.hiZClearOffset = 0;
-        this.hiZClearBytes = 0;
+        this.hiZGen = 0;
+        this.hiZNeedsClear = true;
         this.hiZPyramidBuffer = null;
         this.staticCoverBuffer = null;
         this.sceneCacheValid = false;
@@ -269,8 +268,31 @@ export class FluidRenderer {
             submerge_center_thr: Math.round(1.4 * FIXED_POINT_MULTIPLIER),
         };
 
-        // Optional feature-gated zero-barrier subgroup compaction prepare pipeline (portable across Wave16/32/64/128)
-        let preparePipe = null;
+        // Explicit shared layout across specialized fluid & particles prepare pipelines (bindings 0..10)
+        this.prepareBindGroupLayout = this.device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+            ],
+        });
+        const preparePipelineLayout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.prepareBindGroupLayout],
+        });
+        const prepareFluidConstants = { ...submergeConstants, is_fluid: 1 };
+        const prepareParticlesConstants = { ...submergeConstants, is_fluid: 0 };
+
+        // Optional feature-gated zero-barrier subgroup compaction prepare pipelines (portable across Wave16/32/64/128)
+        let prepareFluidPipe = null;
+        let prepareParticlesPipe = null;
         if (this.gpuCaps.subgroups) {
             const sgBody = `
     let flag = select(0u, 1u, is_visible);
@@ -282,7 +304,7 @@ export class FluidRenderer {
     }
     var packed = 0u;
     if (is_visible) {
-        if (uniforms.fluid_style != 0u) {
+        if (is_fluid) {
             let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));
             packed = rect | (spd8 << 24u);
         } else {
@@ -294,7 +316,7 @@ export class FluidRenderer {
     if (is_visible) {
         let slot = base + sg_rank;
         visible[slot] = VisibleInstance(view_pos, packed);
-        if (uniforms.fluid_style == 0u) {
+        if (!is_fluid) {
             rects[slot] = rect;
         }
     }`;
@@ -305,14 +327,22 @@ export class FluidRenderer {
             this.device.pushErrorScope('validation');
             try {
                 const mod = this.device.createShaderModule({ label: 'spherePrepare_sg', code: sgCode });
-                const cand = await this.device.createComputePipelineAsync({
-                    label: 'sphere prepare subgroups pipeline',
-                    layout: 'auto',
-                    compute: { module: mod, entryPoint: 'prepare', constants: submergeConstants },
-                });
+                const [candFluid, candParticles] = await Promise.all([
+                    this.device.createComputePipelineAsync({
+                        label: 'sphere prepare fluid subgroups pipeline',
+                        layout: preparePipelineLayout,
+                        compute: { module: mod, entryPoint: 'prepare', constants: prepareFluidConstants },
+                    }),
+                    this.device.createComputePipelineAsync({
+                        label: 'sphere prepare particles subgroups pipeline',
+                        layout: preparePipelineLayout,
+                        compute: { module: mod, entryPoint: 'prepare', constants: prepareParticlesConstants },
+                    }),
+                ]);
                 const err = await this.device.popErrorScope();
                 if (!err) {
-                    preparePipe = cand;
+                    prepareFluidPipe = candFluid;
+                    prepareParticlesPipe = candParticles;
                     this.usingPrepareSubgroups = true;
                 } else {
                     console.warn('spherePrepare subgroups fallback:', err.message);
@@ -437,7 +467,7 @@ export class FluidRenderer {
             }
         }
 
-        const prepareModule = preparePipe ? null : this.device.createShaderModule({ label: 'spherePrepare', code: spherePrepare });
+        const prepareModule = (prepareFluidPipe && prepareParticlesPipe) ? null : this.device.createShaderModule({ label: 'spherePrepare', code: spherePrepare });
         const bgFluidTargets = [
             { format: this.presentationFormat },
             { format: 'r32float' },
@@ -463,7 +493,8 @@ export class FluidRenderer {
             this.binCullPipeline,
             this.finalizeSurvivePipeline,
             this.finalizeThickPipeline,
-            this.preparePipeline,
+            this.prepareFluidPipeline,
+            this.prepareParticlesPipeline,
             this.bakeFoamLutPipeline,
             this.scenePipeline,
             this.blitPipeline,
@@ -516,10 +547,15 @@ export class FluidRenderer {
                 layout: 'auto',
                 compute: { module: hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: thickStrideShift } },
             }),
-            preparePipe ? Promise.resolve(preparePipe) : this.device.createComputePipelineAsync({
-                label: 'sphere prepare pipeline',
-                layout: 'auto',
-                compute: { module: prepareModule, entryPoint: 'prepare', constants: submergeConstants },
+            prepareFluidPipe ? Promise.resolve(prepareFluidPipe) : this.device.createComputePipelineAsync({
+                label: 'sphere prepare fluid pipeline',
+                layout: preparePipelineLayout,
+                compute: { module: prepareModule, entryPoint: 'prepare', constants: prepareFluidConstants },
+            }),
+            prepareParticlesPipe ? Promise.resolve(prepareParticlesPipe) : this.device.createComputePipelineAsync({
+                label: 'sphere prepare particles pipeline',
+                layout: preparePipelineLayout,
+                compute: { module: prepareModule, entryPoint: 'prepare', constants: prepareParticlesConstants },
             }),
             this.device.createComputePipelineAsync({
                 label: 'bake foam LUT pipeline',
@@ -1184,6 +1220,7 @@ export class FluidRenderer {
         this.buildCoarseBindGroup = this.device.createBindGroup({
             layout: this.buildCoarsePipeline.getBindGroupLayout(0),
             entries: [
+                { binding: 2, resource: { buffer: this.staticCoverBuffer } },
                 { binding: 3, resource: { buffer: this.hiZPyramidBuffer } },
                 { binding: 7, resource: { buffer: this.hiZParamsBuffer } },
             ],
@@ -1204,7 +1241,7 @@ export class FluidRenderer {
         });
         // Zero-VRAM aliasing: write VisibleInstance into the stale ping-pong posBufs[idx ^ 1]
         this.prepareBindGroups = [0, 1].map((idx) => this.device.createBindGroup({
-            layout: this.preparePipeline.getBindGroupLayout(0),
+            layout: this.prepareBindGroupLayout,
             entries: [
                 { binding: 0, resource: { buffer: this.posBufs[idx] } },
                 { binding: 1, resource: { buffer: this.renderUniformBuffer } },
@@ -1243,7 +1280,7 @@ export class FluidRenderer {
         const offFmin2 = offMega + megaCount;
         const totalWords = offFmin2 + fmin2W * fmin2H;
         const totalBytes = totalWords * 4;
-        const coverBytes = coverCount * 4;
+        const staticBytes = fmin2W * fmin2H * 4;
 
         const maxStorage = this.device.limits?.maxStorageBufferBindingSize ?? (128 * 1024 * 1024);
         const maxBuf = this.device.limits?.maxBufferSize ?? maxStorage;
@@ -1266,7 +1303,7 @@ export class FluidRenderer {
         p[10] = offCoarse;
         p[11] = offSuper;
         p[12] = offMega;
-        p[13] = 0;
+        p[13] = (this.hiZGen << 24) >>> 0;
         p[14] = offFmin2;
         p[15] = fmin2W;
         this.device.queue.writeBuffer(this.hiZParamsBuffer, 0, p);
@@ -1280,17 +1317,15 @@ export class FluidRenderer {
                 usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
             });
             this.staticCoverBuffer = this.device.createBuffer({
-                label: 'static scene cover buffer',
-                size: coverBytes,
-                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+                label: 'static scene fmin2 cover buffer',
+                size: staticBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
             });
             this.hiZPadW = padW;
             this.hiZPadH = padH;
             this.hiZMegaW = megaW;
             this.hiZMegaH = megaH;
-            this.hiZCoverBytes = coverBytes;
-            this.hiZClearOffset = offCoarse * 4;
-            this.hiZClearBytes = (coarseCount + superCount + megaCount) * 4;
+            this.hiZNeedsClear = true;
             this._rebuildHiZBindGroups();
         }
     }
@@ -1389,7 +1424,7 @@ export class FluidRenderer {
             const bakePass = commandEncoder.beginComputePass();
             bakePass.setPipeline(this.bakeStaticCoverPipeline);
             bakePass.setBindGroup(0, this.bakeStaticCoverBindGroup);
-            bakePass.dispatchWorkgroups(this.hiZPadW >> 4, this.hiZPadH >> 4, 1);
+            bakePass.dispatchWorkgroups(Math.ceil((this.hiZPadW >> 1) / 16), Math.ceil((this.hiZPadH >> 1) / 16), 1);
             bakePass.end();
 
             this.sceneCacheValid = true;
@@ -1408,13 +1443,17 @@ export class FluidRenderer {
             this.lastParticleCount = numParticles;
         }
         if (numParticles > 0) {
-            // cover <- static cover; coarse + super + mega cleared in one call (coarse_fmin / fmin2 are fully rewritten)
-            if (this.sceneCacheValid) {
-                commandEncoder.copyBufferToBuffer(this.staticCoverBuffer, 0, this.hiZPyramidBuffer, 0, this.hiZCoverBytes);
-            } else {
-                commandEncoder.clearBuffer(this.hiZPyramidBuffer, 0, this.hiZCoverBytes);
+            this.hiZGen++;
+            if (this.hiZGen > 255 || this.hiZNeedsClear) {
+                this.hiZGen = 1;
+                this.hiZNeedsClear = false;
+                commandEncoder.clearBuffer(this.hiZPyramidBuffer);
             }
-            commandEncoder.clearBuffer(this.hiZPyramidBuffer, this.hiZClearOffset, this.hiZClearBytes);
+            this.hiZParamsData[13] = (this.hiZGen << 24) >>> 0;
+            this.device.queue.writeBuffer(this.hiZParamsBuffer, 52, this.hiZParamsData.subarray(13, 14));
+            if (!this.sceneCacheValid) {
+                commandEncoder.clearBuffer(this.staticCoverBuffer);
+            }
             commandEncoder.clearBuffer(this.survCountBuffer, 0, 4);
             commandEncoder.clearBuffer(this.drawArgsBuffer, 4, 4);
         }
@@ -1453,7 +1492,7 @@ export class FluidRenderer {
             computePass.setBindGroup(0, this.finalizeSurviveBindGroup);
             computePass.dispatchWorkgroups(1);
             if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare');
-            computePass.setPipeline(this.preparePipeline);
+            computePass.setPipeline(this.renderMode === 'fluid' ? this.prepareFluidPipeline : this.prepareParticlesPipeline);
             computePass.setBindGroup(0, this.prepareBindGroups[posIdx]);
             computePass.dispatchWorkgroupsIndirect(this.survArgsBuffer, 0);
         }
@@ -1514,7 +1553,7 @@ export class FluidRenderer {
             depthPass.drawIndirect(this.drawArgsBuffer, 0);
             depthPass.end();
 
-            // 2. Half-Res Additive Thickness Splat w/ conservative static Early-Z (strided records, 0 underwater)
+            // 2. Quarter-Res Additive Thickness Splat w/ conservative static Early-Z (strided records, 0 underwater)
             const thickPass = commandEncoder.beginRenderPass(
                 profiler ? profiler.withRenderTimestamps(this._fluidThickPassDesc, 'render_thick') : this._fluidThickPassDesc
             );

@@ -52,7 +52,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    _pad: u32,
+    gen_base: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -66,7 +66,7 @@ struct HiZParams {
 @group(0) @binding(9) var<uniform> hiz_params: HiZParams;
 
 fn depth_key(dist: f32) -> u32 {
-    return 0x7f800000u - bitcast<u32>(dist);
+    return hiz_params.gen_base | ((0x7f800000u - bitcast<u32>(dist)) >> 7u);
 }
 
 fn load_mass(gx: i32, gy: i32, gz: i32) -> i32 {
@@ -164,7 +164,7 @@ fn mark(
                 } else {
                     cx = (nx * 0.5 + 0.5) * wf;
                     cy = (ny * 0.5 + 0.5) * hf;
-                    max_key = depth_key(max(0.01, d - radius * 0.95));
+                    max_key = depth_key(max(0.01, d - radius * 0.99));
 
                     if (min_r < 0.50) {
                         let px = i32(floor(cx));
@@ -173,11 +173,11 @@ fn mark(
                             let dx = (abs(f32(px) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
                             let dy = (abs(f32(py) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
                             let r2 = dx * dx + dy * dy;
-                            if (r2 < 0.96) {
+                            if (r2 < 0.985) {
                                 let idx = u32(py) * pw + u32(px);
                                 let cur = atomicLoad(&hiz[idx]);
                                 if (cur < max_key) {
-                                    let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.95));
+                                    let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.99));
                                     if (cur < key) { atomicMax(&hiz[idx], key); }
                                 }
                             }
@@ -201,7 +201,7 @@ fn mark(
                                 let dyc4 = (abs(f32(ccy4) + 0.5 - cv) + 0.5) / cr_y;
                                 let r2c4 = dxc4 * dxc4 + dyc4 * dyc4;
                                 if (r2c4 < 0.96) {
-                                    let ck4 = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c4) * 0.95));
+                                    let ck4 = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c4) * 0.98));
                                     if (cur4 < ck4) { atomicMax(&hiz[cidx4], ck4); }
                                 }
                             }
@@ -225,8 +225,8 @@ fn mark(
                                     let dxc = (abs(f32(ccx) + 0.5 - cx) + 0.02) / rx_px;
                                     let dyc = (abs(f32(ccy) + 0.5 - cy) + 0.02) / ry_px;
                                     let r2c = dxc * dxc + dyc * dyc;
-                                    if (r2c < 0.96) {
-                                        let ck = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c) * 0.95));
+                                    if (r2c < 0.985) {
+                                        let ck = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c) * 0.99));
                                         if (cur0 < ck) { atomicMax(&hiz[center_idx], ck); }
                                     }
                                 }
@@ -286,7 +286,7 @@ fn mark(
                         let idx = row + u32(mx);
                         let cur = atomicLoad(&hiz[idx]);
                         if (cur < max_key) {
-                            let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.95));
+                            let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
                             if (cur < key) { atomicMax(&hiz[idx], key); }
                         }
                     }
@@ -326,7 +326,7 @@ fn mark(
                         let idx = row + u32(sx);
                         let cur = atomicLoad(&hiz[idx]);
                         if (cur < max_key) {
-                            let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.95));
+                            let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
                             if (cur < key) { atomicMax(&hiz[idx], key); }
                         }
                     }
@@ -368,7 +368,7 @@ fn mark(
                     let idx = row + u32(cx_i);
                     let cur = atomicLoad(&hiz[idx]);
                     if (cur < max_key) {
-                        let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.95));
+                        let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
                         if (cur < key) { atomicMax(&hiz[idx], key); }
                     }
                 }
@@ -386,8 +386,8 @@ fn mark(
     for (var py = py0; py <= py1; py++) {
         let dy_far = (abs(f32(py) + 0.5 - cy) + 0.02) * inv_ry;
         let dy2 = dy_far * dy_far;
-        if (dy2 >= 0.96) { continue; }
-        let x_span = sqrt(0.96 - dy2) * rx_px - 0.02;
+        if (dy2 >= 0.985) { continue; }
+        let x_span = sqrt(0.985 - dy2) * rx_px - 0.02;
         if (x_span <= 0.0) { continue; }
         let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
         let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
@@ -395,11 +395,11 @@ fn mark(
         for (var px = rx0; px <= rx1; px++) {
             let dx_far = (abs(f32(px) + 0.5 - cx) + 0.02) * inv_rx;
             let r2_far = dx_far * dx_far + dy2;
-            if (r2_far >= 0.96) { continue; }
+            if (r2_far >= 0.985) { continue; }
             let idx = row + u32(px);
             let cur = atomicLoad(&hiz[idx]);
             if (cur < max_key) {
-                let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.95));
+                let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.99));
                 if (cur < key) { atomicMax(&hiz[idx], key); }
             }
         }

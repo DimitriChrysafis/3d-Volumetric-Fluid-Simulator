@@ -12,36 +12,70 @@ import {
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
 } from './scenes.js?v=20261216a';
 
+const AUTO_LEVELS = [
+  { scale: 1.0, fastSmooth: false },
+  { scale: 0.85, fastSmooth: false },
+  { scale: 0.75, fastSmooth: true },
+  { scale: 0.625, fastSmooth: true },
+  { scale: 0.50, fastSmooth: true },
+];
+
 function normalizeRenderScale(raw) {
-  if (raw === null || raw === undefined || raw === '') return '1.0x';
+  if (raw === null || raw === undefined || raw === '') return 'Auto';
   const s = String(raw).trim().toLowerCase();
   if (s === 'auto') return 'Auto';
   if (s === '0.5' || s === '0.5x') return '0.5x';
   if (s === '0.75' || s === '0.75x') return '0.75x';
   if (s === '1' || s === '1.0' || s === '1.0x') return '1.0x';
-  return '1.0x';
+  return 'Auto';
 }
 
-function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode) {
+function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale = 1.0) {
   const rawDpr = window.devicePixelRatio || 2.0;
-  let effDpr = Math.min(rawDpr, 2.0);
-  let scale = 1.0;
-  if (scaleMode === 'Auto') {
-    effDpr = Math.min(rawDpr, (!gpuCaps.subgroups || !gpuCaps.f16) ? 1.25 : 2.0);
-    const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
-    const tierPx = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16)
-      ? 4.0e6
-      : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16)) ? 2.0e6 : 1.5e6;
-    const uncappedPx = (effDpr * canvas.clientWidth) * (effDpr * canvas.clientHeight);
-    if (uncappedPx > tierPx) scale = Math.sqrt(tierPx / uncappedPx);
-  } else if (scaleMode === '0.75x') {
-    scale = 0.75;
-  } else if (scaleMode === '0.5x') {
-    scale = 0.5;
-  }
+  const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
   const maxDim = device.limits.maxTextureDimension2D || 8192;
-  const width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * canvas.clientWidth)));
-  const height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * canvas.clientHeight)));
+  const cssW = Math.max(1, canvas.clientWidth || window.innerWidth || 1);
+  const cssH = Math.max(1, canvas.clientHeight || window.innerHeight || 1);
+  let width, height;
+  if (scaleMode === 'Auto') {
+    const isDesktopReal = !gpuCaps.isFallback && !gpuCaps.isMobile;
+    let effDpr, tierPx;
+    if (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal) {
+      effDpr = Math.min(rawDpr, 2.0);
+      tierPx = 8.5e6;
+    } else if (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal) {
+      effDpr = Math.min(rawDpr, 1.5);
+      tierPx = 2.5e6;
+    } else {
+      effDpr = Math.min(rawDpr, 1.25);
+      tierPx = gpuCaps.isMobile ? 1.0e6 : 1.5e6;
+    }
+    let scale = 1.0;
+    const uncappedPx = (effDpr * cssW) * (effDpr * cssH);
+    if (uncappedPx > tierPx) scale = Math.sqrt(tierPx / uncappedPx);
+    width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
+    height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
+    if (autoScale < 1.0) {
+      width = Math.max(Math.min(width, 256), Math.round(width * autoScale));
+      height = Math.max(Math.min(height, 256), Math.round(height * autoScale));
+    }
+  } else {
+    const effDpr = Math.min(rawDpr, 2.0);
+    const scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
+    width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
+    height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
+  }
+  const hiZBudget = maxSingleBuf * 0.5;
+  const hiZBytes = (w, h) => Math.max(64, Math.ceil(w / 64) * 64) * Math.max(64, Math.ceil(h / 64) * 64) * 5.4;
+  if (hiZBytes(width, height) > hiZBudget) {
+    const s = Math.sqrt(hiZBudget / hiZBytes(width, height));
+    width = Math.max(1, Math.floor(width * s));
+    height = Math.max(1, Math.floor(height * s));
+    while (hiZBytes(width, height) > hiZBudget && (width > 64 || height > 64)) {
+      width = Math.max(64, Math.floor(width * 0.96));
+      height = Math.max(64, Math.floor(height * 0.96));
+    }
+  }
   return { width, height };
 }
 
@@ -116,6 +150,8 @@ async function init() {
     f16: device.features.has('shader-f16'),
     timestampQuery: device.features.has('timestamp-query'),
     transientAttachment: 'TRANSIENT_ATTACHMENT' in GPUTextureUsage ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0,
+    isFallback: !!(adapter.info?.isFallbackAdapter || adapter.isFallbackAdapter),
+    isMobile: (navigator.maxTouchPoints > 1) && Math.min(window.screen.width, window.screen.height) <= 900,
     sgMin,
     sgMax,
   };
@@ -379,6 +415,24 @@ async function main() {
     let renderUniformsDirty = true;
     let duckSpawnCounter = 12;
 
+    const adaptiveEnabled = urlParams.get('adaptive') !== '0';
+    let userTouchedFastSmooth = urlParams.has('fastSmooth');
+    let autoLevel = 0;
+    let autoWarmupFrames = 0;
+    let frameMsEma = -1;
+    let slowWindows = 0;
+    let fastWindows = 0;
+    let lastAutoStepMs = 0;
+    let skipNextRawSample = true;
+
+    function resetAutoGovernor() {
+      slowWindows = 0;
+      fastWindows = 0;
+      frameMsEma = -1;
+      autoWarmupFrames = 0;
+      skipNextRawSample = true;
+    }
+
     let pendingMove = false;
     let pendingClientX = 0;
     let pendingClientY = 0;
@@ -474,6 +528,7 @@ async function main() {
       renderer.invalidateCull();
       renderer.invalidateBins();
       syncBlocksToGpu();
+      resetAutoGovernor();
       updateAddParticlesLabel();
       updateParticleCounter(performance.now(), true);
     }
@@ -545,6 +600,7 @@ async function main() {
         );
       }
       const added = simulator.queueCannonBurst(add);
+      if (added > 0) resetAutoGovernor();
       if (settings.isPaused) {
         settings.isPaused = false;
         pauseCtrl?.updateDisplay();
@@ -842,9 +898,10 @@ async function main() {
     let fastSmoothCtrl = null;
     let particleRadiusCtrl = null;
 
-    const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16)
+    const isDesktopReal = !gpuCaps.isFallback && !gpuCaps.isMobile;
+    const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal)
       ? 'High'
-      : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) ? 'Mid' : 'Compact');
+      : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal ? 'Mid' : 'Compact');
     const maxBufLabel = maxSingleBuf >= 1073741824
       ? `${(maxSingleBuf / 1073741824).toFixed(1)}G`
       : `${Math.round(maxSingleBuf / 1048576)}M`;
@@ -873,6 +930,8 @@ async function main() {
       width: canvas.width,
       height: canvas.height,
       renderScale: initialRenderScale,
+      autoLevel: 0,
+      autoScale: AUTO_LEVELS[0].scale,
       vramTier,
       maxSingleBufBytes: maxSingleBuf,
       gpuMaxCap,
@@ -888,7 +947,8 @@ async function main() {
     if (profileEnabled) {
       if (profileHudEl) {
         profileHudEl.style.display = 'block';
-        profileHudEl.textContent = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${initialRenderScale}) · ${vramTier} (${maxBufLabel} ${featTags})`;
+        const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : initialRenderScale;
+        profileHudEl.textContent = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
       }
       if (renderer.drawArgsBuffer && (renderer.drawArgsBuffer.usage & GPUBufferUsage.COPY_SRC)) {
         profileVisReadbackBuf = device.createBuffer({
@@ -906,11 +966,16 @@ async function main() {
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
       renderer.invalidateCull();
+      if (!enabled && settings.renderScale === 'Auto' && autoLevel > 0) {
+        applyAutoLevel(0, performance.now());
+      }
+      resetAutoGovernor();
     }
 
     function applyCanvasResolution() {
       canvasRect = canvasElement.getBoundingClientRect();
-      const { width: newW, height: newH } = computeCanvasBackingSize(canvas, device, gpuCaps, settings.renderScale);
+      const autoScale = settings.renderScale === 'Auto' ? AUTO_LEVELS[autoLevel].scale : 1.0;
+      const { width: newW, height: newH } = computeCanvasBackingSize(canvas, device, gpuCaps, settings.renderScale, autoScale);
       if (newW !== canvas.width || newH !== canvas.height) {
         canvas.width = newW;
         canvas.height = newH;
@@ -924,9 +989,34 @@ async function main() {
       }
     }
 
+    function applyAutoLevel(nextLevel, nowMs) {
+      autoLevel = nextLevel;
+      const lvl = AUTO_LEVELS[autoLevel];
+      profileState.autoLevel = autoLevel;
+      profileState.autoScale = lvl.scale;
+      if (!userTouchedFastSmooth && settings.fastSmooth !== lvl.fastSmooth) {
+        applyFastSmooth(lvl.fastSmooth);
+        if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay();
+      }
+      applyCanvasResolution();
+      slowWindows = 0;
+      fastWindows = 0;
+      frameMsEma = -1;
+      lastAutoStepMs = nowMs;
+    }
+
     function applyRenderScale(mode) {
-      settings.renderScale = normalizeRenderScale(mode);
-      profileState.renderScale = settings.renderScale;
+      const next = normalizeRenderScale(mode);
+      settings.renderScale = next;
+      profileState.renderScale = next;
+      autoLevel = 0;
+      profileState.autoLevel = 0;
+      profileState.autoScale = AUTO_LEVELS[0].scale;
+      resetAutoGovernor();
+      if (!userTouchedFastSmooth) {
+        applyFastSmooth(false);
+        if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay();
+      }
       applyCanvasResolution();
     }
 
@@ -1091,7 +1181,7 @@ async function main() {
       fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(v => { applyFluidMode(v); camera.focusCanvas(); });
       addParticlesCtrl = gui.add(settings, 'addParticles').name('Add 1M Particles (A)');
       renderScaleCtrl = gui.add(settings, 'renderScale', ['Auto', '1.0x', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
-      fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { applyFastSmooth(v); camera.focusCanvas(); });
+      fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { userTouchedFastSmooth = true; applyFastSmooth(v); camera.focusCanvas(); });
       movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(v => { applyMovableBlocks(v); camera.focusCanvas(); });
       gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(v => applySlope(v));
       timeScaleCtrl = gui.add(settings, 'timeScale', 0.05, 1.0, 0.05).name('Slow Mode (S)').onChange(v => applyTimeScale(v));
@@ -1104,6 +1194,7 @@ async function main() {
       gui.add(settings, 'resetBlocks').name('Reset Wood Planks');
       pauseCtrl = gui.add(settings, 'isPaused').name('Pause (P)').onChange((paused) => {
         if (paused) cancelBlockInteraction();
+        else resetAutoGovernor();
         camera.focusCanvas();
       });
       cameraModeCtrl = gui.add(settings, 'cameraMode', { 'Orbit': 'orbit', 'Free Fly': 'fly' }).name('Camera (V)').onChange(v => applyCameraMode(v));
@@ -1133,6 +1224,7 @@ async function main() {
         if (event.repeat) return;
         settings.isPaused = !settings.isPaused;
         if (settings.isPaused) cancelBlockInteraction();
+        else resetAutoGovernor();
         if (pauseCtrl) pauseCtrl.updateDisplay();
       } else if (event.code === 'KeyS') {
         if (event.repeat) return;
@@ -1155,7 +1247,11 @@ async function main() {
     });
 
     window.addEventListener('resize', () => {
+      resetAutoGovernor();
       applyCanvasResolution();
+    });
+    document.addEventListener('visibilitychange', () => {
+      resetAutoGovernor();
     });
 
     resetRiverOnly();
@@ -1173,7 +1269,7 @@ async function main() {
       resetProfileStats: () => { if (gpuProfiler) { gpuProfiler.resetStats(); profileState.passes = gpuProfiler.passes; } },
       setFluidMode: (on) => { applyFluidMode(on); if (fluidModeCtrl) fluidModeCtrl.updateDisplay(); },
       setRenderScale: (v) => { applyRenderScale(v); if (renderScaleCtrl) renderScaleCtrl.updateDisplay(); },
-      setFastSmooth: (on) => { applyFastSmooth(on); if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay(); },
+      setFastSmooth: (on) => { userTouchedFastSmooth = true; applyFastSmooth(on); if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay(); },
       setMovableBlocks: (on) => { applyMovableBlocks(on); if (movableBlocksCtrl) movableBlocksCtrl.updateDisplay(); },
       setCameraMode: (mode, opts) => applyCameraMode(mode, opts),
       setFlySpeed: (v) => camera.setFlySpeed(v),
@@ -1185,7 +1281,7 @@ async function main() {
       spawnDucks: (n) => triggerDropDuckFlock(n || 8),
       addParticles: (n = 1000000) => triggerAddParticles(n),
       resetRiver: () => resetRiverOnly(),
-      setPaused: (p) => { settings.isPaused = !!p; if (p) cancelBlockInteraction(); if (pauseCtrl) pauseCtrl.updateDisplay(); },
+      setPaused: (p) => { settings.isPaused = !!p; if (p) cancelBlockInteraction(); else resetAutoGovernor(); if (pauseCtrl) pauseCtrl.updateDisplay(); },
     };
 
     const prepareCullHook = (enc, count) => renderer.prepareCull(enc, count);
@@ -1193,8 +1289,20 @@ async function main() {
     const appendCullHook = (pass, count, posIdx, enc, prof) => renderer.appendCull(pass, count, posIdx, true, true, enc, prof);
 
     let lastTime = performance.now();
+    let prevRawMs = lastTime;
     function frame() {
       const now = performance.now();
+      const rawDtMs = now - prevRawMs;
+      prevRawMs = now;
+      if (settings.isPaused || document.hidden) {
+        skipNextRawSample = true;
+      } else if (skipNextRawSample) {
+        skipNextRawSample = false;
+      } else if (rawDtMs >= 1) {
+        const dtSample = Math.min(rawDtMs, 200);
+        autoWarmupFrames++;
+        frameMsEma = frameMsEma < 0 ? dtSample : (frameMsEma * 0.92 + dtSample * 0.08);
+      }
       const deltaTime = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
@@ -1301,6 +1409,24 @@ async function main() {
           if (fpsBadgeEl) fpsBadgeEl.textContent = `${fps} FPS`;
           lastFpsShown = fps;
         }
+        if (settings.renderScale === 'Auto' && adaptiveEnabled && !settings.isPaused && !document.hidden && autoWarmupFrames >= 45 && frameMsEma >= 0) {
+          if (frameMsEma > 36.0) {
+            slowWindows++;
+            fastWindows = 0;
+            if (slowWindows >= 3 && autoLevel < AUTO_LEVELS.length - 1 && (now - lastAutoStepMs) >= 3000) {
+              applyAutoLevel(autoLevel + 1, now);
+            }
+          } else if (frameMsEma < 22.0) {
+            fastWindows++;
+            slowWindows = 0;
+            if (fastWindows >= 8 && autoLevel > 0 && (now - lastAutoStepMs) >= 3000) {
+              applyAutoLevel(autoLevel - 1, now);
+            }
+          } else {
+            slowWindows = 0;
+            fastWindows = 0;
+          }
+        }
         fpsFrames = 0;
         fpsLastSampleMs = now;
       }
@@ -1315,7 +1441,8 @@ async function main() {
             ? ` · vis ${(profileState.visCount / 1e6).toFixed(2)}M`
             : ` · vis ${Math.round(profileState.visCount / 1e3)}K`)
           : '';
-        profileHudEl.textContent = `GPU ${gpuStr} · CPU ${cpuStr} · ${fpsStr} FPS · ${canvas.width}x${canvas.height} (${settings.renderScale})${visStr} · ${vramTier} (${maxBufLabel} ${featTags})`;
+        const scaleLabel = settings.renderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : settings.renderScale;
+        profileHudEl.textContent = `GPU ${gpuStr} · CPU ${cpuStr} · ${fpsStr} FPS · ${canvas.width}x${canvas.height} (${scaleLabel})${visStr} · ${vramTier} (${maxBufLabel} ${featTags})`;
       }
       requestAnimationFrame(frame);
     }

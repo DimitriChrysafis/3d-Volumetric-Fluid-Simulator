@@ -3,7 +3,7 @@ requires subgroup_id;
 
 // Subgroup-accelerated B6 spatial sort for Split 32B particles (16B pos + 16B unified vel+C vec4<u32>):
 // - Emits packed active_bins vec4<u32>(bin_id, start, end, packed_origin) eliminating div/mods in P2G/G2P
-// - Zero-barrier, zero-SMEM guarded 4-peel subgroupBallot+subgroupShuffle emit_histogram, histogram, and scatter
+// - Zero-barrier, zero-SMEM portable Wave4..Wave128 3-peel subgroup emit_histogram, histogram, scatter, and recycle_fixup
 
 struct SortParams {
     particle_count: u32,
@@ -121,14 +121,12 @@ fn packBinOrigin(b: u32) -> u32 {
 fn emit_histogram(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
 ) {
     let pid = id.x + (wg.y << 22u);
     let stride = emit_params.slice_stride;
     let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
     let block_eligible = stride <= 1u || ((pid >> 7u) & (stride - 1u)) == phase;
     let in_range = pid < params.particle_count;
-    let lower_mask = (1u << sg_lid) - 1u;
 
     var pos = vec3f(0.0);
     var want_recycle = false;
@@ -162,21 +160,20 @@ fn emit_histogram(
         }
     }
 
-    let rec_ballot = subgroupBallot(want_recycle).x;
-    let rec_leader = countTrailingZeros(rec_ballot);
+    let is_first = subgroupElect();
+    let rec_flag = select(0u, 1u, want_recycle);
+    let rec_rank = subgroupExclusiveAdd(rec_flag);
+    let rec_cnt = subgroupAdd(rec_flag);
     var rec_base_raw = 0xFFFFFFFFu;
-    if (sg_lid == rec_leader) {
+    if (is_first && rec_cnt > 0u) {
         if (atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
-            rec_base_raw = atomicAdd(&recycle_counter[0], countOneBits(rec_ballot));
+            rec_base_raw = atomicAdd(&recycle_counter[0], rec_cnt);
         }
     }
-    let rec_base = subgroupShuffle(rec_base_raw, min(rec_leader, 31u));
-    if (want_recycle) {
-        let rec_rank = countOneBits(rec_ballot & lower_mask);
-        if (rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle) {
-            let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
-            pos = writeRiverParticleFused(pid, rand3(rseed));
-        }
+    let rec_base = subgroupBroadcastFirst(rec_base_raw);
+    if (want_recycle && rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle) {
+        let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
+        pos = writeRiverParticleFused(pid, rand3(rseed));
     }
 
     var my_bin = 0xFFFFFFFFu;
@@ -184,33 +181,27 @@ fn emit_histogram(
         my_bin = binIdOf(pos);
     }
 
-    let rem0_mask = subgroupBallot(in_range).x;
-    let leader0 = countTrailingZeros(rem0_mask);
-    let b0 = subgroupShuffle(my_bin, min(leader0, 31u));
+    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
     let m0 = in_range && (my_bin == b0);
-    let mask0 = subgroupBallot(m0).x;
-    if (sg_lid == leader0) {
-        atomicAdd(&counts[b0], countOneBits(mask0));
+    let cnt0 = subgroupAdd(select(0u, 1u, m0));
+    if (is_first && b0 != 0xFFFFFFFFu) {
+        atomicAdd(&counts[b0], cnt0);
     }
 
-    let rem1_mask = rem0_mask & ~mask0;
-    let leader1 = countTrailingZeros(rem1_mask);
-    let b1 = subgroupShuffle(my_bin, min(leader1, 31u));
     let rem1 = in_range && !m0;
+    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
     let m1 = rem1 && (my_bin == b1);
-    let mask1 = subgroupBallot(m1).x;
-    if (sg_lid == leader1) {
-        atomicAdd(&counts[b1], countOneBits(mask1));
+    let cnt1 = subgroupAdd(select(0u, 1u, m1));
+    if (is_first && b1 != 0xFFFFFFFFu) {
+        atomicAdd(&counts[b1], cnt1);
     }
 
-    let rem2_mask = rem1_mask & ~mask1;
-    let leader2 = countTrailingZeros(rem2_mask);
-    let b2 = subgroupShuffle(my_bin, min(leader2, 31u));
     let rem2 = rem1 && !m1;
+    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
     let m2 = rem2 && (my_bin == b2);
-    let mask2 = subgroupBallot(m2).x;
-    if (sg_lid == leader2) {
-        atomicAdd(&counts[b2], countOneBits(mask2));
+    let cnt2 = subgroupAdd(select(0u, 1u, m2));
+    if (is_first && b2 != 0xFFFFFFFFu) {
+        atomicAdd(&counts[b2], cnt2);
     }
 
     if (rem2 && !m2) {
@@ -222,7 +213,6 @@ fn emit_histogram(
 fn histogram(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
 ) {
     let pid = id.x + (wg.y << 22u);
     let in_range = pid < params.particle_count;
@@ -231,33 +221,29 @@ fn histogram(
         my_bin = binIdOf(pos_in[pid].xyz);
     }
 
-    let rem0_mask = subgroupBallot(in_range).x;
-    let leader0 = countTrailingZeros(rem0_mask);
-    let b0 = subgroupShuffle(my_bin, min(leader0, 31u));
+    let is_first = subgroupElect();
+
+    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
     let m0 = in_range && (my_bin == b0);
-    let mask0 = subgroupBallot(m0).x;
-    if (sg_lid == leader0) {
-        atomicAdd(&counts[b0], countOneBits(mask0));
+    let cnt0 = subgroupAdd(select(0u, 1u, m0));
+    if (is_first && b0 != 0xFFFFFFFFu) {
+        atomicAdd(&counts[b0], cnt0);
     }
 
-    let rem1_mask = rem0_mask & ~mask0;
-    let leader1 = countTrailingZeros(rem1_mask);
-    let b1 = subgroupShuffle(my_bin, min(leader1, 31u));
     let rem1 = in_range && !m0;
+    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
     let m1 = rem1 && (my_bin == b1);
-    let mask1 = subgroupBallot(m1).x;
-    if (sg_lid == leader1) {
-        atomicAdd(&counts[b1], countOneBits(mask1));
+    let cnt1 = subgroupAdd(select(0u, 1u, m1));
+    if (is_first && b1 != 0xFFFFFFFFu) {
+        atomicAdd(&counts[b1], cnt1);
     }
 
-    let rem2_mask = rem1_mask & ~mask1;
-    let leader2 = countTrailingZeros(rem2_mask);
-    let b2 = subgroupShuffle(my_bin, min(leader2, 31u));
     let rem2 = rem1 && !m1;
+    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
     let m2 = rem2 && (my_bin == b2);
-    let mask2 = subgroupBallot(m2).x;
-    if (sg_lid == leader2) {
-        atomicAdd(&counts[b2], countOneBits(mask2));
+    let cnt2 = subgroupAdd(select(0u, 1u, m2));
+    if (is_first && b2 != 0xFFFFFFFFu) {
+        atomicAdd(&counts[b2], cnt2);
     }
 
     if (rem2 && !m2) {
@@ -439,7 +425,6 @@ fn finalize_bins(
 fn scatter(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
 ) {
     let pid = id.x + (wg.y << 22u);
     let in_range = pid < params.particle_count;
@@ -450,46 +435,46 @@ fn scatter(
         my_bin = binIdOf(pv.xyz);
     }
 
-    let lower_mask = (1u << sg_lid) - 1u;
+    let is_first = subgroupElect();
     var dst = 0u;
 
-    let rem0_mask = subgroupBallot(in_range).x;
-    let leader0 = countTrailingZeros(rem0_mask);
-    let b0 = subgroupShuffle(my_bin, min(leader0, 31u));
+    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
     let m0 = in_range && (my_bin == b0);
-    let mask0 = subgroupBallot(m0).x;
-    var gbase0_raw = 0u;
-    if (sg_lid == leader0) {
-        gbase0_raw = atomicAdd(&counts[b0], countOneBits(mask0));
+    let f0 = select(0u, 1u, m0);
+    let r0 = subgroupExclusiveAdd(f0);
+    let cnt0 = subgroupAdd(f0);
+    var g0_raw = 0u;
+    if (is_first && b0 != 0xFFFFFFFFu) {
+        g0_raw = atomicAdd(&counts[b0], cnt0);
     }
-    let gbase0 = subgroupShuffle(gbase0_raw, min(leader0, 31u));
-    if (m0) { dst = gbase0 + countOneBits(mask0 & lower_mask); }
+    let g0 = subgroupBroadcastFirst(g0_raw);
+    if (m0) { dst = g0 + r0; }
 
-    let rem1_mask = rem0_mask & ~mask0;
-    let leader1 = countTrailingZeros(rem1_mask);
-    let b1 = subgroupShuffle(my_bin, min(leader1, 31u));
     let rem1 = in_range && !m0;
+    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
     let m1 = rem1 && (my_bin == b1);
-    let mask1 = subgroupBallot(m1).x;
-    var gbase1_raw = 0u;
-    if (sg_lid == leader1) {
-        gbase1_raw = atomicAdd(&counts[b1], countOneBits(mask1));
+    let f1 = select(0u, 1u, m1);
+    let r1 = subgroupExclusiveAdd(f1);
+    let cnt1 = subgroupAdd(f1);
+    var g1_raw = 0u;
+    if (is_first && b1 != 0xFFFFFFFFu) {
+        g1_raw = atomicAdd(&counts[b1], cnt1);
     }
-    let gbase1 = subgroupShuffle(gbase1_raw, min(leader1, 31u));
-    if (m1) { dst = gbase1 + countOneBits(mask1 & lower_mask); }
+    let g1 = subgroupBroadcastFirst(g1_raw);
+    if (m1) { dst = g1 + r1; }
 
-    let rem2_mask = rem1_mask & ~mask1;
-    let leader2 = countTrailingZeros(rem2_mask);
-    let b2 = subgroupShuffle(my_bin, min(leader2, 31u));
     let rem2 = rem1 && !m1;
+    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
     let m2 = rem2 && (my_bin == b2);
-    let mask2 = subgroupBallot(m2).x;
-    var gbase2_raw = 0u;
-    if (sg_lid == leader2) {
-        gbase2_raw = atomicAdd(&counts[b2], countOneBits(mask2));
+    let f2 = select(0u, 1u, m2);
+    let r2 = subgroupExclusiveAdd(f2);
+    let cnt2 = subgroupAdd(f2);
+    var g2_raw = 0u;
+    if (is_first && b2 != 0xFFFFFFFFu) {
+        g2_raw = atomicAdd(&counts[b2], cnt2);
     }
-    let gbase2 = subgroupShuffle(gbase2_raw, min(leader2, 31u));
-    if (m2) { dst = gbase2 + countOneBits(mask2 & lower_mask); }
+    let g2 = subgroupBroadcastFirst(g2_raw);
+    if (m2) { dst = g2 + r2; }
 
     if (rem2 && !m2) {
         dst = atomicAdd(&counts[my_bin], 1u);
@@ -516,7 +501,6 @@ var<workgroup> rf_iters: u32;
 fn recycle_fixup(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
 ) {
     let idx = wg.x;
     let lid = lid_v.x;
@@ -536,7 +520,7 @@ fn recycle_fixup(
     let n_iters = workgroupUniformLoad(&rf_iters);
     let stride = emit_params.slice_stride;
     let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
-    let lower_mask = (1u << sg_lid) - 1u;
+    let is_first = subgroupElect();
 
     for (var it = 0u; it < n_iters; it++) {
         let pid = start + (it << 7u) + lid;
@@ -563,46 +547,42 @@ fn recycle_fixup(
             }
         }
 
-        let rec_ballot = subgroupBallot(want_recycle).x;
-        let rec_leader = countTrailingZeros(rec_ballot);
+        let rec_flag = select(0u, 1u, want_recycle);
+        let rec_rank = subgroupExclusiveAdd(rec_flag);
+        let rec_cnt = subgroupAdd(rec_flag);
         var rec_base_raw = 0xFFFFFFFFu;
-        if (sg_lid == rec_leader) {
+        if (is_first && rec_cnt > 0u) {
             if (atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
-                rec_base_raw = atomicAdd(&recycle_counter[0], countOneBits(rec_ballot));
+                rec_base_raw = atomicAdd(&recycle_counter[0], rec_cnt);
             }
         }
-        let rec_base = subgroupShuffle(rec_base_raw, min(rec_leader, 31u));
+        let rec_base = subgroupBroadcastFirst(rec_base_raw);
         var did_recycle = false;
         var old_bin = 0xFFFFFFFFu;
         var new_bin = 0xFFFFFFFFu;
-        if (want_recycle) {
-            let rec_rank = countOneBits(rec_ballot & lower_mask);
-            if (rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle) {
-                old_bin = binIdOf(old_pos);
-                let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
-                let new_pos = writeRiverParticleFused(pid, rand3(rseed));
-                new_bin = binIdOf(new_pos);
-                did_recycle = (old_bin != new_bin);
-            }
+        if (want_recycle && rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle) {
+            old_bin = binIdOf(old_pos);
+            let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
+            let new_pos = writeRiverParticleFused(pid, rand3(rseed));
+            new_bin = binIdOf(new_pos);
+            did_recycle = (old_bin != new_bin);
         }
 
-        let did_mask = subgroupBallot(did_recycle).x;
-        let ol0 = countTrailingZeros(did_mask);
-        let ob0 = subgroupShuffle(old_bin, min(ol0, 31u));
+        let ob0 = subgroupMin(select(0xFFFFFFFFu, old_bin, did_recycle));
         let om0 = did_recycle && (old_bin == ob0);
-        let omask0 = subgroupBallot(om0).x;
-        if (sg_lid == ol0) {
-            atomicSub(&counts[ob0], countOneBits(omask0));
+        let ocnt0 = subgroupAdd(select(0u, 1u, om0));
+        if (is_first && ob0 != 0xFFFFFFFFu) {
+            atomicSub(&counts[ob0], ocnt0);
         }
-        let orem1_mask = did_mask & ~omask0;
-        let ol1 = countTrailingZeros(orem1_mask);
-        let ob1 = subgroupShuffle(old_bin, min(ol1, 31u));
+
         let orem1 = did_recycle && !om0;
+        let ob1 = subgroupMin(select(0xFFFFFFFFu, old_bin, orem1));
         let om1 = orem1 && (old_bin == ob1);
-        let omask1 = subgroupBallot(om1).x;
-        if (sg_lid == ol1) {
-            atomicSub(&counts[ob1], countOneBits(omask1));
+        let ocnt1 = subgroupAdd(select(0u, 1u, om1));
+        if (is_first && ob1 != 0xFFFFFFFFu) {
+            atomicSub(&counts[ob1], ocnt1);
         }
+
         if (orem1 && !om1) {
             atomicSub(&counts[old_bin], 1u);
         }

@@ -762,7 +762,6 @@ var<workgroup> wg_hist_iters: u32;
 fn g2p_sub1_hist(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_lid: u32,
 ) {
     let e = wg.x + wg.y * 32768u;
     if (e >= b6_indirect.w) { return; }
@@ -896,6 +895,7 @@ fn g2p_sub1_hist(
     var lmin = vec3u(1023u);
     var lmax = vec3u(0u);
 
+    let is_first = subgroupElect();
     var pos = vec3f(0.0);
     if (start + lid < end) {
         pos = pos_buf[start + lid].xyz;
@@ -925,33 +925,27 @@ fn g2p_sub1_hist(
             my_bin = (bx * b6_y + by) * b6_z + bz;
         }
 
-        let rem0_mask = subgroupBallot(in_range).x;
-        let leader0 = countTrailingZeros(rem0_mask);
-        let b0 = subgroupShuffle(my_bin, min(leader0, 31u));
+        let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
         let m0 = in_range && (my_bin == b0);
-        let mask0 = subgroupBallot(m0).x;
-        if (sg_lid == leader0) {
-            atomicAdd(&b6_counts[b0], countOneBits(mask0));
+        let cnt0 = subgroupAdd(select(0u, 1u, m0));
+        if (is_first && b0 != 0xFFFFFFFFu) {
+            atomicAdd(&b6_counts[b0], cnt0);
         }
 
-        let rem1_mask = rem0_mask & ~mask0;
-        let leader1 = countTrailingZeros(rem1_mask);
-        let b1 = subgroupShuffle(my_bin, min(leader1, 31u));
         let rem1 = in_range && !m0;
+        let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
         let m1 = rem1 && (my_bin == b1);
-        let mask1 = subgroupBallot(m1).x;
-        if (sg_lid == leader1) {
-            atomicAdd(&b6_counts[b1], countOneBits(mask1));
+        let cnt1 = subgroupAdd(select(0u, 1u, m1));
+        if (is_first && b1 != 0xFFFFFFFFu) {
+            atomicAdd(&b6_counts[b1], cnt1);
         }
 
-        let rem2_mask = rem1_mask & ~mask1;
-        let leader2 = countTrailingZeros(rem2_mask);
-        let b2 = subgroupShuffle(my_bin, min(leader2, 31u));
         let rem2 = rem1 && !m1;
+        let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
         let m2 = rem2 && (my_bin == b2);
-        let mask2 = subgroupBallot(m2).x;
-        if (sg_lid == leader2) {
-            atomicAdd(&b6_counts[b2], countOneBits(mask2));
+        let cnt2 = subgroupAdd(select(0u, 1u, m2));
+        if (is_first && b2 != 0xFFFFFFFFu) {
+            atomicAdd(&b6_counts[b2], cnt2);
         }
 
         if (rem2 && !m2) {

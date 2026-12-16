@@ -47,16 +47,12 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    _pad: u32,
+    gen_base: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
 
-fn depth_key(dist: f32) -> u32 {
-    return 0x7f800000u - bitcast<u32>(dist);
-}
-
-// --- 1. Static Scene Depth -> padW x padH staticCoverBuffer (baked ONLY when sceneDirty) ---
+// --- 1. Static Scene Depth -> 2x2 fmin2W x fmin2H staticCoverBuffer (baked ONLY when sceneDirty) ---
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(1) var cached_depth_tex: texture_depth_2d;
 @group(0) @binding(2) var<storage, read_write> static_cover: array<u32>;
@@ -64,24 +60,34 @@ fn depth_key(dist: f32) -> u32 {
 
 @compute @workgroup_size(16, 16)
 fn bake_static_cover(@builtin(global_invocation_id) id: vec3<u32>) {
-    let px = id.x;
-    let py = id.y;
-    if (px >= hiz_params.pad_w || py >= hiz_params.pad_h) { return; }
+    let bx = id.x;
+    let by = id.y;
+    let f2w = hiz_params.fmin2_w;
+    let f2h = hiz_params.pad_h >> 1u;
+    if (bx >= f2w || by >= f2h) { return; }
 
-    let idx = py * hiz_params.pad_w + px;
-    if (px >= hiz_params.w || py >= hiz_params.h) {
-        static_cover[idx] = 0u;
-        return;
-    }
-
-    let hw = textureLoad(cached_depth_tex, vec2i(i32(px), i32(hiz_params.h - 1u - py)), 0);
+    let x0 = bx << 1u;
+    let y0 = by << 1u;
+    let w = hiz_params.w;
+    let h = hiz_params.h;
     var key = 0u;
-    if (hw > 1e-6) {
-        let d_max = uniforms.projection_matrix[3][2] / (hw + uniforms.projection_matrix[2][2]);
-        let d_safe = max(0.01, d_max * 1.0001 + 0.08);
-        key = depth_key(d_safe);
+    if (x0 + 1u < w && y0 + 1u < h) {
+        let ix0 = i32(x0);
+        let ix1 = ix0 + 1;
+        let ty0 = i32(h - 1u - y0);
+        let ty1 = ty0 - 1;
+        let hw00 = textureLoad(cached_depth_tex, vec2i(ix0, ty0), 0);
+        let hw10 = textureLoad(cached_depth_tex, vec2i(ix1, ty0), 0);
+        let hw01 = textureLoad(cached_depth_tex, vec2i(ix0, ty1), 0);
+        let hw11 = textureLoad(cached_depth_tex, vec2i(ix1, ty1), 0);
+        let hw_min = min(min(hw00, hw10), min(hw01, hw11));
+        if (hw_min > 1e-6) {
+            let d_max = uniforms.projection_matrix[3][2] / (hw_min + uniforms.projection_matrix[2][2]);
+            let d_safe = max(0.01, d_max * 1.0001 + 0.08);
+            key = (0x7f800000u - bitcast<u32>(d_safe)) >> 7u;
+        }
     }
-    static_cover[idx] = key;
+    static_cover[by * f2w + bx] = key;
 }
 
 // --- 2. 1-Thread Camera Water Submergence Probe from Live MLS-MPM brick_mass ---
@@ -142,7 +148,8 @@ fn probe_cam_water() {
     cam_water_out[0] = vec4f(rho0, gx, gy, gz);
 }
 
-// --- 3. Single-Pass Push-Down + Pull-Up Hi-Z Pyramid in ONE buffer (coarse -> super -> mega) + fmin levels ---
+// --- 3. Single-Pass Push-Down + Pull-Up Hi-Z Pyramid in ONE buffer (coarse -> super -> mega) + fmin2 merge ---
+@group(0) @binding(2) var<storage, read> static_fmin2: array<u32>;
 @group(0) @binding(3) var<storage, read_write> hiz: array<u32>;
 
 var<workgroup> wg_c: array<u32, 256>;
@@ -161,16 +168,19 @@ fn build_coarse(
     let sw = hiz_params.super_w;
     let mw = hiz_params.mega_w;
     let f2w = hiz_params.fmin2_w;
+    let gb = hiz_params.gen_base;
 
     // 4x4 fine block: rows fy = cy*4 .. cy*4+3 (stride pw), cols fx = cx*4 .. cx*4+3
     let r0 = (cy << 2u) * pw + (cx << 2u);
     let r1 = r0 + pw;
     let r2 = r1 + pw;
     let r3 = r2 + pw;
-    let f00 = min(min(hiz[r0], hiz[r0 + 1u]), min(hiz[r1], hiz[r1 + 1u]));
-    let f10 = min(min(hiz[r0 + 2u], hiz[r0 + 3u]), min(hiz[r1 + 2u], hiz[r1 + 3u]));
-    let f01 = min(min(hiz[r2], hiz[r2 + 1u]), min(hiz[r3], hiz[r3 + 1u]));
-    let f11 = min(min(hiz[r2 + 2u], hiz[r2 + 3u]), min(hiz[r3 + 2u], hiz[r3 + 3u]));
+    let s2_0 = (cy << 1u) * f2w + (cx << 1u);
+    let s2_1 = s2_0 + f2w;
+    let f00 = max(min(min(hiz[r0], hiz[r0 + 1u]), min(hiz[r1], hiz[r1 + 1u])), gb | static_fmin2[s2_0]);
+    let f10 = max(min(min(hiz[r0 + 2u], hiz[r0 + 3u]), min(hiz[r1 + 2u], hiz[r1 + 3u])), gb | static_fmin2[s2_0 + 1u]);
+    let f01 = max(min(min(hiz[r2], hiz[r2 + 1u]), min(hiz[r3], hiz[r3 + 1u])), gb | static_fmin2[s2_1]);
+    let f11 = max(min(min(hiz[r2 + 2u], hiz[r2 + 3u]), min(hiz[r3 + 2u], hiz[r3 + 3u])), gb | static_fmin2[s2_1 + 1u]);
     let m_fine = min(min(f00, f10), min(f01, f11));
 
     let cidx = cy * cw + cx;
@@ -179,17 +189,17 @@ fn build_coarse(
     let sy = cy >> 2u;
     let midx = wg_id.y * mw + wg_id.x;
     let sidx = sy * sw + sx;
-    let mega_in = hiz[hiz_params.off_mega + midx];
-    let super_in = hiz[hiz_params.off_super + sidx];
+    let mega_in = max(hiz[hiz_params.off_mega + midx], gb);
+    let super_in = max(hiz[hiz_params.off_super + sidx], gb);
     let top_push = max(super_in, mega_in);
     storageBarrier();
 
     let c_off = hiz_params.off_coarse + cidx;
-    let c_push = max(hiz[c_off], top_push);
+    let c_push = max(max(hiz[c_off], gb), top_push);
     let m = max(m_fine, c_push);
     hiz[c_off] = m;
 
-    let b2 = hiz_params.off_fmin2 + (cy << 1u) * f2w + (cx << 1u);
+    let b2 = hiz_params.off_fmin2 + s2_0;
     hiz[b2] = max(f00, c_push);
     hiz[b2 + 1u] = max(f10, c_push);
     hiz[b2 + f2w] = max(f01, c_push);

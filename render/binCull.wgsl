@@ -38,7 +38,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    _pad: u32,
+    gen_base: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -70,7 +70,7 @@ var<workgroup> w_keep: atomic<u32>;
 var<workgroup> w_slot: u32;
 
 fn depth_key(dist: f32) -> u32 {
-    return 0x7f800000u - bitcast<u32>(dist);
+    return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
 }
 
 fn non_finite(x: f32) -> bool {

@@ -118,7 +118,7 @@ export class MLSMPMSimulator {
 
     async initialize() {
         const v = '20261216a';
-        const useSortSubgroups = !!(this.gpuCaps.subgroupsMax32 && this.gpuCaps.subgroupsScan256);
+        const useSortSubgroups = !!(this.gpuCaps.subgroups && this.gpuCaps.subgroupsScan256);
         const useMaskSubgroups = !!this.gpuCaps.subgroups;
         const [sceneSdf, emitSrc, sortB6, sortB6Sg, clearGrid, allocBricksSrc, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
@@ -591,7 +591,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         let g2pPipes = null;
         this.usingG2PF16 = false;
         this.usingG2PSubgroups = false;
-        const canG2PHist = !!(this.usingSortSubgroups && this.gpuCaps.subgroupsMax32);
+        const canG2PHist = !!this.usingSortSubgroups;
         const g2pVariants = [];
         if (this.gpuCaps.f16 && useMaskSubgroups) g2pVariants.push([true, true, canG2PHist, 'g2p_f16_sg']);
         if (this.gpuCaps.f16 && useMaskSubgroups && canG2PHist) g2pVariants.push([true, true, false, 'g2p_f16_sg']);

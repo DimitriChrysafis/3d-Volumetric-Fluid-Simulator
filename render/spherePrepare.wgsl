@@ -12,6 +12,7 @@ override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
 override submerge_thr: i32 = 943718;
 override submerge_center_thr: i32 = 1468006;
+override is_fluid: bool = false;
 
 struct BrickMass {
     map: array<i32, 35964>,
@@ -64,7 +65,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    _pad: u32,
+    gen_base: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -85,7 +86,7 @@ const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(10) var<storage, read> brick_mass: BrickMass;
 
 fn depth_key(dist: f32) -> u32 {
-    return 0x7f800000u - bitcast<u32>(dist);
+    return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
 }
 
 fn load_mass(gx: i32, gy: i32, gz: i32) -> i32 {
@@ -166,10 +167,22 @@ fn prepare(
         abs(v02) >= 0.15,
     );
 
+    let base_r = uniforms.half_size;
+    let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
+    let radius = select(base_r, fluid_r, is_fluid);
+    let r2_sq = radius * radius * 1.0002;
+    let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), is_fluid);
+    let near_cull = mix(0.5, 2.8, submerge);
+    let fx = uniforms.projection_matrix[0][0];
+    let fy = uniforms.projection_matrix[1][1];
+    let wf = f32(hiz_params.w);
+    let hf = f32(hiz_params.h);
+    let gen_base = hiz_params.gen_base;
+
     var is_visible = false;
     var view_pos = vec3f(0.0);
     var speed = 0.0;
-    var rect = select(0xFF00FF00u, 0x00FC0FC0u, uniforms.fluid_style != 0u);
+    var rect = select(0xFF00FF00u, 0x00FC0FC0u, is_fluid);
 
     if (chunk_lin < n_chunks) {
         let span = surviving[1u + select(chunk_lin, n_chunks - 1u - chunk_lin, rev)];
@@ -180,22 +193,14 @@ fn prepare(
             let ps = particles[pid];
             speed = ps.w;
 
-            let base_r = uniforms.half_size;
-            let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-            let radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
             let real_position = ps.xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
             view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
             let d = -view_pos.z;
-
-            let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
-            let near_cull = mix(0.5, 2.8, submerge);
 
             if (!(d > near_cull && d - radius <= 50000.0)) {
                 is_visible = false;
             } else {
                 let inv_d = 1.0 / d;
-                let fx = uniforms.projection_matrix[0][0];
-                let fy = uniforms.projection_matrix[1][1];
                 let nx = fx * view_pos.x * inv_d;
                 let ny = fy * view_pos.y * inv_d;
                 let rx = abs(fx) * radius * inv_d;
@@ -203,11 +208,9 @@ fn prepare(
 
                 if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) {
                     is_visible = false;
-                } else if (submerge > 0.35 && is_submerged_interior(ps.xyz)) {
+                } else if (is_fluid && submerge > 0.35 && is_submerged_interior(ps.xyz)) {
                     is_visible = false;
                 } else if (d > radius + 0.2) {
-                    let wf = f32(hiz_params.w);
-                    let hf = f32(hiz_params.h);
                     let cx = (nx * 0.5 + 0.5) * wf;
                     let cy = (ny * 0.5 + 0.5) * hf;
                     let rx_px = rx * wf * 0.5;
@@ -221,7 +224,8 @@ fn prepare(
                     if (px0 > px1 || py0 > py1) {
                         is_visible = false;
                     } else {
-                        let front_dist = max(0.01, d - radius - 0.01);
+                        let d_m01 = d - 0.01;
+                        let front_dist = max(0.01, d_m01 - radius);
                         let front_key = depth_key(front_dist);
 
                         let cx0 = u32(px0) >> 2u;
@@ -330,7 +334,7 @@ fn prepare(
                             if (!fmin2_open) {
                                 is_visible = false;
                             } else {
-                                // Pixel-center exact fine scan over open fmin2 bbox with circle row span + interior px skip
+                                // Pixel-center exact sqrt-free fine scan over open fmin2 bbox with tight 1x1 open rect
                                 let inv_rx = 1.0 / max(rx_px, 1e-4);
                                 let inv_ry = 1.0 / max(ry_px, 1e-4);
                                 let pw = hiz_params.pad_w;
@@ -351,10 +355,11 @@ fn prepare(
                                         let r2_near = dx_near * dx_near + dy2;
                                         if (r2_near >= 1.0) { continue; }
                                         let c = hiz[row + u32(px)];
-                                        if (c != 0u) {
+                                        if (c > gen_base) {
                                             if (c > front_key) { continue; }
-                                            let tile_key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_near) - 0.01));
-                                            if (c > tile_key) { continue; }
+                                            let d_occ = bitcast<f32>(0x7f800000u - ((c & 0x00FFFFFFu) << 7u));
+                                            let dz = d_m01 - d_occ;
+                                            if (dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
                                         }
                                         ox0 = min(ox0, px);
                                         ox1 = max(ox1, px);
@@ -366,12 +371,11 @@ fn prepare(
                                 if (ox1 < 0) {
                                     is_visible = false;
                                 } else if (rx_px >= 1e-4 && ry_px >= 1e-4) {
-                                    // Outward-rounded open-pixel rect in quad uv (pixel P <-> uv (P - c) / r_px)
                                     let c0 = vec2f(cx, cy);
                                     let sc = vec2f(inv_rx, inv_ry);
                                     let lo = clamp((vec2f(f32(ox0), f32(oy0)) - RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
                                     let hi = clamp((vec2f(f32(ox1 + 1), f32(oy1 + 1)) + RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
-                                    if (uniforms.fluid_style != 0u) {
+                                    if (is_fluid) {
                                         let ql6 = vec2u(clamp(floor((lo + 1.0) * 31.5 - 0.05), vec2f(0.0), vec2f(63.0)));
                                         let qh6 = vec2u(clamp(ceil((hi + 1.0) * 31.5 + 0.05), vec2f(0.0), vec2f(63.0)));
                                         rect = ql6.x | (qh6.x << 6u) | (ql6.y << 12u) | (qh6.y << 18u);
@@ -406,7 +410,7 @@ fn prepare(
 
     if (is_visible) {
         var packed: u32;
-        if (uniforms.fluid_style != 0u) {
+        if (is_fluid) {
             let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));
             packed = rect | (spd8 << 24u);
         } else {
@@ -415,7 +419,7 @@ fn prepare(
         }
         let slot = wg_base + local_slot;
         visible[slot] = VisibleInstance(view_pos, packed);
-        if (uniforms.fluid_style == 0u) {
+        if (!is_fluid) {
             rects[slot] = rect;
         }
     }
