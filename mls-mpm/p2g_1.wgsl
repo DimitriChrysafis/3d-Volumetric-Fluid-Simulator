@@ -13,7 +13,7 @@ override blocks_x: u32 = 29u;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
 
-@group(0) @binding(0) var<storage, read> pos_buf: array<vec4f>;
+/*POS_DECL*/@group(0) @binding(0) var<storage, read> pos_buf: array<vec2<u32>>;/*END_POS_DECL*/
 @group(0) @binding(1) var<storage, read_write> brick_mass: BrickMassP2G1;
 @group(0) @binding(4) var<storage, read_write> active_bins: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read_write> group_perm: array<u32>;
@@ -43,13 +43,28 @@ fn axisWeights(d: vec3f) -> AxisW {
     return AxisW(vec3f(w0.x, w1.x, w2.x), vec3f(w0.y, w1.y, w2.y), vec3f(w0.z, w1.z, w2.z));
 }
 
-fn cellKey8(pos: vec3f, o: vec3i) -> u32 {
-    let l = vec3u(vec3i(floor(pos)) - o);
+/*POS_PACK_FNS*//*END_POS_PACK_FNS*/
+
+struct PosCD {
+    cell: vec3i,
+    d: vec3f,
+}
+
+/*POS_FNS*/
+fn loadCell(p: u32) -> vec3i { return vec3i(unpackQ(pos_buf[p]) >> vec3<u32>(10u)); }
+fn loadCD(p: u32) -> PosCD {
+    let q = unpackQ(pos_buf[p]);
+    return PosCD(vec3i(q >> vec3<u32>(10u)), vec3f(q & vec3<u32>(1023u)) * (1.0 / 1024.0) - 0.5);
+}
+/*END_POS_FNS*/
+
+fn cellKey8(cell: vec3i, o: vec3i) -> u32 {
+    let l = vec3u(cell - o);
     return select(1023u, (l.x * 6u + l.y) * 6u + l.z, all(l < vec3u(6u)));
 }
 
-fn cellKey10(pos: vec3f, o: vec3i) -> u32 {
-    let l = vec3u(vec3i(floor(pos)) - o + 1);
+fn cellKey10(cell: vec3i, o: vec3i) -> u32 {
+    let l = vec3u(cell - o + 1);
     return select(1023u, (l.x << 6u) | (l.y << 3u) | l.z, all(l < vec3u(8u)));
 }
 
@@ -232,7 +247,7 @@ fn p2g_1_sub0(
     var keys2 = 0u;
     var it = 0u;
     for (var p = start + lid; p < end; p += 256u) {
-        let key = cellKey8(pos_buf[p].xyz, o);
+        let key = cellKey8(loadCell(p), o);
         if (key < 216u) {
             atomicAdd(&s_mass8[key], 1);
         }
@@ -349,38 +364,29 @@ fn p2g_1_sub0(
         let pb = s_perm[gq + 1u];
         let pc = s_perm[gq + 2u];
         let pd = s_perm[gq + 3u];
-        let pos_a = pos_buf[pa].xyz;
-        let pos_b = pos_buf[pb].xyz;
-        let pos_c = pos_buf[pc].xyz;
-        let pos_d = pos_buf[pd].xyz;
-        let cell = floor(pos_a);
-        let c05 = cell + 0.5;
-        let l = vec3u(vec3i(cell) - o);
-        massQuad8(l.x * 71u + l.y * 9u + l.z, axisWeights(pos_a - c05), axisWeights(pos_b - c05), axisWeights(pos_c - c05), axisWeights(pos_d - c05));
+        let ca = loadCD(pa);
+        let l = vec3u(ca.cell - o);
+        massQuad8(l.x * 71u + l.y * 9u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d), axisWeights(loadCD(pc).d), axisWeights(loadCD(pd).d));
     }
     let p_base_l = 4u * nq;
     for (var pi = lid; pi < np; pi += 256u) {
         let pa = s_perm[p_base_l + 2u * pi];
         let pb = s_perm[p_base_l + 2u * pi + 1u];
-        let pos_a = pos_buf[pa].xyz;
-        let cell = floor(pos_a);
-        let c05 = cell + 0.5;
-        let l = vec3u(vec3i(cell) - o);
-        massPair8(l.x * 71u + l.y * 9u + l.z, axisWeights(pos_a - c05), axisWeights(pos_buf[pb].xyz - c05));
+        let ca = loadCD(pa);
+        let l = vec3u(ca.cell - o);
+        massPair8(l.x * 71u + l.y * 9u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d));
     }
     let s_base_l = p_base_l + 2u * np;
     for (var si = lid; si < ns; si += 256u) {
-        let pos = pos_buf[s_perm[s_base_l + si]].xyz;
-        let cell = floor(pos);
-        let l = vec3u(vec3i(cell) - o);
-        massSingle8(l.x * 71u + l.y * 9u + l.z, axisWeights(pos - (cell + 0.5)));
+        let cs = loadCD(s_perm[s_base_l + si]);
+        let l = vec3u(cs.cell - o);
+        massSingle8(l.x * 71u + l.y * 9u + l.z, axisWeights(cs.d));
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
         for (var oi = lid; oi < n_oob; oi += 256u) {
-            let pos = pos_buf[s_perm[n_in + oi]].xyz;
-            let cell = floor(pos);
-            massGlobal(vec3i(cell), axisWeights(pos - (cell + 0.5)));
+            let cs = loadCD(s_perm[n_in + oi]);
+            massGlobal(cs.cell, axisWeights(cs.d));
         }
     }
     let bx0 = u32(max(ox - 1, 0)) >> 3u;
@@ -446,7 +452,7 @@ fn p2g_1_sub1(
     var keys2 = 0u;
     var it = 0u;
     for (var p = start + lid; p < end; p += 256u) {
-        let key = cellKey10(pos_buf[p].xyz, o);
+        let key = cellKey10(loadCell(p), o);
         if (key < 512u) {
             atomicAdd(&s_mass10[key], 1);
         }
@@ -561,38 +567,29 @@ fn p2g_1_sub1(
         let pb = s_perm[gq + 1u];
         let pc = s_perm[gq + 2u];
         let pd = s_perm[gq + 3u];
-        let pos_a = pos_buf[pa].xyz;
-        let pos_b = pos_buf[pb].xyz;
-        let pos_c = pos_buf[pc].xyz;
-        let pos_d = pos_buf[pd].xyz;
-        let cell = floor(pos_a);
-        let c05 = cell + 0.5;
-        let l = vec3u(vec3i(cell) - o + 1);
-        massQuad10(l.x * 101u + l.y * 10u + l.z, axisWeights(pos_a - c05), axisWeights(pos_b - c05), axisWeights(pos_c - c05), axisWeights(pos_d - c05));
+        let ca = loadCD(pa);
+        let l = vec3u(ca.cell - o + 1);
+        massQuad10(l.x * 101u + l.y * 10u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d), axisWeights(loadCD(pc).d), axisWeights(loadCD(pd).d));
     }
     let p_base_l = 4u * nq;
     for (var pi = lid; pi < np; pi += 256u) {
         let pa = s_perm[p_base_l + 2u * pi];
         let pb = s_perm[p_base_l + 2u * pi + 1u];
-        let pos_a = pos_buf[pa].xyz;
-        let cell = floor(pos_a);
-        let c05 = cell + 0.5;
-        let l = vec3u(vec3i(cell) - o + 1);
-        massPair10(l.x * 101u + l.y * 10u + l.z, axisWeights(pos_a - c05), axisWeights(pos_buf[pb].xyz - c05));
+        let ca = loadCD(pa);
+        let l = vec3u(ca.cell - o + 1);
+        massPair10(l.x * 101u + l.y * 10u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d));
     }
     let s_base_l = p_base_l + 2u * np;
     for (var si = lid; si < ns; si += 256u) {
-        let pos = pos_buf[s_perm[s_base_l + si]].xyz;
-        let cell = floor(pos);
-        let l = vec3u(vec3i(cell) - o + 1);
-        massSingle10(l.x * 101u + l.y * 10u + l.z, axisWeights(pos - (cell + 0.5)));
+        let cs = loadCD(s_perm[s_base_l + si]);
+        let l = vec3u(cs.cell - o + 1);
+        massSingle10(l.x * 101u + l.y * 10u + l.z, axisWeights(cs.d));
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
         for (var oi = lid; oi < n_oob; oi += 256u) {
-            let pos = pos_buf[s_perm[n_in + oi]].xyz;
-            let cell = floor(pos);
-            massGlobal(vec3i(cell), axisWeights(pos - (cell + 0.5)));
+            let cs = loadCD(s_perm[n_in + oi]);
+            massGlobal(cs.cell, axisWeights(cs.d));
         }
     }
     let bx0 = u32(max(ox - 2, 0)) >> 3u;

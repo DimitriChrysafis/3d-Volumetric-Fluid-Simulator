@@ -17,7 +17,7 @@ struct BrickMass {
 
 struct SimUniforms {
     real_box_size: vec3f,
-    sim_time: f32,
+    frame_seed: u32,
     sim_dt: f32,
     boundary_width: f32,
     particle_count: u32,
@@ -40,7 +40,14 @@ override p2g2_quad_scatter: bool = true;
 const P2G2_SUB0_WG: u32 = /*P2G2_SUB0_WG*/128/*END_P2G2_SUB0_WG*/;
 const P2G2_SUB1_WG: u32 = /*P2G2_SUB1_WG*/128/*END_P2G2_SUB1_WG*/;
 
-@group(0) @binding(0) var<storage, read> pos_buf: array<vec4f>;
+/*POS_DECL*/
+struct SortPidScratch {
+    map: array<u32, 35964>,
+    pid: array<u32>,
+}
+@group(0) @binding(0) var<storage, read> pos_buf: array<vec2<u32>>;
+@group(0) @binding(7) var<storage, read> original_pid: SortPidScratch;
+/*END_POS_DECL*/
 @group(0) @binding(1) var<storage, read> vel_cmat_buf: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> brick_vel: BrickVelAtomic;
 @group(0) @binding(3) var<storage, read> brick_mass: BrickMass;
@@ -62,6 +69,14 @@ var<workgroup> s_vz10: array<atomic<i32>, 1009>;
 var<workgroup> s_bbase27: array<i32, 27>;
 
 struct VelCData { v: vec4f, a: vec4f, b: vec4f, }
+struct PosPid { pos: vec3f, pid: u32, }
+
+/*POS_PACK_FNS*//*END_POS_PACK_FNS*/
+
+/*POS_FNS*/
+fn loadPos(p: u32) -> vec3f { return unpackPos(pos_buf[p]); }
+fn loadPosPid(p: u32) -> PosPid { return PosPid(unpackPos(pos_buf[p]), original_pid.pid[p]); }
+/*END_POS_FNS*/
 /*P2G2_HELPERS*/
 fn storeMass8(si: u32, gi: u32, inv_fp: f32) { s_mass8[si] = f32(brick_mass.cells[gi]) * inv_fp; }
 fn zeroMass8(si: u32) { s_mass8[si] = 0.0; }
@@ -735,22 +750,22 @@ fn p2g_2_sub0(
             let pb = start + (w0 >> 16u);
             let pc = start + (w1 & 0xFFFFu);
             let pd = start + (w1 >> 16u);
-            let pva = pos_buf[pa];
-            let pvb = pos_buf[pb];
-            let pvc = pos_buf[pc];
-            let pvd = pos_buf[pd];
-            let raw_a = vel_cmat_buf[u32(pva.w)];
-            let raw_b = vel_cmat_buf[u32(pvb.w)];
-            let raw_c = vel_cmat_buf[u32(pvc.w)];
-            let raw_d = vel_cmat_buf[u32(pvd.w)];
-            let cell = floor(pva.xyz);
+            let pva = loadPosPid(pa);
+            let pvb = loadPosPid(pb);
+            let pvc = loadPosPid(pc);
+            let pvd = loadPosPid(pd);
+            let raw_a = vel_cmat_buf[pva.pid];
+            let raw_b = vel_cmat_buf[pvb.pid];
+            let raw_c = vel_cmat_buf[pvc.pid];
+            let raw_d = vel_cmat_buf[pvd.pid];
+            let cell = floor(pva.pos);
             let c05 = cell + 0.5;
             let l = vec3u(vec3i(cell) - o);
             let lbase = l.x * 71u + l.y * 9u + l.z;
-            let da = pva.xyz - c05;
-            let db = pvb.xyz - c05;
-            let dc = pvc.xyz - c05;
-            let dd = pvd.xyz - c05;
+            let da = pva.pos - c05;
+            let db = pvb.pos - c05;
+            let dc = pvc.pos - c05;
+            let dd = pvd.pos - c05;
             let wa = axisWeights(da);
             let wb = axisWeights(db);
             let wc = axisWeights(dc);
@@ -767,16 +782,16 @@ fn p2g_2_sub0(
             let pair = group_perm[p_base_w + pi];
             let pa = start + (pair & 0xFFFFu);
             let pb = start + (pair >> 16u);
-            let pva = pos_buf[pa];
-            let pvb = pos_buf[pb];
-            let raw_a = vel_cmat_buf[u32(pva.w)];
-            let raw_b = vel_cmat_buf[u32(pvb.w)];
-            let cell = floor(pva.xyz);
+            let pva = loadPosPid(pa);
+            let pvb = loadPosPid(pb);
+            let raw_a = vel_cmat_buf[pva.pid];
+            let raw_b = vel_cmat_buf[pvb.pid];
+            let cell = floor(pva.pos);
             let c05 = cell + 0.5;
             let l = vec3u(vec3i(cell) - o);
             let lbase = l.x * 71u + l.y * 9u + l.z;
-            let da = pva.xyz - c05;
-            let db = pvb.xyz - c05;
+            let da = pva.pos - c05;
+            let db = pvb.pos - c05;
             let wa = axisWeights(da);
             let wb = axisWeights(db);
             let dens = densityPair8(lbase, wa, wb);
@@ -789,16 +804,16 @@ fn p2g_2_sub0(
             let pair = group_perm[start + pi];
             let pa = start + (pair & 0xFFFFu);
             let pb = start + (pair >> 16u);
-            let pva = pos_buf[pa];
-            let pvb = pos_buf[pb];
-            let raw_a = vel_cmat_buf[u32(pva.w)];
-            let raw_b = vel_cmat_buf[u32(pvb.w)];
-            let cell = floor(pva.xyz);
+            let pva = loadPosPid(pa);
+            let pvb = loadPosPid(pb);
+            let raw_a = vel_cmat_buf[pva.pid];
+            let raw_b = vel_cmat_buf[pvb.pid];
+            let cell = floor(pva.pos);
             let c05 = cell + 0.5;
             let l = vec3u(vec3i(cell) - o);
             let lbase = l.x * 71u + l.y * 9u + l.z;
-            let da = pva.xyz - c05;
-            let db = pvb.xyz - c05;
+            let da = pva.pos - c05;
+            let db = pvb.pos - c05;
             let wa = axisWeights(da);
             let wb = axisWeights(db);
             let dens = densityPair8(lbase, wa, wb);
@@ -815,20 +830,20 @@ fn p2g_2_sub0(
 
     let s_base_l = 2u * np_all;
     for (var si = lid; si < ns; si += P2G2_SUB0_WG) {
-        let pv = pos_buf[loadPerm(start, s_base_l + si)];
-        let data = loadVelC(u32(pv.w));
-        let cell = floor(pv.xyz);
+        let pv = loadPosPid(loadPerm(start, s_base_l + si));
+        let data = loadVelC(pv.pid);
+        let cell = floor(pv.pos);
         let l = vec3u(vec3i(cell) - o);
         let lbase = l.x * 71u + l.y * 9u + l.z;
-        let d = pv.xyz - (cell + 0.5);
+        let d = pv.pos - (cell + 0.5);
         let w = axisWeights(d);
         scatter8(lbase, w, particleAffine(data, d, density8(lbase, w), inv_rest, four_dt));
     }
 
     if (n_oob > 0u) {
         for (var oi = lid; oi < n_oob; oi += P2G2_SUB0_WG) {
-            let pv = pos_buf[loadPerm(start, n_in + oi)];
-            p2gGlobal(pv.xyz, loadVelC(u32(pv.w)), inv_fp, inv_rest, four_dt);
+            let pv = loadPosPid(loadPerm(start, n_in + oi));
+            p2gGlobal(pv.pos, loadVelC(pv.pid), inv_fp, inv_rest, four_dt);
         }
     }
 
@@ -978,10 +993,10 @@ fn p2g_2_sub1(
             let raw_b = vel_cmat_buf[pb];
             let raw_c = vel_cmat_buf[pc];
             let raw_d = vel_cmat_buf[pd];
-            let pos_a = pos_buf[pa].xyz;
-            let pos_b = pos_buf[pb].xyz;
-            let pos_c = pos_buf[pc].xyz;
-            let pos_d = pos_buf[pd].xyz;
+            let pos_a = loadPos(pa);
+            let pos_b = loadPos(pb);
+            let pos_c = loadPos(pc);
+            let pos_d = loadPos(pd);
             let cell = floor(pos_a);
             let c05 = cell + 0.5;
             let l = vec3u(vec3i(cell) - o + 1);
@@ -1008,8 +1023,8 @@ fn p2g_2_sub1(
             let pb = start + (pair >> 16u);
             let raw_a = vel_cmat_buf[pa];
             let raw_b = vel_cmat_buf[pb];
-            let pos_a = pos_buf[pa].xyz;
-            let pos_b = pos_buf[pb].xyz;
+            let pos_a = loadPos(pa);
+            let pos_b = loadPos(pb);
             let cell = floor(pos_a);
             let c05 = cell + 0.5;
             let l = vec3u(vec3i(cell) - o + 1);
@@ -1030,8 +1045,8 @@ fn p2g_2_sub1(
             let pb = start + (pair >> 16u);
             let raw_a = vel_cmat_buf[pa];
             let raw_b = vel_cmat_buf[pb];
-            let pos_a = pos_buf[pa].xyz;
-            let pos_b = pos_buf[pb].xyz;
+            let pos_a = loadPos(pa);
+            let pos_b = loadPos(pb);
             let cell = floor(pos_a);
             let c05 = cell + 0.5;
             let l = vec3u(vec3i(cell) - o + 1);
@@ -1056,7 +1071,7 @@ fn p2g_2_sub1(
     for (var si = lid; si < ns; si += P2G2_SUB1_WG) {
         let p = loadPerm(start, s_base_l + si);
         let data = loadVelC(p);
-        let pos = pos_buf[p].xyz;
+        let pos = loadPos(p);
         let cell = floor(pos);
         let l = vec3u(vec3i(cell) - o + 1);
         let lbase = l.x * 101u + l.y * 10u + l.z;
@@ -1068,7 +1083,7 @@ fn p2g_2_sub1(
     if (n_oob > 0u) {
         for (var oi = lid; oi < n_oob; oi += P2G2_SUB1_WG) {
             let p = loadPerm(start, n_in + oi);
-            p2gGlobal(pos_buf[p].xyz, loadVelC(p), inv_fp, inv_rest, four_dt);
+            p2gGlobal(loadPos(p), loadVelC(p), inv_fp, inv_rest, four_dt);
         }
     }
 

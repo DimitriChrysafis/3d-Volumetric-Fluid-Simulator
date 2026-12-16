@@ -39,10 +39,12 @@ struct RenderUniforms {
     fluid_params: vec4f,
 }
 
+/*PACKED_VIS_STRUCT*/
 struct VisibleInstance {
-    view_position: vec3f,
+    pid: u32,
     packed_color_rim: u32,
 }
+/*END_PACKED_VIS_STRUCT*/
 
 struct CullParams {
     particle_count: u32,
@@ -73,7 +75,9 @@ struct HiZParams {
 // Rect edges sit 1/16 px past the open pixel box so rasterizer vertex snapping never drops a covered pixel
 const RECT_PAD_PX: f32 = 0.0625;
 
-@group(0) @binding(0) var<storage, read> particles: array<vec4f>;
+/*PACKED_PARTICLES_DECL*/
+@group(0) @binding(0) var<storage, read> particles: array<vec2<u32>>;
+/*END_PACKED_PARTICLES_DECL*/
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read> hiz: array<u32>;
@@ -84,6 +88,22 @@ const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
 @group(0) @binding(9) var<uniform> cam_water: vec4f;
 @group(0) @binding(10) var<storage, read> brick_mass: BrickMass;
+
+/*PACKED_UNPACK_FNS*/
+fn unpackQ(p: vec2<u32>) -> vec3<u32> {
+    return vec3<u32>(
+        p.x & 0x3FFFFu,
+        (p.x >> 18u) | ((p.y & 15u) << 14u),
+        (p.y >> 4u) & 0x7FFFFu
+    );
+}
+fn unpackPos(p: vec2<u32>) -> vec3f {
+    return vec3f(unpackQ(p)) * (1.0 / 1024.0);
+}
+fn unpackSpeed9(p: vec2<u32>) -> u32 {
+    return p.y >> 23u;
+}
+/*END_PACKED_UNPACK_FNS*/
 
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
@@ -180,8 +200,11 @@ fn prepare(
     let gen_base = hiz_params.gen_base;
 
     var is_visible = false;
-    var view_pos = vec3f(0.0);
-    var speed = 0.0;
+    /*PACKED_PREP_VARS*/
+    var emit_pid = 0u;
+    var speed9 = 0u;
+    /*END_PACKED_PREP_VARS*/
+    var emit_packed = 0u;
     var rect = select(0xFF00FF00u, 0x00FC0FC0u, is_fluid);
 
     if (chunk_lin < n_chunks) {
@@ -190,11 +213,14 @@ fn prepare(
         let pid = select(span.x + lid, span.y - 1u - lid, rev);
         if (lid < cnt && pid < cull_params.particle_count) {
             is_visible = true;
-            let ps = particles[pid];
-            speed = ps.w;
-
-            let real_position = ps.xyz + vec3f(0.0, 0.0, uniforms.render_z_offset);
-            view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
+            /*PACKED_PREP_LOAD*/
+            emit_pid = pid;
+            let raw = particles[pid];
+            let pos_sim = unpackPos(raw);
+            speed9 = unpackSpeed9(raw);
+            let real_position = pos_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
+            let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
+            /*END_PACKED_PREP_LOAD*/
             let d = -view_pos.z;
 
             if (!(d > near_cull && d - radius <= 50000.0)) {
@@ -208,7 +234,7 @@ fn prepare(
 
                 if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) {
                     is_visible = false;
-                } else if (is_fluid && submerge > 0.35 && is_submerged_interior(ps.xyz)) {
+                } else if (is_fluid && submerge > 0.35 && is_submerged_interior(pos_sim)) {
                     is_visible = false;
                 } else if (d > radius + 0.2) {
                     let cx = (nx * 0.5 + 0.5) * wf;
@@ -409,16 +435,20 @@ fn prepare(
     workgroupBarrier();
 
     if (is_visible) {
-        var packed: u32;
+        /*PACKED_PREP_PACK*/
         if (is_fluid) {
-            let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));
-            packed = rect | (spd8 << 24u);
+            let spd8 = min(speed9, 255u);
+            emit_packed = rect | (spd8 << 24u);
         } else {
+            let speed = f32(speed9) * (1.0 / 89.25);
             let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
-            packed = pack4x8unorm(vec4f(color, speed * 0.35));
+            emit_packed = pack4x8unorm(vec4f(color, speed * 0.35));
         }
+        /*END_PACKED_PREP_PACK*/
         let slot = wg_base + local_slot;
-        visible[slot] = VisibleInstance(view_pos, packed);
+        /*PACKED_PREP_EMIT*/
+        visible[slot] = VisibleInstance(emit_pid, emit_packed);
+        /*END_PACKED_PREP_EMIT*/
         if (!is_fluid) {
             rects[slot] = rect;
         }

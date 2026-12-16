@@ -57,13 +57,28 @@ struct HiZParams {
     fmin2_w: u32,
 }
 
-@group(0) @binding(0) var<storage, read> particles: array<vec4f>;
+/*PACKED_PARTICLES_DECL*/
+@group(0) @binding(0) var<storage, read> particles: array<vec2<u32>>;
+/*END_PACKED_PARTICLES_DECL*/
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read_write> hiz: array<atomic<u32>>;
 @group(0) @binding(7) var<uniform> cam_water: vec4f;
 @group(0) @binding(8) var<storage, read> brick_mass: BrickMass;
 @group(0) @binding(9) var<uniform> hiz_params: HiZParams;
+
+/*PACKED_UNPACK_FNS*/
+fn unpackQ(p: vec2<u32>) -> vec3<u32> {
+    return vec3<u32>(
+        p.x & 0x3FFFFu,
+        (p.x >> 18u) | ((p.y & 15u) << 14u),
+        (p.y >> 4u) & 0x7FFFFu
+    );
+}
+fn unpackPos(p: vec2<u32>) -> vec3f {
+    return vec3f(unpackQ(p)) * (1.0 / 1024.0);
+}
+/*END_PACKED_UNPACK_FNS*/
 
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | ((0x7f800000u - bitcast<u32>(dist)) >> 7u);
@@ -133,7 +148,7 @@ fn mark(
         let base_r = uniforms.half_size;
         let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
         radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
-        let p_sim = particles[pid].xyz;
+        /*PACKED_MARK_POS*/let p_sim = unpackPos(particles[pid]);/*END_PACKED_MARK_POS*/
         let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
         let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
         d = -view_pos.z;
@@ -434,10 +449,14 @@ const LIGHT3_SCALED = vec3f(0.0, -0.26832816, 0.13416408);
 @vertex
 fn vs(
     @builtin(vertex_index) vertex_index: u32,
-    @location(0) view_position: vec3f,
+    /*PACKED_VS_IN*/@location(0) pid: u32,/*END_PACKED_VS_IN*/
     @location(1) color_rim: vec4f,
     @location(2) rect: vec4f,
 ) -> VertexOutput {
+    /*PACKED_VS_POS*/
+    let world_pos = unpackPos(particles[pid]) + vec3f(0.0, 0.0, uniforms.render_z_offset);
+    let view_position = (uniforms.view_matrix * vec4f(world_pos, 1.0)).xyz;
+    /*END_PACKED_VS_POS*/
     let k = QUAD_CORNERS[vertex_index];
     let b = rect * 2.0 - 1.0;
     let c = vec2f(select(b.x, b.y, k.x > 0.0), select(b.z, b.w, k.y > 0.0));

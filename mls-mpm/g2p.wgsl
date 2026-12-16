@@ -7,7 +7,7 @@ struct BrickVelF16 {
 
 struct SimUniforms {
     real_box_size: vec3f,
-    sim_time: f32,
+    frame_seed: u32,
     sim_dt: f32,
     boundary_width: f32,
     particle_count: u32,
@@ -41,7 +41,7 @@ override b6_y: u32 = 41u;
 override b6_z: u32 = 53u;
 override write_speed_sub1: bool = true;
 
-@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;
+/*POS_DECL*/@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec2<u32>>;/*END_POS_DECL*/
 @group(0) @binding(1) var<storage, read_write> vel_cmat_buf: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(3) var<uniform> sim_state: SimUniforms;
@@ -51,6 +51,23 @@ override write_speed_sub1: bool = true;
 @group(0) @binding(7) var<uniform> dparams: DuckSimParams;
 @group(0) @binding(9) var<storage, read_write> bin_bounds: array<vec2<u32>>;
 @group(0) @binding(11) var<uniform> b6_indirect: vec4<u32>;
+
+/*POS_PACK_FNS*//*END_POS_PACK_FNS*/
+
+/*POS_FNS*/
+alias PosRaw = vec2<u32>;
+fn rawPos(raw: PosRaw) -> vec3f { return unpackPos(raw); }
+fn substepSeed(substep_bit: u32) -> u32 { return posHash(sim_state.frame_seed * 2u + substep_bit); }
+fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed_w: bool, q_seed: u32) -> vec3u {
+    let q_new = quantizePos(position, p, q_seed);
+    var speed9 = unpackSpeed9(raw);
+    if (speed_w) {
+        speed9 = encodeSpeed9(length(velocity));
+    }
+    pos_buf[p] = packQ(q_new, speed9);
+    return q_new >> vec3<u32>(10u);
+}
+/*END_POS_FNS*/
 
 /*G2P_TILES*/
 var<workgroup> s_vx8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
@@ -327,7 +344,7 @@ fn computeSub1AabbFlags(bb: vec2<u32>, ox: i32, oy: i32, oz: i32, max_move: f32)
     return computeWgSdfFlagsAabb(aabb_lo, aabb_hi, max_move, 0.65);
 }
 
-fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool, is_sub0: bool) -> vec3u {
+fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool, is_sub0: bool, q_seed: u32) -> vec3u {
     var velocity = r.v;
     if (dot(velocity, velocity) == 0.0) {
         let fc = vec3i(floor(orig_pos));
@@ -410,11 +427,8 @@ fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_
     let x_n = position + velocity * (env.sim_dt * 3.0);
     velocity += env.wall_k * (clamp(x_n, vec3f(3.0), env.real_box_size - 4.0) - x_n);
 
-    var pos_w = 0.0;
-    if (speed_w) { pos_w = length(velocity); }
-    pos_buf[p] = vec4f(position, pos_w);
     vel_cmat_buf[p] = packVelWithC(velocity, r.cp);
-    return vec3u(vec3i(floor(position)));
+    return storeParticlePos(p, raw, position, velocity, speed_w, q_seed);
 }
 
 @compute @workgroup_size(128)
@@ -532,18 +546,20 @@ fn g2p_sub0(
     var lmax = vec3u(0u);
 
     let write_speed = sim_state.scene_id != 0u;
+    let q_seed = substepSeed(0u);
     if (start + lid < end) {
-        var pos = pos_buf[start + lid].xyz;
+        var raw = pos_buf[start + lid];
         for (var p = start + lid; p < end; p += 128u) {
-            var pos_next = vec3f(0.0);
-            if (p + 128u < end) { pos_next = pos_buf[p + 128u].xyz; }
+            var raw_next = PosRaw();
+            if (p + 128u < end) { raw_next = pos_buf[p + 128u]; }
+            let pos = rawPos(raw);
             let cell = floor(pos);
             let l = vec3u(vec3i(cell) - o);
             let d = pos - (cell + 0.5);
             let r = tileOut(gather8(l.x * 65u + l.y * 8u + l.z, tileWeights(d)), d);
-            let c = g2pFinish(p, pos, r, wg_flags, env, write_speed, true);
+            let c = g2pFinish(p, raw, pos, r, wg_flags, env, write_speed, true, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            pos = pos_next;
+            raw = raw_next;
         }
     }
 
@@ -711,11 +727,13 @@ fn g2p_sub1(
     var lmin = vec3u(1023u);
     var lmax = vec3u(0u);
 
+    let q_seed = substepSeed(select(0u, 1u, write_speed_sub1));
     if (start + lid < end) {
-        var pos = pos_buf[start + lid].xyz;
+        var raw = pos_buf[start + lid];
         for (var p = start + lid; p < end; p += 128u) {
-            var pos_next = vec3f(0.0);
-            if (p + 128u < end) { pos_next = pos_buf[p + 128u].xyz; }
+            var raw_next = PosRaw();
+            if (p + 128u < end) { raw_next = pos_buf[p + 128u]; }
+            let pos = rawPos(raw);
             let cell = floor(pos);
             let l = vec3u(vec3i(cell) - o + 1);
             var r: G2POut;
@@ -725,9 +743,9 @@ fn g2p_sub1(
             } else {
                 r = gatherGlobal(pos);
             }
-            let c = g2pFinish(p, pos, r, wg_flags, env, write_speed_sub1, false);
+            let c = g2pFinish(p, raw, pos, r, wg_flags, env, write_speed_sub1, false, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            pos = pos_next;
+            raw = raw_next;
         }
     }
 
@@ -940,17 +958,19 @@ fn g2p_sub1_hist(
     var lmax = vec3u(0u);
 
     let is_first = subgroupElect();
-    var pos = vec3f(0.0);
+    let q_seed = substepSeed(1u);
+    var raw = PosRaw();
     if (start + lid < end) {
-        pos = pos_buf[start + lid].xyz;
+        raw = pos_buf[start + lid];
     }
     for (var it = 0u; it < n_iters; it++) {
         let p = start + (it << 7u) + lid;
         let in_range = p < end;
         var my_bin = 0xFFFFFFFFu;
         if (in_range) {
-            var pos_next = vec3f(0.0);
-            if (p + 128u < end) { pos_next = pos_buf[p + 128u].xyz; }
+            var raw_next = PosRaw();
+            if (p + 128u < end) { raw_next = pos_buf[p + 128u]; }
+            let pos = rawPos(raw);
             let cell = floor(pos);
             let l = vec3u(vec3i(cell) - o + 1);
             var r: G2POut;
@@ -960,9 +980,9 @@ fn g2p_sub1_hist(
             } else {
                 r = gatherGlobal(pos);
             }
-            let c = g2pFinish(p, pos, r, wg_flags, env, true, false);
+            let c = g2pFinish(p, raw, pos, r, wg_flags, env, true, false, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            pos = pos_next;
+            raw = raw_next;
             let bx = (c.x * 10923u) >> 16u;
             let by = (c.y * 10923u) >> 16u;
             let bz = (c.z * 10923u) >> 16u;

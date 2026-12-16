@@ -1,8 +1,8 @@
-import { Camera } from './camera.js?v=20261216a';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261216a';
-import { FluidRenderer } from './render/fluidRender.js?v=20261216a';
-import { GpuProfiler } from './profiler.js';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261216a';
+import { Camera } from './camera.js?v=20261216b';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261216b';
+import { FluidRenderer } from './render/fluidRender.js?v=20261216b';
+import { GpuProfiler } from './profiler.js?v=20261216b';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261216b';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -10,7 +10,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
   RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocal, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261216a';
+} from './scenes.js?v=20261216b';
 
 const AUTO_LEVELS = [
   { scale: 1.0, fastSmooth: false },
@@ -316,9 +316,11 @@ async function main() {
     renderUniformsViews.sphere_size[1] = particleRadius;
     renderUniformsViews.absorption[0] = Math.pow(densityScale, 1 / 6);
 
+    const packedPositions = urlParams.get('pos64') !== '0';
+    const posStride = packedPositions ? 8 : 16;
     const posBuffer = device.createBuffer({
-      label: 'position + speed buffer (16B)',
-      size: 16 * particleCapacity,
+      label: `position + speed buffer (${posStride}B)`,
+      size: posStride * particleCapacity,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     const velCmatBuffer = device.createBuffer({
@@ -383,6 +385,7 @@ async function main() {
       maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048) ? paramMaxChunk : undefined,
       p2g2Quad: urlParams.has('p2g2Quad') ? (urlParams.get('p2g2Quad') !== '0') : undefined,
       p2g2Wg: (paramP2G2Wg === 128 || paramP2G2Wg === 256) ? paramP2G2Wg : undefined,
+      packedPositions,
     };
     const simulator = new MLSMPMSimulator(
       posBuffer, velCmatBuffer, blockBuffer, duckBuffer,
@@ -400,9 +403,11 @@ async function main() {
         b6IndirectBuffer: simulator.b6IndirectBuffer,
         maxActiveBins: simulator.maxActiveBins,
         groupPermBuffer: simulator.groupPermBuffer,
+        particleCapacity: simulator.particleCapacity,
       },
       {
         depthCopy: urlParams.get('depthCopy') === '1',
+        packedPositions: simulator.packedPositions ?? packedPositions,
       }
     );
     await renderer.initialize();
@@ -611,6 +616,7 @@ async function main() {
             b6IndirectBuffer: simulator.b6IndirectBuffer,
             maxActiveBins: simulator.maxActiveBins,
             groupPermBuffer: simulator.groupPermBuffer,
+            particleCapacity: simulator.particleCapacity,
           },
           simulator.particleCapacity,
         );

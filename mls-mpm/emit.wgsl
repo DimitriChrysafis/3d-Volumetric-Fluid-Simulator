@@ -1,4 +1,4 @@
-// Split 32B particle emitter (16B pos + 16B unified vel+C vec4<u32>) + block-strided steady-state recycler
+// Split particle emitter (8B 18/18/19/9 packed pos or 16B vec4f pos + 16B unified vel+C vec4<u32>) + block-strided steady-state recycler
 struct EmitParams {
     old_count: u32,
     new_count: u32,
@@ -14,12 +14,21 @@ const FLUME_CX: f32 = 114.0;
 const FLUME_MID_Y: f32 = 112.0;
 const FLUME_MID_Z: f32 = 169.0;
 
-@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;
+/*POS_DECL*/@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec2<u32>>;/*END_POS_DECL*/
 @group(0) @binding(1) var<storage, read_write> vel_cmat_buf: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> recycle_counter: array<atomic<u32>, 1>;
 @group(0) @binding(4) var<uniform> params: EmitParams;
 
 var<workgroup> wg_done: u32;
+
+/*POS_PACK_FNS*//*END_POS_PACK_FNS*/
+
+/*POS_FNS*/
+fn loadPos(p: u32) -> vec3f { return unpackPos(pos_buf[p]); }
+fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) {
+    pos_buf[idx] = packQ(quantizePos(pos, idx, params.frame_seed ^ 0x51a7c3d1u), encodeSpeed9(v_len));
+}
+/*END_POS_FNS*/
 
 fn pcg(v_in: u32) -> u32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -48,7 +57,7 @@ fn writeRiverParticle(idx: u32, r: vec3f) {
     let vz = (1.18 + s * 0.35) * c_prof;
     let vy = -0.06;
     let v_len = sqrt(vy * vy + vz * vz);
-    pos_buf[idx] = vec4f(x, wy, wz, v_len);
+    storeEmitPos(idx, vec3f(x, wy, wz), v_len);
     vel_cmat_buf[idx] = vec4<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
 }
 
@@ -68,7 +77,7 @@ fn writeCannonParticle(idx: u32, r: vec3f) {
     let vy = v_qy * c - v_qz * s;
     let vz = v_qy * s + v_qz * c;
     let v_len = sqrt(vx * vx + vy * vy + vz * vz);
-    pos_buf[idx] = vec4f(x, wy, wz, v_len);
+    storeEmitPos(idx, vec3f(x, wy, wz), v_len);
     vel_cmat_buf[idx] = vec4<u32>(pack2x16float(vec2f(vx, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
 }
 
@@ -84,7 +93,7 @@ fn emit(
         let phase = params.frame_seed & (stride - 1u);
         let p = ((wg_lin * stride + phase) << 7u) | lid.x;
         if (p < params.old_count) {
-            let pos = pos_buf[p].xyz;
+            let pos = loadPos(p);
             let dy = pos.y - FLUME_MID_Y;
             let dz = pos.z - FLUME_MID_Z;
             let qy = dy * params.flume_cos + dz * params.flume_sin;
@@ -121,7 +130,7 @@ fn emit(
 
         if (wg_done != 0u) { return; }
 
-        let pos = pos_buf[pid].xyz;
+        let pos = loadPos(pid);
         let dy = pos.y - FLUME_MID_Y;
         let dz = pos.z - FLUME_MID_Z;
         let qy = dy * params.flume_cos + dz * params.flume_sin;

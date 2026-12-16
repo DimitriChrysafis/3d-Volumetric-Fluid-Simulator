@@ -1,5 +1,5 @@
-import { numParticlesMax, FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216a';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216a';
+import { numParticlesMax, FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216b';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216b';
 
 export const mlsmpmParticleStructSize = 24;
 
@@ -8,6 +8,12 @@ export class MLSMPMSimulator {
         this.device = device;
         this.gpuCaps = gpuCaps || { subgroups: false, subgroupsMax32: false, subgroupsScan256: false, f16: false, transientAttachment: 0 };
         this.particleCapacity = Math.min(numParticlesMax, Math.max(1, particleCapacity));
+        this.packedPositions = opts?.packedPositions !== false;
+        if (!this.packedPositions && posBuffer.size < 16 * this.particleCapacity) {
+            console.warn(`pos buffer (${posBuffer.size} B) too small for 16 B positions, using packed 8 B positions`);
+            this.packedPositions = true;
+        }
+        this.posStride = this.packedPositions ? 8 : 16;
         this.boxWidth = Math.trunc(boxWidth);
         this.boxHeight = Math.trunc(boxHeight);
         this.boxDepth = Math.trunc(boxDepth);
@@ -118,14 +124,20 @@ export class MLSMPMSimulator {
         return 10240;
     }
 
-    _updateBrickByteSizes() {
+    // cellVelF16Buffer payload doubles as SortPidScratch.pid (scatter -> p2g_2_sub0) when positions are packed
+    _updateBrickByteSizes(capacity = this.particleCapacity) {
+        const payloadBytes = this.brickPoolCap * 512 * 8;
+        const pidBytes = this.packedPositions ? 4 * capacity : 0;
+        if (pidBytes > payloadBytes) {
+            console.warn(`sort pid scratch (${pidBytes} B) exceeds brick vel f16 payload (${payloadBytes} B), enlarging`);
+        }
         this.brickMassBytes = (this.brickMassHeaderWords + this.brickPoolCap * 512) * 4;
         this.brickVelBytes = this.brickPoolCap * 512 * 12;
-        this.brickVelF16Bytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 8;
+        this.brickVelF16Bytes = this.brickMapWords * 4 + Math.max(payloadBytes, pidBytes);
     }
 
     async initialize() {
-        const v = '20261216a';
+        const v = '20261216b';
         const useSortSubgroups = !!(this.gpuCaps.subgroups && this.gpuCaps.subgroupsScan256);
         const useMaskSubgroups = !!this.gpuCaps.subgroups;
         const [sceneSdf, emitSrc, sortB6, sortB6Sg, clearGrid, allocBricksSrc, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
@@ -142,7 +154,127 @@ export class MLSMPMSimulator {
             fetch(`mls-mpm/ducks.wgsl?v=${v}`).then(r => r.text()),
         ]);
 
-        const emitModule = this.device.createShaderModule({ label: 'emit', code: emitSrc });
+        const blockRe = (name) => new RegExp(`/\\*${name}\\*/[\\s\\S]*?/\\*END_${name}\\*/`, 'g');
+        const markerRe = /\/\*(?:END_)?[A-Z][A-Z0-9_]*\*\//g;
+        const finalize = (code) => code.replace(markerRe, '');
+
+        // 64-bit pos_buf: 18/18/19-bit 1/1024 fixed-point xyz + 9-bit speed, stochastically rounded (bit-identical to render/*)
+        const posPackFns = `
+fn packQ(q: vec3<u32>, speed9: u32) -> vec2<u32> {
+    return vec2<u32>(
+        (q.x & 0x3FFFFu) | ((q.y & 0x3FFFu) << 18u),
+        ((q.y >> 14u) & 15u) | ((q.z & 0x7FFFFu) << 4u) | ((speed9 & 511u) << 23u)
+    );
+}
+fn unpackQ(p: vec2<u32>) -> vec3<u32> {
+    return vec3<u32>(
+        p.x & 0x3FFFFu,
+        (p.x >> 18u) | ((p.y & 15u) << 14u),
+        (p.y >> 4u) & 0x7FFFFu
+    );
+}
+fn unpackPos(p: vec2<u32>) -> vec3f {
+    return vec3f(unpackQ(p)) * (1.0 / 1024.0);
+}
+fn unpackSpeed9(p: vec2<u32>) -> u32 {
+    return p.y >> 23u;
+}
+fn encodeSpeed9(speed: f32) -> u32 {
+    return u32(clamp(round(speed * 89.25), 0.0, 511.0));
+}
+fn posHash(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+fn unit24(h: u32) -> f32 {
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+fn quantizePos(position: vec3f, pid: u32, seed: u32) -> vec3<u32> {
+    let t = clamp(position * 1024.0, vec3f(0.0), vec3f(262143.0, 262143.0, 524287.0));
+    let lo = floor(t);
+    let frac = t - lo;
+    let h = (pid * 0x9e3779b9u) ^ seed;
+    let u = vec3f(
+        unit24(posHash(h ^ 0xa511e9b3u)),
+        unit24(posHash(h ^ 0x63d83595u)),
+        unit24(posHash(h ^ 0xc2b2ae35u))
+    );
+    return min(vec3<u32>(lo) + select(vec3<u32>(0u), vec3<u32>(1u), u < frac), vec3<u32>(262143u, 262143u, 524287u));
+}`;
+        const sortLegacyFns = (sg) => `
+alias PosRaw = vec4f;
+${sg
+        ? 'fn rawBinId(raw: PosRaw) -> u32 { return binIdOf(raw.xyz); }'
+        : 'fn rawBinCoord(raw: PosRaw) -> vec3<u32> { return binCoordOf(raw.xyz); }'}
+fn loadOutPos(p: u32) -> vec3f { return pos_out[p].xyz; }
+fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) -> vec3f {
+    pos_out[idx] = vec4f(pos, v_len);
+    return pos;
+}
+fn scatterWrite(dst: u32, pid: u32, raw: PosRaw) {
+    pos_out[dst] = vec4f(raw.xyz, f32(pid));
+}`;
+        const legacyPos = {
+            emit: {
+                POS_DECL: '@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;',
+                POS_FNS: `
+fn loadPos(p: u32) -> vec3f { return pos_buf[p].xyz; }
+fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) { pos_buf[idx] = vec4f(pos, v_len); }`,
+            },
+            sort: {
+                POS_DECL: `
+@group(0) @binding(0) var<storage, read> pos_in: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> pos_out: array<vec4f>;`,
+                POS_FNS: sortLegacyFns(false),
+            },
+            sortSg: {
+                POS_DECL: `
+@group(0) @binding(0) var<storage, read> pos_in: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> pos_out: array<vec4f>;`,
+                POS_FNS: sortLegacyFns(true),
+            },
+            p2g1: {
+                POS_DECL: '@group(0) @binding(0) var<storage, read> pos_buf: array<vec4f>;',
+                POS_FNS: `
+fn loadCell(p: u32) -> vec3i { return vec3i(floor(pos_buf[p].xyz)); }
+fn loadCD(p: u32) -> PosCD {
+    let pos = pos_buf[p].xyz;
+    let cell = floor(pos);
+    return PosCD(vec3i(cell), pos - (cell + 0.5));
+}`,
+            },
+            p2g2: {
+                POS_DECL: '@group(0) @binding(0) var<storage, read> pos_buf: array<vec4f>;',
+                POS_FNS: `
+fn loadPos(p: u32) -> vec3f { return pos_buf[p].xyz; }
+fn loadPosPid(p: u32) -> PosPid {
+    let pv = pos_buf[p];
+    return PosPid(pv.xyz, u32(pv.w));
+}`,
+            },
+            g2p: {
+                POS_DECL: '@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;',
+                POS_FNS: `
+alias PosRaw = vec4f;
+fn rawPos(raw: PosRaw) -> vec3f { return raw.xyz; }
+fn substepSeed(substep_bit: u32) -> u32 { return substep_bit; }
+fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed_w: bool, q_seed: u32) -> vec3u {
+    var pos_w = 0.0;
+    if (speed_w) { pos_w = length(velocity); }
+    pos_buf[p] = vec4f(position, pos_w);
+    return vec3u(vec3i(floor(position)));
+}`,
+            },
+        };
+        const posBlocks = (src, kind) => {
+            if (this.packedPositions) return src.replace(blockRe('POS_PACK_FNS'), posPackFns);
+            let out = src.replace(blockRe('POS_PACK_FNS'), '');
+            for (const [name, code] of Object.entries(legacyPos[kind])) out = out.replace(blockRe(name), code);
+            return out;
+        };
+
+        const emitModule = this.device.createShaderModule({ label: 'emit', code: finalize(posBlocks(emitSrc, 'emit')) });
         const clearGridModule = this.device.createShaderModule({ label: 'clearGrid', code: clearGrid });
         const allocBricksModule = this.device.createShaderModule({ label: 'allocBricks', code: allocBricksSrc });
         const updateGridModule = this.device.createShaderModule({ label: 'updateGrid', code: sceneSdf + '\n' + updateGrid });
@@ -233,10 +365,8 @@ export class MLSMPMSimulator {
             max_z: this.boxDepth - 3,
         };
 
-        const blockRe = (name) => new RegExp(`/\\*${name}\\*/[\\s\\S]*?/\\*END_${name}\\*/`, 'g');
-
         const compileSort = async (code, label, withFixup = false) => {
-            const mod = this.device.createShaderModule({ label, code });
+            const mod = this.device.createShaderModule({ label, code: finalize(code) });
             return Promise.all([
                 this.device.createComputePipelineAsync({ label: `${label} emit_histogram`, layout: 'auto', compute: { module: mod, entryPoint: 'emit_histogram', constants: sortConstants } }),
                 this.device.createComputePipelineAsync({ label: `${label} histogram`, layout: 'auto', compute: { module: mod, entryPoint: 'histogram', constants: sortConstants } }),
@@ -250,7 +380,7 @@ export class MLSMPMSimulator {
         };
 
         const compileP2G1 = async (code, label) => {
-            const mod = this.device.createShaderModule({ label, code });
+            const mod = this.device.createShaderModule({ label, code: finalize(code) });
             return Promise.all([
                 this.device.createComputePipelineAsync({ label: `${label} sub0`, layout: 'auto', compute: { module: mod, entryPoint: 'p2g_1_sub0', constants: p2g1Constants } }),
                 this.device.createComputePipelineAsync({ label: `${label} sub1`, layout: 'auto', compute: { module: mod, entryPoint: 'p2g_1_sub1', constants: p2g1Constants } }),
@@ -258,7 +388,7 @@ export class MLSMPMSimulator {
         };
 
         const compileP2G2 = async (code, label) => {
-            const mod = this.device.createShaderModule({ label, code });
+            const mod = this.device.createShaderModule({ label, code: finalize(code) });
             return Promise.all([
                 this.device.createComputePipelineAsync({ label: `${label} sub0`, layout: 'auto', compute: { module: mod, entryPoint: 'p2g_2_sub0', constants: p2g2Constants } }),
                 this.device.createComputePipelineAsync({ label: `${label} sub1`, layout: 'auto', compute: { module: mod, entryPoint: 'p2g_2_sub1', constants: p2g2Constants } }),
@@ -266,7 +396,7 @@ export class MLSMPMSimulator {
         };
 
         const compileG2P = async (code, label, withHist = false) => {
-            const mod = this.device.createShaderModule({ label, code });
+            const mod = this.device.createShaderModule({ label, code: finalize(code) });
             return Promise.all([
                 this.device.createComputePipelineAsync({ label: `${label} g2p_sub0`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub0', constants: g2pSub1Constants } }),
                 this.device.createComputePipelineAsync({ label: `${label} g2p_sub1`, layout: 'auto', compute: { module: mod, entryPoint: 'g2p_sub1', constants: { ...g2pSub1Constants, write_speed_sub1: 1 } } }),
@@ -282,7 +412,7 @@ export class MLSMPMSimulator {
         if (sortB6Sg) {
             this.device.pushErrorScope('validation');
             try {
-                const candidate = await compileSort(sortB6Sg, 'sortB6_sg', true);
+                const candidate = await compileSort(posBlocks(sortB6Sg, 'sortSg'), 'sortB6_sg', true);
                 const err = await this.device.popErrorScope();
                 if (!err) {
                     sortPipes = candidate;
@@ -297,9 +427,10 @@ export class MLSMPMSimulator {
         }
 
         const useMagicF2I = (4 * 0.422 * fp * particleMass) < 3800000;
+        const p2g1Pos = posBlocks(p2g_1, 'p2g1');
         const p2g1Base = useMagicF2I
-            ? p2g_1.replace(blockRe('P2G1_F2I'), 'fn f2i(x: f32) -> i32 { return bitcast<i32>(x + 12582912.0) - 0x4B400000; }')
-            : p2g_1;
+            ? p2g1Pos.replace(blockRe('P2G1_F2I'), 'fn f2i(x: f32) -> i32 { return bitcast<i32>(x + 12582912.0) - 0x4B400000; }')
+            : p2g1Pos;
         const p2g1SgScanSub0 = `
     var c = 0u;
     if (lid < 216u) {
@@ -392,7 +523,7 @@ fn storeMass${n}(si: u32, gi: u32, inv_fp: f32) {
 fn zeroMass${n}(si: u32) { s_mass${n}[si] = 0.0h; }
 fn loadMass${n}(si: u32) -> f32 { return f32(s_mass${n}[si]); }`;
         const buildP2G2Code = (half) => {
-            let src = p2g_2
+            let src = posBlocks(p2g_2, 'p2g2')
                 .replace(blockRe('P2G2_SUB0_WG'), String(this.p2g2Wg))
                 .replace(blockRe('P2G2_SUB1_WG'), String(this.p2g2Wg));
             if (half) {
@@ -454,7 +585,8 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         atomicMin(&wg_min_y, lo.y); atomicMax(&wg_max_y, hi.y);
         atomicMin(&wg_min_z, lo.z); atomicMax(&wg_max_z, hi.z);
     }`;
-        const buildG2PCode = (half, sg, hist = false, baseSrc = g2p) => {
+        const g2pPos = posBlocks(g2p, 'g2p');
+        const buildG2PCode = (half, sg, hist = false, baseSrc = g2pPos) => {
             let src = baseSrc;
             if (!hist) {
                 src = src.replace(blockRe('G2P_HIST'), '');
@@ -515,7 +647,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             updateGridSlowPipeline,
             ducksPipeline,
         ] = await Promise.all([
-            sortPipes ? Promise.resolve(sortPipes) : compileSort(sortB6, 'sortB6'),
+            sortPipes ? Promise.resolve(sortPipes) : compileSort(posBlocks(sortB6, 'sort'), 'sortB6'),
             p2g1Pipes ? Promise.resolve(p2g1Pipes) : compileP2G1(p2g1Base, 'p2g_1'),
             p2g2Pipes ? Promise.resolve(p2g2Pipes) : compileP2G2(buildP2G2Code(false), 'p2g_2'),
             g2pPipes ? Promise.resolve(g2pPipes) : compileG2P(buildG2PCode(false, false), 'g2p'),
@@ -616,8 +748,8 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
 
         // Position-only ping-pong + single shared unified 16B vel+C buffer
         this.posScratchBuffer = this.device.createBuffer({
-            label: 'pos ping-pong',
-            size: 16 * this.particleCapacity,
+            label: `pos ping-pong (${this.posStride}B)`,
+            size: this.posStride * this.particleCapacity,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.posBufs = [this.posBuffer, this.posScratchBuffer];
@@ -760,6 +892,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 { binding: 2, resource: { buffer: this.posBufs[idx ^ 1] } },
                 { binding: 4, resource: { buffer: this.b6CountsBuffer } },
                 { binding: 9, resource: { buffer: this.sortParamsBuffer } },
+                ...(this.packedPositions ? [{ binding: 13, resource: { buffer: this.cellVelF16Buffer } }] : []),
             ],
         }));
         if (this.recycleFixupPipeline) {
@@ -820,7 +953,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.p2g1Sub0BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub0Pipeline, idx));
         this.p2g1Sub1BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub1Pipeline, idx));
 
-        const makeP2G2BG = (pipeline, idx) => this.device.createBindGroup({
+        const makeP2G2BG = (pipeline, idx, withPid) => this.device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.posBufs[idx] } },
@@ -831,10 +964,11 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 { binding: 6, resource: { buffer: this.simUniformsBuffer } },
                 { binding: 8, resource: { buffer: this.groupPermBuffer } },
                 { binding: 9, resource: { buffer: this.b6IndirectBuffer } },
+                ...(withPid ? [{ binding: 7, resource: { buffer: this.cellVelF16Buffer } }] : []),
             ],
         });
-        this.p2g2Sub0BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub0Pipeline, idx));
-        this.p2g2Sub1BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub1Pipeline, idx));
+        this.p2g2Sub0BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub0Pipeline, idx, this.packedPositions));
+        this.p2g2Sub1BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub1Pipeline, idx, false));
 
         this._rebuildDuckBoundGroups();
     }
@@ -933,13 +1067,13 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
 
         const newMaxActiveBins = this.numB6 + Math.ceil(aligned / this.maxChunkParticles) + 1024;
         const newPosBuffer = this.device.createBuffer({
-            label: `position + speed buffer (${aligned})`,
-            size: 16 * aligned,
+            label: `position + speed buffer (${this.posStride}B, ${aligned})`,
+            size: this.posStride * aligned,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         const newPosScratchBuffer = this.device.createBuffer({
-            label: `pos ping-pong (${aligned})`,
-            size: 16 * aligned,
+            label: `pos ping-pong (${this.posStride}B, ${aligned})`,
+            size: this.posStride * aligned,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         const newVelCmatBuffer = this.device.createBuffer({
@@ -977,7 +1111,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         if (upgradeBricks) {
             oldBuffers.push(this.cellMassBuffer, this.cellVelBuffer, this.cellVelF16Buffer);
             this.brickPoolCap = nextBrickCap;
-            this._updateBrickByteSizes();
+            this._updateBrickByteSizes(aligned);
             newCellMassBuffer = this.device.createBuffer({
                 label: `sparse brick mass buffer (${this.brickPoolCap} cap)`,
                 size: this.brickMassBytes,
@@ -993,13 +1127,23 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 size: this.brickVelF16Bytes,
                 usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
             });
+        } else if (this.packedPositions) {
+            // SortPidScratch.pid lives in the f16 payload: grow it alone (allocBricks rewrites the map every substep)
+            this._updateBrickByteSizes(aligned);
+            if (this.brickVelF16Bytes > this.cellVelF16Buffer.size) {
+                oldBuffers.push(this.cellVelF16Buffer);
+                newCellVelF16Buffer = this.device.createBuffer({
+                    label: `sparse brick vel f16 buffer (${this.brickPoolCap} cap)`,
+                    size: this.brickVelF16Bytes,
+                    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                });
+            }
         }
 
         const enc = this.device.createCommandEncoder();
         if (this.numParticles > 0) {
-            const pBytes = this.numParticles * 16;
-            enc.copyBufferToBuffer(oldActivePos, 0, newPosBuffer, 0, pBytes);
-            enc.copyBufferToBuffer(oldVelCmat, 0, newVelCmatBuffer, 0, pBytes);
+            enc.copyBufferToBuffer(oldActivePos, 0, newPosBuffer, 0, this.numParticles * this.posStride);
+            enc.copyBufferToBuffer(oldVelCmat, 0, newVelCmatBuffer, 0, this.numParticles * 16);
         }
         if (oldMaxActiveBins > 0) {
             enc.copyBufferToBuffer(oldActiveBins, 0, newActiveBinsBuffer, 0, oldMaxActiveBins * 16);
@@ -1249,7 +1393,10 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         }
 
         const singleFlag = singleSubstep ? 1 : 0;
-        if (this.numParticles !== this.lastUploadedParticles || simDt !== this.lastUploadedDt || singleFlag !== this.lastUploadedSingle) {
+        if (this.packedPositions) {
+            this.simUniformsUints[3] = this.frameCounter >>> 0;
+        }
+        if (this.packedPositions || this.numParticles !== this.lastUploadedParticles || simDt !== this.lastUploadedDt || singleFlag !== this.lastUploadedSingle) {
             this.simUniformsFloats[4] = simDt;
             this.simUniformsUints[6] = this.numParticles;
             this.simUniformsUints[7] = singleFlag;

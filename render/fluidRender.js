@@ -7,7 +7,7 @@
 // 4. Fluid Mode: Optional BG+Ducks pass (skipped when 0 ducks) -> 5 B/px Fluid Depth+Speed pass (r8 + depth32f) ->
 //                GPU-Driven strided Thickness w/ quarter-res Early-Z -> Tiled Compute Narrow-Range Filter -> f16/f32 Water Composite
 
-import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216a';
+import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216b';
 
 export class FluidRenderer {
     constructor(
@@ -51,6 +51,7 @@ export class FluidRenderer {
         this.thickStaticDepthValid = false;
         this.fastSmooth = false;
         this.depthCopy = !!opts?.depthCopy;
+        this.packedPositions = opts?.packedPositions !== false;
         this.usingPrepareSubgroups = false;
         this.usingSphereF16 = false;
         this.usingCompositeF16 = false;
@@ -63,7 +64,8 @@ export class FluidRenderer {
         this.maxActiveBins = bins.maxActiveBins;
         this.groupPermBuffer = bins.groupPermBuffer || null;
         this.ownsRectBuffer = false;
-        this.particleCapacity = Math.floor(posBufs[0].size / 16);
+        const posStride = this.packedPositions ? 8 : 16;
+        this.particleCapacity = bins.particleCapacity || opts?.particleCapacity || Math.floor(posBufs[0].size / posStride);
         // Bin bounds are trusted only after a live sim frame wrote them for the current particle set
         this.binsValid = false;
     }
@@ -73,7 +75,7 @@ export class FluidRenderer {
     }
 
     async initialize() {
-        const v = '20261216a';
+        const v = '20261216b';
         const [sceneSdf, sceneWgsl, duckWgsl, sphere, spherePrepare, hiZBuild, ssfrWgsl, ssfrSmoothWgsl, binCull] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/scene.wgsl?v=${v}`).then(r => r.text()),
@@ -86,11 +88,33 @@ export class FluidRenderer {
             fetch(`render/binCull.wgsl?v=${v}`).then(r => r.text()),
         ]);
 
+        const blockRe = (name) => new RegExp(`/\\*${name}\\*/[\\s\\S]*?/\\*END_${name}\\*/`);
+        const sphereCode = this.packedPositions ? sphere : sphere
+            .replace(blockRe('PACKED_PARTICLES_DECL'), '@group(0) @binding(0) var<storage, read> particles: array<vec4f>;')
+            .replace(blockRe('PACKED_UNPACK_FNS'), '')
+            .replace(blockRe('PACKED_MARK_POS'), 'let p_sim = particles[pid].xyz;')
+            .replace(blockRe('PACKED_VS_IN'), '@location(0) view_position: vec3f,')
+            .replace(blockRe('PACKED_VS_POS'), '');
+        const spherePrepareCode = this.packedPositions ? spherePrepare : spherePrepare
+            .replace(blockRe('PACKED_VIS_STRUCT'), 'struct VisibleInstance {\n    view_position: vec3f,\n    packed_color_rim: u32,\n}')
+            .replace(blockRe('PACKED_PARTICLES_DECL'), '@group(0) @binding(0) var<storage, read> particles: array<vec4f>;')
+            .replace(blockRe('PACKED_UNPACK_FNS'), '')
+            .replace(blockRe('PACKED_PREP_VARS'), 'var view_pos = vec3f(0.0);\n    var speed = 0.0;')
+            .replace(blockRe('PACKED_PREP_LOAD'), 'let ps = particles[pid];\n            let pos_sim = ps.xyz;\n            speed = ps.w;\n            let real_position = pos_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);\n            view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;')
+            .replace(blockRe('PACKED_PREP_PACK'), 'if (is_fluid) {\n            let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));\n            emit_packed = rect | (spd8 << 24u);\n        } else {\n            let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));\n            emit_packed = pack4x8unorm(vec4f(color, speed * 0.35));\n        }')
+            .replace(blockRe('PACKED_PREP_EMIT'), 'visible[slot] = VisibleInstance(view_pos, emit_packed);');
+        const ssfrCode = this.packedPositions ? ssfrWgsl : ssfrWgsl
+            .replace(blockRe('PACKED_SSFR_DECLS'), '')
+            .replace(blockRe('PACKED_VS_DEPTH_IN'), '@location(0) view_position: vec3f,')
+            .replace(blockRe('PACKED_VS_DEPTH_POS'), '')
+            .replace(blockRe('PACKED_VS_THICK_IN'), '@location(0) view_position: vec3f,')
+            .replace(blockRe('PACKED_VS_THICK_POS'), '');
+
         const sceneModule = this.device.createShaderModule({ label: 'scene', code: sceneSdf + '\n' + sceneWgsl });
         const duckModule = this.device.createShaderModule({ label: 'duck', code: duckWgsl });
-        const sphereModule = this.device.createShaderModule({ label: 'sphere', code: sphere });
+        const sphereModule = this.device.createShaderModule({ label: 'sphere', code: sphereCode });
         const hiZBuildModule = this.device.createShaderModule({ label: 'hiZBuild', code: hiZBuild });
-        const ssfrModule = this.device.createShaderModule({ label: 'ssfr', code: ssfrWgsl });
+        const ssfrModule = this.device.createShaderModule({ label: 'ssfr', code: ssfrCode });
         const ssfrSmoothModule = this.device.createShaderModule({ label: 'ssfrSmooth', code: ssfrSmoothWgsl });
         const binCullModule = this.device.createShaderModule({ label: 'binCull', code: binCull });
 
@@ -201,8 +225,13 @@ export class FluidRenderer {
                 { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
             ],
         });
-        const sphereLayout = this.device.createBindGroupLayout({
-            entries: [{ binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+        this.sphereLayout = this.device.createBindGroupLayout({
+            entries: this.packedPositions ? [
+                { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+                { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+            ] : [
+                { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+            ],
         });
 
         // --- Photorealistic SSFR Fluid Mode Layouts ---
@@ -219,10 +248,12 @@ export class FluidRenderer {
             addressModeV: 'repeat',
         });
 
-        this.ssfrUniformLayout = this.device.createBindGroupLayout({
-            entries: [
+        this.ssfrSplatLayout = this.device.createBindGroupLayout({
+            entries: this.packedPositions ? [
                 { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-                { binding: 9, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+                { binding: 13, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+            ] : [
+                { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
             ],
         });
         this.staticDownsampleLayout = this.device.createBindGroupLayout({
@@ -249,7 +280,7 @@ export class FluidRenderer {
 
         const blitPipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [blitLayout] });
         const duckPipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [duckLayout] });
-        const ssfrUniformPipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.ssfrUniformLayout] });
+        const ssfrSplatPipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.ssfrSplatLayout] });
         const ssfrCompositePipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.ssfrCompositeLayout] });
 
         const boxConstants = {
@@ -295,6 +326,25 @@ export class FluidRenderer {
         let prepareFluidPipe = null;
         let prepareParticlesPipe = null;
         if (this.gpuCaps.subgroups) {
+            const sgPackCode = this.packedPositions ? `
+        if (is_fluid) {
+            let spd8 = min(speed9, 255u);
+            emit_packed = rect | (spd8 << 24u);
+        } else {
+            let speed = f32(speed9) * (1.0 / 89.25);
+            let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
+            emit_packed = pack4x8unorm(vec4f(color, speed * 0.35));
+        }` : `
+        if (is_fluid) {
+            let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));
+            emit_packed = rect | (spd8 << 24u);
+        } else {
+            let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
+            emit_packed = pack4x8unorm(vec4f(color, speed * 0.35));
+        }`;
+            const sgEmitCode = this.packedPositions
+                ? 'visible[slot] = VisibleInstance(emit_pid, emit_packed);'
+                : 'visible[slot] = VisibleInstance(view_pos, emit_packed);';
             const sgBody = `
     let flag = select(0u, 1u, is_visible);
     let sg_rank = subgroupExclusiveAdd(flag);
@@ -303,28 +353,20 @@ export class FluidRenderer {
     if (subgroupElect() && sg_cnt > 0u) {
         sg_base = atomicAdd(&draw_args[1], sg_cnt);
     }
-    var packed = 0u;
-    if (is_visible) {
-        if (is_fluid) {
-            let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));
-            packed = rect | (spd8 << 24u);
-        } else {
-            let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
-            packed = pack4x8unorm(vec4f(color, speed * 0.35));
-        }
+    if (is_visible) {${sgPackCode}
     }
     let base = subgroupBroadcastFirst(sg_base);
     if (is_visible) {
         let slot = base + sg_rank;
-        visible[slot] = VisibleInstance(view_pos, packed);
+        ${sgEmitCode}
         if (!is_fluid) {
             rects[slot] = rect;
         }
     }`;
-            const sgCode = 'enable subgroups;\n' + spherePrepare
-                .replace(/\/\*WG_DECLS\*\/[\s\S]*?\/\*END_WG_DECLS\*\//, '')
-                .replace(/\/\*PREP_BUILTIN\*\/[\s\S]*?\/\*END_PREP_BUILTIN\*\//, '')
-                .replace(/\/\*COMPACT_BODY\*\/[\s\S]*?\/\*END_COMPACT_BODY\*\//, sgBody);
+            const sgCode = 'enable subgroups;\n' + spherePrepareCode
+                .replace(blockRe('WG_DECLS'), '')
+                .replace(blockRe('PREP_BUILTIN'), '')
+                .replace(blockRe('COMPACT_BODY'), sgBody);
             this.device.pushErrorScope('validation');
             try {
                 const mod = this.device.createShaderModule({ label: 'spherePrepare_sg', code: sgCode });
@@ -354,8 +396,22 @@ export class FluidRenderer {
             }
         }
 
-        // Particle Mode splats: 16B VisibleInstance (slot 0) + parallel 4B open-tile quad rect (slot 1)
-        const splatVertexBuffers = [
+        // Particle Mode splats: 8B (packed) or 16B (legacy) VisibleInstance (slot 0) + parallel 4B open-tile quad rect (slot 1)
+        const splatVertexBuffers = this.packedPositions ? [
+            {
+                arrayStride: 8,
+                stepMode: 'instance',
+                attributes: [
+                    { shaderLocation: 0, offset: 0, format: 'uint32' },
+                    { shaderLocation: 1, offset: 4, format: 'unorm8x4' },
+                ],
+            },
+            {
+                arrayStride: 4,
+                stepMode: 'instance',
+                attributes: [{ shaderLocation: 2, offset: 0, format: 'unorm8x4' }],
+            },
+        ] : [
             {
                 arrayStride: 16,
                 stepMode: 'instance',
@@ -370,8 +426,17 @@ export class FluidRenderer {
                 attributes: [{ shaderLocation: 2, offset: 0, format: 'unorm8x4' }],
             },
         ];
-        // Fluid Mode splats: single 16B VisibleInstance stream (24-bit rect + 8-bit speed packed in uint32)
-        const fluidDepthVertexBuffers = [
+        // Fluid Mode splats: single 8B (packed) or 16B (legacy) VisibleInstance stream (24-bit rect + 8-bit speed packed in uint32)
+        const fluidDepthVertexBuffers = this.packedPositions ? [
+            {
+                arrayStride: 8,
+                stepMode: 'instance',
+                attributes: [
+                    { shaderLocation: 0, offset: 0, format: 'uint32' },
+                    { shaderLocation: 1, offset: 4, format: 'uint32' },
+                ],
+            },
+        ] : [
             {
                 arrayStride: 16,
                 stepMode: 'instance',
@@ -385,13 +450,12 @@ export class FluidRenderer {
         // Optional feature-gated f16 sphere & SSFR composite pipelines
         let spherePipe = null;
         let compositePipe = null;
-        const spherePipeLayout = this.device.createPipelineLayout({ bindGroupLayouts: [sphereLayout] });
+        const spherePipeLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.sphereLayout] });
         if (this.gpuCaps.f16) {
-            const f16BlockRe = (name) => new RegExp(`/\\*${name}\\*/[\\s\\S]*?/\\*END_${name}\\*/`);
-            const f16SphereCode = 'enable f16;\n' + sphere
-                .replace(f16BlockRe('F16_COLOR_T'), 'vec4h')
-                .replace(f16BlockRe('F16_COLOR_OUT'), 'vec4h(vec3h(color_rim.rgb * uniforms.fluid_params.x), f16(color_rim.a * uniforms.fluid_params.y * rim_fade))')
-                .replace(f16BlockRe('F16_FS_SHADE'), `let ca = f16(uniforms.fluid_params.z);
+            const f16SphereCode = 'enable f16;\n' + sphereCode
+                .replace(blockRe('F16_COLOR_T'), 'vec4h')
+                .replace(blockRe('F16_COLOR_OUT'), 'vec4h(vec3h(color_rim.rgb * uniforms.fluid_params.x), f16(color_rim.a * uniforms.fluid_params.y * rim_fade))')
+                .replace(blockRe('F16_FS_SHADE'), `let ca = f16(uniforms.fluid_params.z);
     let sa = f16(uniforms.fluid_params.w);
     let l1s = vec3h(LIGHT1_SCALED);
     let l2s = vec3h(LIGHT2_SCALED);
@@ -437,8 +501,8 @@ export class FluidRenderer {
                 console.warn('sphere f16 fallback:', e);
             }
 
-            const f16SsfrCode = 'enable f16;\n' + ssfrWgsl.replace(
-                f16BlockRe('COMP_F16_ALIAS'),
+            const f16SsfrCode = 'enable f16;\n' + ssfrCode.replace(
+                blockRe('COMP_F16_ALIAS'),
                 'alias cf = f16;\nalias c3 = vec3h;',
             );
             this.device.pushErrorScope('validation');
@@ -468,16 +532,17 @@ export class FluidRenderer {
             }
         }
 
-        const prepareModule = (prepareFluidPipe && prepareParticlesPipe) ? null : this.device.createShaderModule({ label: 'spherePrepare', code: spherePrepare });
+        const prepareModule = (prepareFluidPipe && prepareParticlesPipe) ? null : this.device.createShaderModule({ label: 'spherePrepare', code: spherePrepareCode });
 
         const isHighCapacity = this.particleCapacity >= 6000000;
-        const thickStrideBytes = isHighCapacity ? 64 : 32;
+        const visStrideBytes = this.packedPositions ? 8 : 16;
+        const thickStrideBytes = visStrideBytes * (isHighCapacity ? 4 : 2);
         const thickStrideShift = isHighCapacity ? 2 : 1;
         const thickStrideMult = isHighCapacity ? 2.0 : 1.0;
 
         this._hiZBuildModule = hiZBuildModule;
         this._ssfrModule = ssfrModule;
-        this._ssfrUniformPipelineLayout = ssfrUniformPipelineLayout;
+        this._ssfrSplatPipelineLayout = ssfrSplatPipelineLayout;
         this._isHighCapacity = isHighCapacity;
 
         [
@@ -609,7 +674,7 @@ export class FluidRenderer {
             }),
             this.device.createRenderPipelineAsync({
                 label: 'ssfr fluid depth+speed pipeline',
-                layout: ssfrUniformPipelineLayout,
+                layout: ssfrSplatPipelineLayout,
                 vertex: {
                     module: ssfrModule,
                     entryPoint: 'vs_depth',
@@ -637,7 +702,7 @@ export class FluidRenderer {
             }),
             this.device.createRenderPipelineAsync({
                 label: 'ssfr half-res additive thickness pipeline',
-                layout: ssfrUniformPipelineLayout,
+                layout: ssfrSplatPipelineLayout,
                 vertex: {
                     module: ssfrModule,
                     entryPoint: 'vs_thick',
@@ -646,7 +711,7 @@ export class FluidRenderer {
                         arrayStride: thickStrideBytes,
                         stepMode: 'instance',
                         attributes: [
-                            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                            { shaderLocation: 0, offset: 0, format: this.packedPositions ? 'uint32' : 'float32x3' },
                         ],
                     }],
                 },
@@ -769,17 +834,7 @@ export class FluidRenderer {
         });
         this.blitLayout = blitLayout;
         this.duckLayout = duckLayout;
-        this.sphereBindGroup = this.device.createBindGroup({
-            layout: sphereLayout,
-            entries: [{ binding: 1, resource: { buffer: this.renderUniformBuffer } }],
-        });
-        this.ssfrUniformBindGroup = this.device.createBindGroup({
-            layout: this.ssfrUniformLayout,
-            entries: [
-                { binding: 0, resource: { buffer: this.renderUniformBuffer } },
-                { binding: 9, resource: { buffer: this.camWaterBuffer } },
-            ],
-        });
+        this._rebuildParticleRenderBindGroups();
 
         // Hoisted reusable pass descriptors (zero per-frame JS allocations)
         this._cachePassDesc = {
@@ -847,6 +902,37 @@ export class FluidRenderer {
         this._rebuildDuckBindGroup();
     }
 
+    _rebuildParticleRenderBindGroups() {
+        if (!this.sphereLayout || !this.ssfrSplatLayout) return;
+        if (this.packedPositions) {
+            this.sphereBindGroups = [0, 1].map((idx) => this.device.createBindGroup({
+                layout: this.sphereLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.posBufs[idx] } },
+                    { binding: 1, resource: { buffer: this.renderUniformBuffer } },
+                ],
+            }));
+            this.ssfrSplatBindGroups = [0, 1].map((idx) => this.device.createBindGroup({
+                layout: this.ssfrSplatLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.renderUniformBuffer } },
+                    { binding: 13, resource: { buffer: this.posBufs[idx] } },
+                ],
+            }));
+        } else {
+            const sphereBG = this.device.createBindGroup({
+                layout: this.sphereLayout,
+                entries: [{ binding: 1, resource: { buffer: this.renderUniformBuffer } }],
+            });
+            this.sphereBindGroups = [sphereBG, sphereBG];
+            const ssfrSplatBG = this.device.createBindGroup({
+                layout: this.ssfrSplatLayout,
+                entries: [{ binding: 0, resource: { buffer: this.renderUniformBuffer } }],
+            });
+            this.ssfrSplatBindGroups = [ssfrSplatBG, ssfrSplatBG];
+        }
+    }
+
     setParticleBuffers(posBufs, cellMassBuffer, bins, particleCapacity) {
         const oldSurviving = this.survivingBuffer;
         const oldRect = this.ownsRectBuffer ? this.rectBuffer : null;
@@ -858,7 +944,8 @@ export class FluidRenderer {
         this.b6IndirectBuffer = bins.b6IndirectBuffer;
         this.maxActiveBins = bins.maxActiveBins;
         this.groupPermBuffer = bins.groupPermBuffer || null;
-        this.particleCapacity = particleCapacity || Math.floor(posBufs[0].size / 16);
+        const posStride = this.packedPositions ? 8 : 16;
+        this.particleCapacity = particleCapacity || bins?.particleCapacity || Math.floor(posBufs[0].size / posStride);
 
         this.survivingBuffer = this.device.createBuffer({
             label: 'surviving bin sub-chunks buffer',
@@ -894,28 +981,33 @@ export class FluidRenderer {
                 { binding: 14, resource: { buffer: this.survArgsBuffer } },
             ],
         });
+        this._rebuildParticleRenderBindGroups();
         if (this.hiZPyramidBuffer) {
             this._rebuildHiZBindGroups();
         }
 
-        if (this.particleCapacity >= 6000000 && !this._isHighCapacity) {
+        const isHighCapacity = this.particleCapacity >= 6000000;
+        if (isHighCapacity !== this._isHighCapacity) {
+            const thickStrideShift = isHighCapacity ? 2 : 1;
+            const thickStrideMult = isHighCapacity ? 2.0 : 1.0;
+            const thickStrideBytes = posStride * (isHighCapacity ? 4 : 2);
             this.finalizeThickPipeline = this.device.createComputePipeline({
                 label: 'finalize thickness args pipeline',
                 layout: 'auto',
-                compute: { module: this._hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: 2 } },
+                compute: { module: this._hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: thickStrideShift } },
             });
             this.fluidThickPipeline = this.device.createRenderPipeline({
                 label: 'ssfr half-res additive thickness pipeline',
-                layout: this._ssfrUniformPipelineLayout,
+                layout: this._ssfrSplatPipelineLayout,
                 vertex: {
                     module: this._ssfrModule,
                     entryPoint: 'vs_thick',
-                    constants: { thick_stride_mult: 2.0 },
+                    constants: { thick_stride_mult: thickStrideMult },
                     buffers: [{
-                        arrayStride: 64,
+                        arrayStride: thickStrideBytes,
                         stepMode: 'instance',
                         attributes: [
-                            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                            { shaderLocation: 0, offset: 0, format: this.packedPositions ? 'uint32' : 'float32x3' },
                         ],
                     }],
                 },
@@ -941,7 +1033,7 @@ export class FluidRenderer {
                     { binding: 17, resource: { buffer: this.thickArgsBuffer } },
                 ],
             });
-            this._isHighCapacity = true;
+            this._isHighCapacity = isHighCapacity;
         }
 
         this.lastCullPosIdx = 0;
@@ -1539,7 +1631,7 @@ export class FluidRenderer {
                 profiler ? profiler.withRenderTimestamps(fluidDepthPassDesc, 'render_fluidDepth') : fluidDepthPassDesc
             );
             depthPass.setPipeline(this.fluidDepthPipeline);
-            depthPass.setBindGroup(0, this.ssfrUniformBindGroup);
+            depthPass.setBindGroup(0, this.ssfrSplatBindGroups[this.lastCullPosIdx]);
             depthPass.setVertexBuffer(0, visBuf);
             depthPass.drawIndirect(this.drawArgsBuffer, 0);
             depthPass.end();
@@ -1549,7 +1641,7 @@ export class FluidRenderer {
                 profiler ? profiler.withRenderTimestamps(this._fluidThickPassDesc, 'render_thick') : this._fluidThickPassDesc
             );
             thickPass.setPipeline(this.fluidThickPipeline);
-            thickPass.setBindGroup(0, this.ssfrUniformBindGroup);
+            thickPass.setBindGroup(0, this.ssfrSplatBindGroups[this.lastCullPosIdx]);
             thickPass.setVertexBuffer(0, visBuf);
             thickPass.drawIndirect(this.thickArgsBuffer, 0);
             thickPass.end();
@@ -1617,7 +1709,7 @@ export class FluidRenderer {
 
         if (numParticles > 0) {
             pass.setPipeline(this.spherePipeline);
-            pass.setBindGroup(0, this.sphereBindGroup);
+            pass.setBindGroup(0, this.sphereBindGroups[this.lastCullPosIdx]);
             pass.setVertexBuffer(0, this.posBufs[this.lastCullPosIdx ^ 1]);
             pass.setVertexBuffer(1, this.rectBuffer);
             pass.drawIndirect(this.drawArgsBuffer, 0);

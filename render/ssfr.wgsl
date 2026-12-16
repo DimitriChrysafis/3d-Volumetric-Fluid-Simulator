@@ -44,6 +44,25 @@ const BASE_FILL_DIR = vec3f(-0.62108785, 0.45078958, -0.64112294);
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 
+/*PACKED_SSFR_DECLS*/
+@group(0) @binding(13) var<storage, read> splat_particles: array<vec2<u32>>;
+
+fn unpackQ(p: vec2<u32>) -> vec3<u32> {
+    return vec3<u32>(
+        p.x & 0x3FFFFu,
+        (p.x >> 18u) | ((p.y & 15u) << 14u),
+        (p.y >> 4u) & 0x7FFFFu
+    );
+}
+fn unpackPos(p: vec2<u32>) -> vec3f {
+    return vec3f(unpackQ(p)) * (1.0 / 1024.0);
+}
+fn load_view_position(pid: u32) -> vec3f {
+    let world = unpackPos(splat_particles[pid]) + vec3f(0.0, 0.0, uniforms.render_z_offset);
+    return (uniforms.view_matrix * vec4f(world, 1.0)).xyz;
+}
+/*END_PACKED_SSFR_DECLS*/
+
 fn fluid_splat_radius() -> f32 {
     return select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
 }
@@ -75,9 +94,10 @@ struct DepthFsOut {
 @vertex
 fn vs_depth(
     @builtin(vertex_index) vertex_index: u32,
-    @location(0) view_position: vec3f,
+    /*PACKED_VS_DEPTH_IN*/@location(0) pid: u32,/*END_PACKED_VS_DEPTH_IN*/
     @location(1) packed_rect_spd: u32,
 ) -> DepthVsOut {
+    /*PACKED_VS_DEPTH_POS*/let view_position = load_view_position(pid);/*END_PACKED_VS_DEPTH_POS*/
     if (!(view_position.z < -0.5)) {
         return DepthVsOut(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(2.0, 2.0), 0.0, 0.0);
     }
@@ -172,8 +192,9 @@ struct ThickVsOut {
 @vertex
 fn vs_thick(
     @builtin(vertex_index) vertex_index: u32,
-    @location(0) view_position: vec3f,
+    /*PACKED_VS_THICK_IN*/@location(0) pid: u32,/*END_PACKED_VS_THICK_IN*/
 ) -> ThickVsOut {
+    /*PACKED_VS_THICK_POS*/let view_position = load_view_position(pid);/*END_PACKED_VS_THICK_POS*/
     if (!(view_position.z < -0.5)) {
         return ThickVsOut(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(2.0, 2.0), 0.0);
     }

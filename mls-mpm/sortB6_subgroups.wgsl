@@ -1,7 +1,7 @@
 enable subgroups;
 requires subgroup_id;
 
-// Subgroup-accelerated B6 spatial sort for Split 32B particles (16B pos + 16B unified vel+C vec4<u32>):
+// Subgroup-accelerated B6 spatial sort for split particles (8B 18/18/19/9 packed pos or 16B vec4f pos + 16B unified vel+C vec4<u32>):
 // - Emits packed active_bins vec4<u32>(bin_id, start, end, packed_origin) eliminating div/mods in P2G/G2P
 // - Zero-barrier, zero-SMEM portable Wave4..Wave128 3-peel subgroup emit_histogram, histogram, scatter, and recycle_fixup
 
@@ -34,8 +34,36 @@ override max_x: i32 = 227;
 override max_y: i32 = 245;
 override max_z: i32 = 317;
 
-@group(0) @binding(0) var<storage, read> pos_in: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> pos_out: array<vec4f>;
+/*POS_PACK_FNS*//*END_POS_PACK_FNS*/
+
+/*POS_FNS*/
+alias PosRaw = vec2<u32>;
+fn rawBinId(raw: PosRaw) -> u32 {
+    let c = min(unpackQ(raw) >> vec3<u32>(10u), vec3<u32>(u32(max_x), u32(max_y), u32(max_z)));
+    let b = (c * 10923u) >> vec3<u32>(16u);
+    return (b.x * b6_y + b.y) * b6_z + b.z;
+}
+fn loadOutPos(p: u32) -> vec3f { return unpackPos(pos_out[p]); }
+fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) -> vec3f {
+    let q = quantizePos(pos, idx, emit_params.frame_seed ^ 0x51a7c3d1u);
+    pos_out[idx] = packQ(q, encodeSpeed9(v_len));
+    return vec3f(q) * (1.0 / 1024.0);
+}
+fn scatterWrite(dst: u32, pid: u32, raw: PosRaw) {
+    pos_out[dst] = raw;
+    sort_pid.pid[dst] = pid;
+}
+/*END_POS_FNS*/
+
+/*POS_DECL*/
+struct SortPidScratch {
+    map: array<u32, 35964>,
+    pid: array<u32>,
+}
+@group(0) @binding(0) var<storage, read> pos_in: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read_write> pos_out: array<vec2<u32>>;
+@group(0) @binding(13) var<storage, read_write> sort_pid: SortPidScratch;
+/*END_POS_DECL*/
 @group(0) @binding(3) var<storage, read_write> vel_cmat_out: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> group_sums: array<vec4<u32>>;
@@ -73,9 +101,9 @@ fn writeRiverParticleFused(idx: u32, r: vec3f) -> vec3f {
     let vz = (1.18 + s * 0.35) * c_prof;
     let vy = -0.06;
     let v_len = sqrt(vy * vy + vz * vz);
-    pos_out[idx] = vec4f(x, wy, wz, v_len);
+    let qpos = storeEmitPos(idx, vec3f(x, wy, wz), v_len);
     vel_cmat_out[idx] = vec4<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
-    return vec3f(x, wy, wz);
+    return qpos;
 }
 
 fn writeCannonParticleFused(idx: u32, r: vec3f) -> vec3f {
@@ -94,9 +122,9 @@ fn writeCannonParticleFused(idx: u32, r: vec3f) -> vec3f {
     let vy = v_qy * c - v_qz * s;
     let vz = v_qy * s + v_qz * c;
     let v_len = sqrt(vx * vx + vy * vy + vz * vz);
-    pos_out[idx] = vec4f(x, wy, wz, v_len);
+    let qpos = storeEmitPos(idx, vec3f(x, wy, wz), v_len);
     vel_cmat_out[idx] = vec4<u32>(pack2x16float(vec2f(vx, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
-    return vec3f(x, wy, wz);
+    return qpos;
 }
 
 fn binIdOf(pos: vec3f) -> u32 {
@@ -140,7 +168,7 @@ fn emit_histogram(
                 pos = writeRiverParticleFused(pid, rand3(seed));
             }
         } else {
-            pos = pos_out[pid].xyz;
+            pos = loadOutPos(pid);
             if (emit_params.max_recycle > 0u && block_eligible) {
                 let dy = pos.y - FLUME_MID_Y;
                 let dz = pos.z - FLUME_MID_Z;
@@ -218,7 +246,7 @@ fn histogram(
     let in_range = pid < params.particle_count;
     var my_bin = 0xFFFFFFFFu;
     if (in_range) {
-        my_bin = binIdOf(pos_in[pid].xyz);
+        my_bin = rawBinId(pos_in[pid]);
     }
 
     let is_first = subgroupElect();
@@ -428,11 +456,11 @@ fn scatter(
 ) {
     let pid = id.x + (wg.y << 22u);
     let in_range = pid < params.particle_count;
-    var pv = vec4f(0.0);
+    var pv = PosRaw();
     var my_bin = 0xFFFFFFFFu;
     if (in_range) {
         pv = pos_in[pid];
-        my_bin = binIdOf(pv.xyz);
+        my_bin = rawBinId(pv);
     }
 
     let is_first = subgroupElect();
@@ -481,7 +509,7 @@ fn scatter(
     }
 
     if (in_range) {
-        pos_out[dst] = vec4f(pv.xyz, f32(pid));
+        scatterWrite(dst, pid, pv);
     }
 }
 
@@ -530,7 +558,7 @@ fn recycle_fixup(
         var want_recycle = false;
 
         if (in_range && emit_params.max_recycle > 0u && block_eligible) {
-            old_pos = pos_out[pid].xyz;
+            old_pos = loadOutPos(pid);
             let dy = old_pos.y - FLUME_MID_Y;
             let dz = old_pos.z - FLUME_MID_Z;
             let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
