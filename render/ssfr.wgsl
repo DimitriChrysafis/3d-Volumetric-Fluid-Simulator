@@ -3,8 +3,10 @@
 //   1. Merged 4-MRT BG + Fluid Depth/Speed pass (bgColor + bgDepthColor r32f + fluidDepthA r32f + fluidSpeedA r8)
 //      sharing TRANSIENT depth32float -> hardware depth test replaces fs_depth BG textureLoad (0.0 LSB exact!)
 //   2. Half-res additive thickness (stride-32/64 + GPU drawIndirect args + static Early-Z depth)
-//   3. 4-pass specialized narrow-range filter (H2 -> V2 -> depth-only H1 -> depth-only V1)
-//   4. Physically-based water composite: above-water PBR + deferred bg load + underwater Beer-Lambert/caustics/Snell's Window
+//   3. Single-pass tiled compute narrow-range filter in ssfrSmooth.wgsl (classify -> H2 -> V2 -> fused H1+V1)
+//   4. Physically-based water composite (optional f16 color path): above-water PBR + underwater Beer-Lambert/caustics/Snell's Window
+
+/*COMP_F16_ALIAS*/alias cf = f32; alias c3 = vec3f;/*END_COMP_F16_ALIAS*/
 
 struct RenderUniforms {
     texel_size: vec2f,
@@ -36,9 +38,6 @@ const FULLSCREEN_VERTS = array<vec2f, 3>(
     vec2f( 3.0, -1.0),
     vec2f(-1.0,  3.0),
 );
-
-const WS_COARSE = array<f32, 4>(0.91694903, 0.71047763, 0.47928856, 0.29820525);
-const WS_FINE   = array<f32, 3>(0.85746492, 0.55315741, 0.29820525);
 
 const BASE_SUN_DIR  = vec3f( 0.45288502, 0.78500070,  0.42269269);
 const BASE_FILL_DIR = vec3f(-0.62108785, 0.45078958, -0.64112294);
@@ -73,27 +72,30 @@ struct DepthFsOut {
     @builtin(frag_depth) frag_depth: f32,
 }
 
-// rect (unorm8x4 x0, x1, y0, y1) clips the quad to the open Hi-Z tiles found by prepare (0xFF00FF00 = full quad)
+// packed_rect_spd packs 4x6-bit open-tile quad rect (x0, x1, y0, y1) in bits 0..23 and 8-bit speed_norm in bits 24..31
 @vertex
 fn vs_depth(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) view_position: vec3f,
-    @location(1) color_rim: vec4f,
-    @location(2) rect: vec4f,
+    @location(1) packed_rect_spd: u32,
 ) -> DepthVsOut {
     if (!(view_position.z < -0.5)) {
         return DepthVsOut(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(2.0, 2.0), 0.0, 0.0);
     }
     let k = QUAD_CORNERS[vertex_index];
-    let b = rect * 2.0 - 1.0;
-    let c = vec2f(select(b.x, b.y, k.x > 0.0), select(b.z, b.w, k.y > 0.0));
+    let bx0 = f32(packed_rect_spd & 63u) * (2.0 / 63.0) - 1.0;
+    let bx1 = f32((packed_rect_spd >> 6u) & 63u) * (2.0 / 63.0) - 1.0;
+    let by0 = f32((packed_rect_spd >> 12u) & 63u) * (2.0 / 63.0) - 1.0;
+    let by1 = f32((packed_rect_spd >> 18u) & 63u) * (2.0 / 63.0) - 1.0;
+    let speed_norm = f32(packed_rect_spd >> 24u) * (1.0 / 255.0);
+    let c = vec2f(select(bx0, bx1, k.x > 0.0), select(by0, by1, k.y > 0.0));
     let r = fluid_splat_radius();
     let p = uniforms.projection_matrix;
     let vx = view_position.x + c.x * r;
     let vy = view_position.y + c.y * r;
     let vz = view_position.z;
     let out_pos = vec4f(p[0][0] * vx, p[1][1] * vy, p[2][2] * vz + p[3][2], -vz);
-    return DepthVsOut(out_pos, c, vz, color_rim.a);
+    return DepthVsOut(out_pos, c, vz, speed_norm);
 }
 
 @fragment
@@ -198,135 +200,7 @@ fn fs_thick(input: ThickVsOut) -> @location(0) vec4f {
 }
 
 // =========================================================================
-// 3. SPECIALIZED 4-PASS NARROW-RANGE FILTER (r32f + r8)
-// =========================================================================
-
-@group(0) @binding(1) var smooth_depth_tex: texture_2d<f32>;
-@group(0) @binding(2) var smooth_speed_tex: texture_2d<f32>;
-
-struct SmoothFsOut {
-    @location(0) depth_out: vec4f,
-    @location(1) speed_out: vec4f,
-}
-
-fn fast_gauss(x: f32) -> f32 {
-    return 1.0 / (1.0 + x + 0.5 * x * x);
-}
-
-fn narrow_coarse(pix: vec2i, dir: vec2i) -> SmoothFsOut {
-    let d0 = textureLoad(smooth_depth_tex, pix, 0).r;
-    if (d0 > 9e4) {
-        return SmoothFsOut(vec4f(1e5, 0.0, 0.0, 0.0), vec4f(0.0));
-    }
-    let s0 = textureLoad(smooth_speed_tex, pix, 0).r;
-    let max_p = vec2i(textureDimensions(smooth_depth_tex)) - vec2i(1);
-    let r_world = fluid_splat_radius();
-    let px_r = clamp(
-        uniforms.projection_matrix[1][1] * r_world / (d0 * uniforms.texel_size.y * 2.0),
-        1.0,
-        18.0,
-    );
-    let stride = clamp(i32(round(px_r * 0.45)), 1, 5);
-    let thr = r_world * 2.70;
-    let sigma_r = r_world * 1.32;
-    let inv_2sr2 = 0.5 / (sigma_r * sigma_r);
-    let step = dir * stride;
-
-    var sum_d = d0;
-    var sum_s = s0;
-    var sum_w = 1.0;
-
-    for (var i = 1; i <= 4; i++) {
-        let off = step * i;
-        let ws = WS_COARSE[i - 1];
-
-        let qp = clamp(pix + off, vec2i(0), max_p);
-        let dp_v = textureLoad(smooth_depth_tex, qp, 0).r;
-        let dp = dp_v - d0;
-        if (abs(dp) < thr) {
-            let w = ws * fast_gauss(dp * dp * inv_2sr2);
-            sum_d += dp_v * w;
-            sum_s += textureLoad(smooth_speed_tex, qp, 0).r * w;
-            sum_w += w;
-        }
-
-        let qn = clamp(pix - off, vec2i(0), max_p);
-        let dn_v = textureLoad(smooth_depth_tex, qn, 0).r;
-        let dn = dn_v - d0;
-        if (abs(dn) < thr) {
-            let w = ws * fast_gauss(dn * dn * inv_2sr2);
-            sum_d += dn_v * w;
-            sum_s += textureLoad(smooth_speed_tex, qn, 0).r * w;
-            sum_w += w;
-        }
-    }
-
-    let inv_w = 1.0 / sum_w;
-    return SmoothFsOut(vec4f(sum_d * inv_w, 0.0, 0.0, 0.0), vec4f(sum_s * inv_w, 0.0, 0.0, 0.0));
-}
-
-fn narrow_fine(pix: vec2i, dir: vec2i) -> vec4f {
-    let d0 = textureLoad(smooth_depth_tex, pix, 0).r;
-    if (d0 > 9e4) {
-        return vec4f(1e5, 0.0, 0.0, 0.0);
-    }
-    let max_p = vec2i(textureDimensions(smooth_depth_tex)) - vec2i(1);
-    let r_world = fluid_splat_radius();
-    let thr = r_world * 2.30;
-    let sigma_r = r_world * 1.08;
-    let inv_2sr2 = 0.5 / (sigma_r * sigma_r);
-
-    var sum_d = d0;
-    var sum_w = 1.0;
-
-    for (var i = 1; i <= 3; i++) {
-        let off = dir * i;
-        let ws = WS_FINE[i - 1];
-
-        let qp = clamp(pix + off, vec2i(0), max_p);
-        let dp_v = textureLoad(smooth_depth_tex, qp, 0).r;
-        let dp = dp_v - d0;
-        if (abs(dp) < thr) {
-            let w = ws * fast_gauss(dp * dp * inv_2sr2);
-            sum_d += dp_v * w;
-            sum_w += w;
-        }
-
-        let qn = clamp(pix - off, vec2i(0), max_p);
-        let dn_v = textureLoad(smooth_depth_tex, qn, 0).r;
-        let dn = dn_v - d0;
-        if (abs(dn) < thr) {
-            let w = ws * fast_gauss(dn * dn * inv_2sr2);
-            sum_d += dn_v * w;
-            sum_w += w;
-        }
-    }
-
-    return vec4f(sum_d / sum_w, 0.0, 0.0, 0.0);
-}
-
-@fragment
-fn fs_smooth_h2(input: FullscreenVsOut) -> SmoothFsOut {
-    return narrow_coarse(vec2i(input.pos.xy), vec2i(1, 0));
-}
-
-@fragment
-fn fs_smooth_v2(input: FullscreenVsOut) -> SmoothFsOut {
-    return narrow_coarse(vec2i(input.pos.xy), vec2i(0, 1));
-}
-
-@fragment
-fn fs_smooth_h1(input: FullscreenVsOut) -> @location(0) vec4f {
-    return narrow_fine(vec2i(input.pos.xy), vec2i(1, 0));
-}
-
-@fragment
-fn fs_smooth_v1(input: FullscreenVsOut) -> @location(0) vec4f {
-    return narrow_fine(vec2i(input.pos.xy), vec2i(0, 1));
-}
-
-// =========================================================================
-// 4. PHOTOREALISTIC PHYSICALLY-BASED WATER COMPOSITE (+ UNDERWATER OPTICS)
+// 3. PHOTOREALISTIC PHYSICALLY-BASED WATER COMPOSITE (+ UNDERWATER OPTICS)
 // =========================================================================
 
 struct CompositeVsOut {
@@ -364,8 +238,19 @@ fn vs_composite(@builtin(vertex_index) vid: u32) -> CompositeVsOut {
     return CompositeVsOut(vec4f(p, 0.0, 1.0), uv, sun_dir, fill_dir, ray_world_raw, cam_sim);
 }
 
+struct SmoothParams {
+    w: u32,
+    h: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    speed_row_words: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
 @group(0) @binding(1) var comp_depth_tex: texture_2d<f32>;
-@group(0) @binding(2) var comp_speed_tex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> smooth_tile_mask: array<u32>;
 @group(0) @binding(3) var comp_bg_color_tex: texture_2d<f32>;
 @group(0) @binding(4) var comp_bg_depth_tex: texture_2d<f32>;
 @group(0) @binding(5) var comp_thick_tex: texture_2d<f32>;
@@ -373,6 +258,19 @@ fn vs_composite(@builtin(vertex_index) vid: u32) -> CompositeVsOut {
 @group(0) @binding(7) var comp_foam_tex: texture_2d<f32>;
 @group(0) @binding(8) var repeat_samp: sampler;
 @group(0) @binding(9) var<uniform> comp_cam_water: vec4f;
+@group(0) @binding(11) var<storage, read> smooth_speed_buf: array<u32>;
+@group(0) @binding(12) var<uniform> smooth_params: SmoothParams;
+
+fn load_fluid_depth(p: vec2i) -> f32 {
+    let ti = (u32(p.y) >> 4u) * smooth_params.tiles_x + (u32(p.x) >> 4u);
+    if (smooth_tile_mask[ti] == 0u) { return 1e5; }
+    return textureLoad(comp_depth_tex, p, 0).r;
+}
+
+fn load_fluid_speed(p: vec2i) -> f32 {
+    let w = smooth_speed_buf[u32(p.y) * smooth_params.speed_row_words + (u32(p.x) >> 2u)];
+    return f32((w >> ((u32(p.x) & 3u) * 8u)) & 255u) * (1.0 / 255.0);
+}
 
 // Flow-aligned animated capillary micro-ripples (works smoothly on both river deck & vertical waterfalls)
 fn capillary_ripple_grad(wp: vec3f, t: f32) -> vec3f {
@@ -412,12 +310,12 @@ fn water_caustics(bg_wp: vec3f, t: f32) -> f32 {
 }
 
 // Clean daylight studio sky matching scene.wgsl with exact squaring-chain sun halo (0.0 LSB diff)
-fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> vec3f {
-    let y = clamp(rd.y, -1.0, 1.0);
-    let horizon = vec3f(0.94, 0.97, 1.00);
-    let zenith = vec3f(0.46, 0.67, 0.90);
-    let nadir = vec3f(0.70, 0.78, 0.86);
-    var col = select(mix(horizon, nadir, -y), mix(horizon, zenith, y), y > 0.0);
+fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> c3 {
+    let y = cf(clamp(rd.y, -1.0, 1.0));
+    let horizon = c3(0.94, 0.97, 1.00);
+    let zenith = c3(0.46, 0.67, 0.90);
+    let nadir = c3(0.70, 0.78, 0.86);
+    var col = select(mix(horizon, nadir, -y), mix(horizon, zenith, y), y > cf(0.0));
     let s = max(dot(rd, sun_dir), 0.0);
     let s2 = s * s;
     let s4 = s2 * s2;
@@ -429,48 +327,49 @@ fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> vec3f {
     let s45 = s44 * s;
     let s90 = s45 * s45;
     let s180 = s90 * s90;
-    col += vec3f(1.0, 0.98, 0.92) * (s22 * 0.32 + s180 * 0.95);
+    col += c3(1.0, 0.98, 0.92) * cf(s22 * 0.32 + s180 * 0.95);
     return col;
 }
 
-fn underwater_inscatter(ray_world: vec3f, sun_dir: vec3f, light_intensity: f32) -> vec3f {
-    let up_lit = clamp(ray_world.y * 0.5 + 0.5, 0.0, 1.0);
-    let sf = max(dot(ray_world, sun_dir), 0.0);
+fn underwater_inscatter(ray_world: vec3f, sun_dir: vec3f, light_intensity: cf) -> c3 {
+    let up_lit = cf(clamp(ray_world.y * 0.5 + 0.5, 0.0, 1.0));
+    let sf = cf(max(dot(ray_world, sun_dir), 0.0));
     let sf2 = sf * sf;
     let sf4 = sf2 * sf2;
-    return mix(vec3f(0.025, 0.18, 0.27), vec3f(0.11, 0.44, 0.57), up_lit) * (0.72 + 0.28 * light_intensity)
-         + vec3f(0.30, 0.56, 0.64) * (sf4 * 0.32 * light_intensity);
+    return mix(c3(0.025, 0.18, 0.27), c3(0.11, 0.44, 0.57), up_lit) * (cf(0.72) + cf(0.28) * light_intensity)
+         + c3(0.30, 0.56, 0.64) * (sf4 * cf(0.32) * light_intensity);
 }
 
 fn shade_underwater_solid(
-    bg_col_in: vec3f,
+    bg_col_in: c3,
     bg_hw: f32,
     d_bg: f32,
     cam_sim: vec3f,
     ray_world_raw: vec3f,
     ray_world: vec3f,
     sun_dir: vec3f,
-    light_intensity: f32,
+    light_intensity: cf,
     t: f32,
-) -> vec3f {
+) -> c3 {
     var col = bg_col_in;
     if (bg_hw > 1e-6 && d_bg < 95.0) {
         let bg_wp = cam_sim + ray_world_raw * d_bg;
         let caust = water_caustics(bg_wp, t);
         let fade = smoothstep(0.15, 2.0, d_bg) * exp2(-d_bg * 0.032);
-        col += vec3f(0.76, 0.96, 1.00) * (caust * fade * 0.72 * light_intensity);
+        col += c3(0.76, 0.96, 1.00) * (cf(caust * fade * 0.72) * light_intensity);
     }
     // Clear mountain-river Beer-Lambert attenuation (sigma_uw = 0.030, 0.009, 0.0046)
     let uw_dist = min(d_bg, 140.0);
-    let uw_trans = exp2(-uw_dist * vec3f(0.04328, 0.01298, 0.006636));
+    let uw_trans = c3(exp2(-uw_dist * vec3f(0.04328, 0.01298, 0.006636)));
     let uw_fog = underwater_inscatter(ray_world, sun_dir, light_intensity);
-    return col * uw_trans + uw_fog * (1.0 - uw_trans);
+    return col * uw_trans + uw_fog * (c3(1.0) - uw_trans);
 }
 
-fn highlight_rolloff(c: vec3f) -> vec3f {
+fn highlight_rolloff(c: c3) -> c3 {
     let peak = max(max(c.r, c.g), c.b);
-    if (peak > 0.92) {
-        let compressed = 0.92 + (peak - 0.92) / (1.0 + (peak - 0.92) * 0.62);
+    if (peak > cf(0.92)) {
+        let excess = peak - cf(0.92);
+        let compressed = cf(0.92) + excess / (cf(1.0) + excess * cf(0.62));
         return c * (compressed / peak);
     }
     return c;
@@ -481,25 +380,25 @@ fn shade_underwater_fluid(
     d0: f32, bg_hw: f32, d_bg: f32, uw_solid_cling: bool,
     cam_sim: vec3f, ray_world_raw: vec3f, ray_world: vec3f, v_world: vec3f,
     world_pos: vec3f, n_view: vec3f, n_world: vec3f,
-    sun_dir: vec3f, light_intensity: f32, t: f32,
-) -> vec3f {
+    sun_dir: vec3f, light_intensity: cf, t: f32,
+) -> c3 {
     if (uw_solid_cling) {
-        let bg_col_uw = textureLoad(comp_bg_color_tex, pix, 0).rgb;
+        let bg_col_uw = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
         return highlight_rolloff(shade_underwater_solid(
             bg_col_uw, bg_hw, d_bg, cam_sim, ray_world_raw, ray_world, sun_dir, light_intensity, t,
         ));
     }
     if (bg_hw > 1e-6 && n_world.y > -0.25) {
         let refr_uv_uw = clamp(uv + n_view.xy * vec2f(-0.014, 0.014), texel, vec2f(1.0) - texel);
-        let bg_col_uw = textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv_uw, 0.0).rgb;
+        let bg_col_uw = c3(textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv_uw, 0.0).rgb);
         let base_uw = shade_underwater_solid(
             bg_col_uw, bg_hw, d_bg, cam_sim, ray_world_raw, ray_world, sun_dir, light_intensity, t,
         );
-        let om_b = 1.0 - clamp(dot(n_world, v_world), 0.0, 1.0);
+        let om_b = cf(1.0 - clamp(dot(n_world, v_world), 0.0, 1.0));
         let rim_b = om_b * om_b * om_b;
-        return highlight_rolloff(base_uw + vec3f(0.55, 0.88, 0.98) * (rim_b * 0.55 * light_intensity));
+        return highlight_rolloff(base_uw + c3(0.55, 0.88, 0.98) * (rim_b * cf(0.55) * light_intensity));
     }
-    let speed_uw = textureLoad(comp_speed_tex, pix, 0).r;
+    let speed_uw = load_fluid_speed(pix);
     let rip_amp = 0.032 + 0.055 * clamp(speed_uw, 0.0, 1.0);
     let n_world_uw = normalize(n_world + capillary_ripple_grad(world_pos, t) * rip_amp);
     let n_view_rip_uw = (uniforms.view_matrix * vec4f(n_world_uw, 0.0)).xyz;
@@ -510,15 +409,15 @@ fn shade_underwater_fluid(
     if (sin2_t >= 0.70) {
         caust_r = water_caustics(world_pos + refl_uw * 6.0, t);
     }
-    let tir_base = mix(vec3f(0.03, 0.24, 0.35), vec3f(0.16, 0.56, 0.68), clamp(refl_uw.y * 0.5 + 0.5, 0.0, 1.0));
+    let tir_base = mix(c3(0.03, 0.24, 0.35), c3(0.16, 0.56, 0.68), cf(clamp(refl_uw.y * 0.5 + 0.5, 0.0, 1.0)));
     let half_s = normalize(sun_dir + v_world);
     let ndh_u = max(dot(n_world_uw, half_s), 0.0);
     let u2 = ndh_u * ndh_u;
     let u4 = u2 * u2;
     let u16 = u4 * u4 * u4 * u4;
-    let tir_col = tir_base * (0.76 + 0.24 * light_intensity)
-                + vec3f(0.50, 0.88, 0.96) * (caust_r * 0.24 * light_intensity)
-                + vec3f(0.85, 0.98, 1.00) * (u16 * 0.45 * light_intensity);
+    let tir_col = tir_base * (cf(0.76) + cf(0.24) * light_intensity)
+                + c3(0.50, 0.88, 0.96) * (cf(caust_r * 0.24) * light_intensity)
+                + c3(0.85, 0.98, 1.00) * (cf(u16 * 0.45) * light_intensity);
     var surf_col = tir_col;
     if (sin2_t < 1.0) {
         let cos_t = sqrt(1.0 - sin2_t);
@@ -526,27 +425,27 @@ fn shade_underwater_fluid(
         let refr_uv_uw = clamp(uv + n_view_rip_uw.xy * vec2f(-0.022, 0.022), texel, vec2f(1.0) - texel);
         let refr_pix_uw = clamp(vec2i(refr_uv_uw * vec2f(dims)), vec2i(0), max_pix);
         let r_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix_uw, 0).r;
-        var outside_col: vec3f;
+        var outside_col: c3;
         if (r_bg_hw > 1e-6 && linearize_depth(r_bg_hw) > d0) {
-            outside_col = textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv_uw, 0.0).rgb;
+            outside_col = c3(textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv_uw, 0.0).rgb);
         } else {
-            outside_col = water_studio_sky(refr_air, sun_dir) * (0.94 + 0.16 * light_intensity);
+            outside_col = water_studio_sky(refr_air, sun_dir) * (cf(0.94) + cf(0.16) * light_intensity);
         }
-        let om_t = 1.0 - cos_t;
+        let om_t = cf(1.0 - cos_t);
         let om_t2 = om_t * om_t;
-        let f_uw = 0.02 + 0.98 * (om_t2 * om_t2 * om_t);
+        let f_uw = cf(0.02) + cf(0.98) * (om_t2 * om_t2 * om_t);
         surf_col = mix(outside_col, tir_col, f_uw);
     }
     let uw_dist = min(d0, 140.0);
-    let uw_trans = exp2(-uw_dist * vec3f(0.04328, 0.01298, 0.006636));
+    let uw_trans = c3(exp2(-uw_dist * vec3f(0.04328, 0.01298, 0.006636)));
     let uw_fog = underwater_inscatter(ray_world, sun_dir, light_intensity);
-    return highlight_rolloff(surf_col * uw_trans + uw_fog * (1.0 - uw_trans));
+    return highlight_rolloff(surf_col * uw_trans + uw_fog * (c3(1.0) - uw_trans));
 }
 
 @fragment
 fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let pix = vec2i(input.pos.xy);
-    let d0 = textureLoad(comp_depth_tex, pix, 0).r;
+    let d0 = load_fluid_depth(pix);
 
     // Zero-cost above-water bypass: sub_pix is strictly 0.0 whenever camera is outside water
     let cw = comp_cam_water;
@@ -561,21 +460,21 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     }
 
     if (d0 > 9e4) {
-        let bg_col = textureLoad(comp_bg_color_tex, pix, 0).rgb;
+        let bg_col = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
         if (sub_pix <= 0.0) {
-            return vec4f(bg_col, 1.0);
+            return vec4f(vec3f(bg_col), 1.0);
         }
         let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0).r;
         let d_bg = linearize_depth(bg_hw);
         let uw_col = shade_underwater_solid(
-            bg_col, bg_hw, d_bg, input.cam_sim, input.ray_world_raw, ray_world, input.sun_dir, uniforms.fluid_params.x, uniforms.sim_time,
+            bg_col, bg_hw, d_bg, input.cam_sim, input.ray_world_raw, ray_world, input.sun_dir, cf(uniforms.fluid_params.x), uniforms.sim_time,
         );
-        return vec4f(highlight_rolloff(mix(bg_col, uw_col, sub_pix)), 1.0);
+        return vec4f(vec3f(highlight_rolloff(mix(bg_col, uw_col, cf(sub_pix)))), 1.0);
     }
 
     let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0).r;
     let d_bg = linearize_depth(bg_hw);
-    let light_intensity = uniforms.fluid_params.x;
+    let light_intensity = cf(uniforms.fluid_params.x);
     let t = uniforms.sim_time;
     let sun_dir = input.sun_dir;
     let fill_dir = input.fill_dir;
@@ -588,11 +487,11 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     // Underwater fast path for surface splats clinging to submerged solids (deck, planks, ducks)
     let uw_solid_cling = bg_hw > 1e-6 && (d_bg - d0) < 2.4;
     if (sub_pix >= 0.99 && uw_solid_cling) {
-        let bg_col = textureLoad(comp_bg_color_tex, pix, 0).rgb;
+        let bg_col = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
         let uw_col = shade_underwater_solid(
             bg_col, bg_hw, d_bg, input.cam_sim, input.ray_world_raw, ray_world, sun_dir, light_intensity, t,
         );
-        return vec4f(highlight_rolloff(uw_col), 1.0);
+        return vec4f(vec3f(highlight_rolloff(uw_col)), 1.0);
     }
 
     let inv_p00 = uniforms.inv_projection_matrix[0][0];
@@ -600,7 +499,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let px = (input.uv.x * 2.0 - 1.0) * inv_p00;
     let py = (1.0 - input.uv.y * 2.0) * inv_p11;
 
-    let dims = vec2i(textureDimensions(comp_depth_tex));
+    let dims = vec2i(i32(smooth_params.w), i32(smooth_params.h));
     let max_pix = dims - vec2i(1);
     let texel = uniforms.texel_size;
     let r_world = fluid_splat_radius();
@@ -610,10 +509,10 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let sy = 2.0 * texel.y * inv_p11;
     let thr_n = r_world * 2.4 + 0.02 * d0;
 
-    let d_r = textureLoad(comp_depth_tex, min(pix + vec2i(1, 0), max_pix), 0).r;
-    let d_l = textureLoad(comp_depth_tex, max(pix - vec2i(1, 0), vec2i(0)), 0).r;
-    let d_d = textureLoad(comp_depth_tex, min(pix + vec2i(0, 1), max_pix), 0).r;
-    let d_u = textureLoad(comp_depth_tex, max(pix - vec2i(0, 1), vec2i(0)), 0).r;
+    let d_r = load_fluid_depth(min(pix + vec2i(1, 0), max_pix));
+    let d_l = load_fluid_depth(max(pix - vec2i(1, 0), vec2i(0)));
+    let d_d = load_fluid_depth(min(pix + vec2i(0, 1), max_pix));
+    let d_u = load_fluid_depth(max(pix - vec2i(0, 1), vec2i(0)));
 
     let ok_r = abs(d_r - d0) < thr_n;
     let ok_l = abs(d_l - d0) < thr_n;
@@ -664,15 +563,15 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
 
     // --- UNDERWATER AIR-WATER INTERFACE: SNELL'S WINDOW + TOTAL INTERNAL REFLECTION ---
     if (sub_pix >= 0.99) {
-        return vec4f(shade_underwater_fluid(
+        return vec4f(vec3f(shade_underwater_fluid(
             pix, input.uv, texel, dims, max_pix, d0, bg_hw, d_bg, uw_solid_cling,
             input.cam_sim, input.ray_world_raw, ray_world, v_world, world_pos, n_view, n_world,
             sun_dir, light_intensity, t,
-        ), 1.0);
+        )), 1.0);
     }
 
     // --- ABOVE-WATER PBR COMPOSITE ---
-    let speed_smooth = textureLoad(comp_speed_tex, pix, 0).r;
+    let speed_smooth = load_fluid_speed(pix);
     let geo_depth = max(0.0, d_bg - d0);
     let thick_raw = min(max(textureSampleLevel(comp_thick_tex, linear_samp, input.uv, 0.0).r, 0.0), 1e4);
     let eff_depth = min(geo_depth, max(thick_raw * 3.4, 0.25));
@@ -694,7 +593,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         n_view_rip = (uniforms.view_matrix * vec4f(n_world, 0.0)).xyz;
     }
 
-    let rim_glow = uniforms.fluid_params.y;
+    let rim_glow = cf(uniforms.fluid_params.y);
 
     // --- 3. Foreground-guarded Screen-Space Refraction + Gated Chromatic Dispersion ---
     let refr_amp = clamp(eff_depth * 0.0028, 0.0015, 0.028);
@@ -711,12 +610,12 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
 
     var final_bg_d = d_bg;
     var final_bg_hw = bg_hw;
-    var bg_col: vec3f;
-    var bg_unrefracted = vec3f(0.0);
+    var bg_col: c3;
+    var bg_unrefracted = c3(0.0);
     var loaded_unrefr = false;
     if (refr_bg_d < d0 - 0.5) {
         refr_uv = input.uv;
-        bg_unrefracted = textureLoad(comp_bg_color_tex, pix, 0).rgb;
+        bg_unrefracted = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
         loaded_unrefr = true;
         bg_col = bg_unrefracted;
     } else {
@@ -729,9 +628,9 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
             let cr = textureSampleLevel(comp_bg_color_tex, linear_samp, uv_r, 0.0).r;
             let cg = textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv, 0.0).g;
             let cb = textureSampleLevel(comp_bg_color_tex, linear_samp, uv_b, 0.0).b;
-            bg_col = vec3f(cr, cg, cb);
+            bg_col = c3(cf(cr), cf(cg), cf(cb));
         } else {
-            bg_col = textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv, 0.0).rgb;
+            bg_col = c3(textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv, 0.0).rgb);
         }
     }
 
@@ -748,7 +647,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         let depth_fade = smoothstep(0.12, 1.6, refr_geo_depth) * exp2(-refr_geo_depth * 0.06059319);
         let sun_fac = clamp(n_world.y * 0.65 + 0.35, 0.0, 1.0);
         let caust_dist = mix(0.95, 0.25, smoothstep(100.0, 320.0, d0));
-        bg_col += vec3f(0.82, 0.97, 1.00) * (caust * depth_fade * sun_fac * caust_dist * light_intensity);
+        bg_col += c3(0.82, 0.97, 1.00) * (cf(caust * depth_fade * sun_fac * caust_dist) * light_intensity);
     }
 
     // --- 5. Single-exp2 Beer-Lambert Transmission (exact 75:20:8 ratio) + SSS ---
@@ -761,11 +660,11 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let e32 = e16 * e16;
     let e64 = e32 * e32;
     let e75 = e64 * e8 * e2 * e1;
-    let trans = vec3f(e75, e20, e8);
+    let trans = c3(cf(e75), cf(e20), cf(e8));
 
-    let ndl_sun = max(dot(n_world, sun_dir), 0.0);
-    let ndl_fill = max(dot(n_world, fill_dir), 0.0);
-    let scatter_col = vec3f(0.03, 0.34, 0.48) * (0.48 + 0.52 * ndl_sun + 0.20 * ndl_fill) * light_intensity;
+    let ndl_sun = cf(max(dot(n_world, sun_dir), 0.0));
+    let ndl_fill = cf(max(dot(n_world, fill_dir), 0.0));
+    let scatter_col = c3(0.03, 0.34, 0.48) * ((cf(0.48) + cf(0.52) * ndl_sun + cf(0.20) * ndl_fill) * light_intensity);
 
     let e155 = e75 * e75 * e4 * e1;
     let thin_crest = e155 * (1.0 - exp2(-eff_depth * 1.6590993));
@@ -773,20 +672,20 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let bl2 = bl * bl;
     let back_light = bl2 * (0.5877735 + bl * (0.8236904 + bl * (-0.6241839 + bl * 0.2130976)));
     let crest_boost = clamp(curvature * 2.2 + speed_smooth * 0.42, 0.0, 1.3);
-    let sss = vec3f(0.08, 0.70, 0.78)
-            * (thin_crest * (0.34 + 0.66 * back_light) * (0.44 + 0.56 * crest_boost))
-            * (0.55 + 0.70 * rim_glow)
-            * light_intensity;
+    let sss = c3(0.08, 0.70, 0.78)
+            * (cf(thin_crest * (0.34 + 0.66 * back_light) * (0.44 + 0.56 * crest_boost))
+               * (cf(0.55) + cf(0.70) * rim_glow)
+               * light_intensity);
 
-    let body_col = bg_col * trans + scatter_col * (1.0 - trans) + sss;
+    let body_col = bg_col * trans + scatter_col * (c3(1.0) - trans) + sss;
 
     // --- 6. Exact Schlick Fresnel (F0 = 0.02) + Studio Sky Reflection + Crisp Sun Sparkle ---
     let ndv = clamp(dot(n_world, v_world), 0.001, 1.0);
-    let om = 1.0 - ndv;
+    let om = cf(1.0 - ndv);
     let om2 = om * om;
-    let fresnel = 0.02 + 0.98 * (om2 * om2 * om);
+    let fresnel = cf(0.02) + cf(0.98) * (om2 * om2 * om);
     let refl_dir = reflect(-v_world, n_world);
-    let env_col = water_studio_sky(refl_dir, sun_dir) * (0.86 + 0.14 * light_intensity);
+    let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.86) + cf(0.14) * light_intensity);
 
     let half_sun = normalize(sun_dir + v_world);
     let ndh = max(dot(n_world, half_sun), 0.0);
@@ -813,12 +712,12 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let f18 = f9 * f9;
     let f36 = f18 * f18;
     let f72 = f36 * f36;
-    let spec_fill = f72 * 0.16 * (0.4 + 0.6 * rim_glow);
+    let spec_fill = cf(f72 * 0.16) * (cf(0.4) + cf(0.6) * rim_glow);
 
-    let spec_col = vec3f(1.0, 0.99, 0.96) * (spec_sharp + spec_broad) * light_intensity
-                 + vec3f(0.76, 0.90, 1.0) * spec_fill * light_intensity;
+    let spec_col = c3(1.0, 0.99, 0.96) * (cf(spec_sharp + spec_broad) * light_intensity)
+                 + c3(0.76, 0.90, 1.0) * (spec_fill * light_intensity);
 
-    var water_col = mix(body_col, env_col, clamp(fresnel * 0.92, 0.02, 0.94)) + spec_col;
+    var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.92), cf(0.02), cf(0.94))) + spec_col;
 
     // --- 7. Selective Breaking-Crest & Aerated-Streamline Whitewater Foam (2-tap tileable LUT!) ---
     // All three cues are exactly 0 when curvature <= 0.24 and speed <= 0.62
@@ -834,17 +733,18 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         let f_uv = vec2f(world_pos.x * 0.34, (world_pos.z - world_pos.y * 0.68 - t * 8.2) * 0.14);
         let fw = textureSampleLevel(comp_foam_tex, repeat_samp, f_uv * (1.0 / 30.0), 0.0).rg;
         let fq = f_uv + vec2f((fw.x - 0.5) * 1.4, (fw.y - 0.5) * 1.2);
-        let f_tex = textureSampleLevel(comp_foam_tex, repeat_samp, fq * (1.0 / 20.0), 0.0).b;
+        let f_tex = cf(textureSampleLevel(comp_foam_tex, repeat_samp, fq * (1.0 / 20.0), 0.0).b);
+        let fe = cf(foam_energy);
 
-        let soft_froth = smoothstep(0.62 - foam_energy * 0.42, 0.86 - foam_energy * 0.26, f_tex)
-                       * smoothstep(0.08, 0.36, foam_energy);
-        let white_core = smoothstep(0.74 - foam_energy * 0.36, 0.92 - foam_energy * 0.20, f_tex)
-                       * smoothstep(0.32, 0.82, foam_energy);
-        let foam_lit_scale = (0.64 + 0.32 * ndl_sun + 0.14 * ndl_fill) * (0.76 + 0.24 * light_intensity);
-        let aerated_tint = vec3f(0.80, 0.95, 0.99) * foam_lit_scale;
-        let crest_white = vec3f(0.98, 0.99, 1.00) * foam_lit_scale;
+        let soft_froth = smoothstep(cf(0.62) - fe * cf(0.42), cf(0.86) - fe * cf(0.26), f_tex)
+                       * smoothstep(cf(0.08), cf(0.36), fe);
+        let white_core = smoothstep(cf(0.74) - fe * cf(0.36), cf(0.92) - fe * cf(0.20), f_tex)
+                       * smoothstep(cf(0.32), cf(0.82), fe);
+        let foam_lit_scale = (cf(0.64) + cf(0.32) * ndl_sun + cf(0.14) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
+        let aerated_tint = c3(0.80, 0.95, 0.99) * foam_lit_scale;
+        let crest_white = c3(0.98, 0.99, 1.00) * foam_lit_scale;
         let foam_col = mix(aerated_tint, crest_white, white_core);
-        let foam_alpha = clamp(soft_froth * 0.42 + white_core * 0.40, 0.0, 0.76);
+        let foam_alpha = clamp(soft_froth * cf(0.42) + white_core * cf(0.40), cf(0.0), cf(0.76));
         water_col = mix(water_col, foam_col, foam_alpha);
     }
 
@@ -854,9 +754,9 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     var final_col = water_col;
     if (eff_depth < 0.20) {
         if (!loaded_unrefr) {
-            bg_unrefracted = textureLoad(comp_bg_color_tex, pix, 0).rgb;
+            bg_unrefracted = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
         }
-        final_col = mix(bg_unrefracted, water_col, smoothstep(0.0, 0.20, eff_depth));
+        final_col = mix(bg_unrefracted, water_col, cf(smoothstep(0.0, 0.20, eff_depth)));
     }
     if (sub_pix > 0.01) {
         let under_col = shade_underwater_fluid(
@@ -864,7 +764,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
             input.cam_sim, input.ray_world_raw, ray_world, v_world, world_pos, n_view, n_world,
             sun_dir, light_intensity, t,
         );
-        final_col = mix(final_col, under_col, sub_pix);
+        final_col = mix(final_col, under_col, cf(sub_pix));
     }
-    return vec4f(final_col, 1.0);
+    return vec4f(vec3f(final_col), 1.0);
 }

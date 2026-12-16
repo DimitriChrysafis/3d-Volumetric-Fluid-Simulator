@@ -105,14 +105,14 @@ export class MLSMPMSimulator {
 
     _chooseBrickPoolCap(capacity) {
         const maxSingleBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
-        if (capacity >= 8000000 && maxSingleBuf >= this.brickMapWords * 4 + 24576 * 512 * 12) return 24576;
-        if (capacity > 3000000 && maxSingleBuf >= this.brickMapWords * 4 + 16384 * 512 * 12) return 16384;
+        if (capacity >= 8000000 && maxSingleBuf >= 24576 * 512 * 12) return 24576;
+        if (capacity > 3000000 && maxSingleBuf >= 16384 * 512 * 12) return 16384;
         return 10240;
     }
 
     _updateBrickByteSizes() {
         this.brickMassBytes = (this.brickMassHeaderWords + this.brickPoolCap * 512) * 4;
-        this.brickVelBytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 12;
+        this.brickVelBytes = this.brickPoolCap * 512 * 12;
         this.brickVelF16Bytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 8;
     }
 
@@ -194,6 +194,7 @@ export class MLSMPMSimulator {
             box_x: this.boxWidth,
             box_y: this.boxHeight,
             box_z: this.boxDepth,
+            blocks_x: this.blocksX,
             blocks_y: this.blocksY,
             blocks_z: this.blocksZ,
         };
@@ -362,31 +363,186 @@ export class MLSMPMSimulator {
             }
         }
 
-        let p2g2Pipes = null;
-        this.usingP2G2F16 = false;
-        if (this.gpuCaps.f16) {
-            const massH = (n) => `
+        const massH = (n) => `
 fn storeMass${n}(si: u32, gi: u32, inv_fp: f32) {
     s_mass${n}[si] = f16(f32(brick_mass.cells[gi]) * inv_fp);
 }
 fn zeroMass${n}(si: u32) { s_mass${n}[si] = 0.0h; }
 fn loadMass${n}(si: u32) -> f32 { return f32(s_mass${n}[si]); }`;
-            const p2g2F16Code = 'enable f16;\n' + p2g_2
-                .replace(blockRe('P2G2_MASS_T'), 'f16')
-                .replace(blockRe('P2G2_HELPERS'), massH(8) + massH(10));
+        const quadPairFn = (n, ys, xs) => `
+fn scatterQuadPairRow${n}(
+    row: u32, do_write: bool, pair_ok: bool,
+    wxya: f32, txya: vec3f, t2a: vec3f, wza: vec3f,
+    wxyb: f32, txyb: vec3f, t2b: vec3f, wzb: vec3f,
+) {
+    let f0 = (txya - t2a) * (wxya * wza.x) + (txyb - t2b) * (wxyb * wzb.x);
+    let m0 = vec3<i32>(i32(f0.x), i32(f0.y), i32(f0.z));
+    let p0 = subgroupShuffleXor(m0, 1u);
+    if (do_write) {
+        let q0 = m0 + select(vec3<i32>(0), p0, pair_ok);
+        atomicAdd(&s_vx${n}[row], q0.x);
+        atomicAdd(&s_vy${n}[row], q0.y);
+        atomicAdd(&s_vz${n}[row], q0.z);
+    }
+
+    let f1 = txya * (wxya * wza.y) + txyb * (wxyb * wzb.y);
+    let m1 = vec3<i32>(i32(f1.x), i32(f1.y), i32(f1.z));
+    let p1 = subgroupShuffleXor(m1, 1u);
+    if (do_write) {
+        let q1 = m1 + select(vec3<i32>(0), p1, pair_ok);
+        atomicAdd(&s_vx${n}[row + 1u], q1.x);
+        atomicAdd(&s_vy${n}[row + 1u], q1.y);
+        atomicAdd(&s_vz${n}[row + 1u], q1.z);
+    }
+
+    let f2 = (txya + t2a) * (wxya * wza.z) + (txyb + t2b) * (wxyb * wzb.z);
+    let m2 = vec3<i32>(i32(f2.x), i32(f2.y), i32(f2.z));
+    let p2 = subgroupShuffleXor(m2, 1u);
+    if (do_write) {
+        let q2 = m2 + select(vec3<i32>(0), p2, pair_ok);
+        atomicAdd(&s_vx${n}[row + 2u], q2.x);
+        atomicAdd(&s_vy${n}[row + 2u], q2.y);
+        atomicAdd(&s_vz${n}[row + 2u], q2.z);
+    }
+}
+
+fn scatterQuadPair${n}(lbase: u32, do_write: bool, pair_ok: bool, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
+    let ta0 = a.vc - a.t0;
+    let tb0 = b.vc - b.t0;
+    scatterQuadPairRow${n}(lbase,            do_write, pair_ok, wa.x.x * wa.y.x, ta0 - a.t1, a.t2, wa.z, wb.x.x * wb.y.x, tb0 - b.t1, b.t2, wb.z);
+    scatterQuadPairRow${n}(lbase + ${ys}u,   do_write, pair_ok, wa.x.x * wa.y.y, ta0,        a.t2, wa.z, wb.x.x * wb.y.y, tb0,        b.t2, wb.z);
+    scatterQuadPairRow${n}(lbase + ${ys * 2}u, do_write, pair_ok, wa.x.x * wa.y.z, ta0 + a.t1, a.t2, wa.z, wb.x.x * wb.y.z, tb0 + b.t1, b.t2, wb.z);
+
+    let bx1 = lbase + ${xs}u;
+    scatterQuadPairRow${n}(bx1,            do_write, pair_ok, wa.x.y * wa.y.x, a.vc - a.t1, a.t2, wa.z, wb.x.y * wb.y.x, b.vc - b.t1, b.t2, wb.z);
+    scatterQuadPairRow${n}(bx1 + ${ys}u,   do_write, pair_ok, wa.x.y * wa.y.y, a.vc,        a.t2, wa.z, wb.x.y * wb.y.y, b.vc,        b.t2, wb.z);
+    scatterQuadPairRow${n}(bx1 + ${ys * 2}u, do_write, pair_ok, wa.x.y * wa.y.z, a.vc + a.t1, a.t2, wa.z, wb.x.y * wb.y.z, b.vc + b.t1, b.t2, wb.z);
+
+    let bx2 = lbase + ${xs * 2}u;
+    let ta2 = a.vc + a.t0;
+    let tb2 = b.vc + b.t0;
+    scatterQuadPairRow${n}(bx2,            do_write, pair_ok, wa.x.z * wa.y.x, ta2 - a.t1, a.t2, wa.z, wb.x.z * wb.y.x, tb2 - b.t1, b.t2, wb.z);
+    scatterQuadPairRow${n}(bx2 + ${ys}u,   do_write, pair_ok, wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z);
+    scatterQuadPairRow${n}(bx2 + ${ys * 2}u, do_write, pair_ok, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z);
+}`;
+        const p2g2Sub0SgPairs = `
+    if (p2g2_pair_scatter) {
+        for (var q_base = 0u; q_base < nq2; q_base += 128u) {
+            let pi = q_base + lid;
+            let valid = pi < nq2;
+            var lbase = 0u;
+            var wa = AxisW(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+            var wb = AxisW(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+            var fa = Affine(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+            var fb = Affine(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+            if (valid) {
+                let pa = group_perm[start + 2u * pi];
+                let pb = group_perm[start + 2u * pi + 1u];
+                let pva = pos_buf[pa];
+                let pvb = pos_buf[pb];
+                let raw_a = vel_cmat_buf[u32(pva.w)];
+                let raw_b = vel_cmat_buf[u32(pvb.w)];
+                let cell = floor(pva.xyz);
+                let l = vec3u(vec3i(cell) - o);
+                lbase = l.x * 71u + l.y * 9u + l.z;
+                let da = pva.xyz - (cell + 0.5);
+                let db = pvb.xyz - (cell + 0.5);
+                wa = axisWeights(da);
+                wb = axisWeights(db);
+                let dens = densityPair8(lbase, wa, wb);
+                fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
+                fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
+            }
+            let tag = select(0xFFFFFFFFu, lbase, valid);
+            let peer_tag = subgroupShuffleXor(tag, 1u);
+        let pair_ok = valid && (peer_tag == tag);
+            let do_write = valid && (!pair_ok || (sg_lid & 1u) == 0u);
+            scatterQuadPair8(lbase, do_write, pair_ok, wa, fa, wb, fb);
+        }
+        let p_base_g = start + 2u * nq2;
+        for (var pi = lid; pi < np; pi += 128u) {
+            let pa = group_perm[p_base_g + 2u * pi];
+            let pb = group_perm[p_base_g + 2u * pi + 1u];
+            let pva = pos_buf[pa];
+            let pvb = pos_buf[pb];
+            let raw_a = vel_cmat_buf[u32(pva.w)];
+            let raw_b = vel_cmat_buf[u32(pvb.w)];
+            let cell = floor(pva.xyz);
+            let l = vec3u(vec3i(cell) - o);
+            let lbase = l.x * 71u + l.y * 9u + l.z;
+            let da = pva.xyz - (cell + 0.5);
+            let db = pvb.xyz - (cell + 0.5);
+            let wa = axisWeights(da);
+            let wb = axisWeights(db);
+            let dens = densityPair8(lbase, wa, wb);
+            let fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
+            let fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
+            scatterPair8(lbase, wa, fa, wb, fb);
+        }
+    } else {
+        for (var pi = lid; pi < np_all; pi += 128u) {
+            let pa = group_perm[start + 2u * pi];
+            let pb = group_perm[start + 2u * pi + 1u];
+            let pva = pos_buf[pa];
+            let pvb = pos_buf[pb];
+            let raw_a = vel_cmat_buf[u32(pva.w)];
+            let raw_b = vel_cmat_buf[u32(pvb.w)];
+            let cell = floor(pva.xyz);
+            let l = vec3u(vec3i(cell) - o);
+            let lbase = l.x * 71u + l.y * 9u + l.z;
+            let da = pva.xyz - (cell + 0.5);
+            let db = pvb.xyz - (cell + 0.5);
+            let wa = axisWeights(da);
+            let wb = axisWeights(db);
+            let dens = densityPair8(lbase, wa, wb);
+            let fa = particleAffine(unpackVelC(raw_a), da, dens.x, inv_rest, four_dt);
+            let fb = particleAffine(unpackVelC(raw_b), db, dens.y, inv_rest, four_dt);
+            scatter8(lbase, wa, fa);
+            scatter8(lbase, wb, fb);
+        }
+    }`;
+        const buildP2G2Code = (half, sg) => {
+            let src = p2g_2;
+            if (half) {
+                src = src
+                    .replace(blockRe('P2G2_MASS_T'), 'f16')
+                    .replace(blockRe('P2G2_HELPERS'), massH(8) + massH(10));
+            }
+            if (sg) {
+                src = src
+                    .replace(blockRe('P2G2_SG_DECL'), 'var<workgroup> s_nq2: u32;')
+                    .replace(blockRe('P2G2_SG_FUNCS'), quadPairFn(8, 9, 71))
+                    .replace(blockRe('P2G2_SG_PARAMS'), '@builtin(subgroup_invocation_id) sg_lid: u32,')
+                    .replace(blockRe('P2G2_SG_STORE_NQ2'), 'if (lid == 0u) { s_nq2 = 2u * (ab.x >> 20u); }')
+                    .replace(blockRe('P2G2_SUB0_SYNC'), 'let nq2 = workgroupUniformLoad(&s_nq2);')
+                    .replace(blockRe('P2G2_SUB0_PAIRS'), p2g2Sub0SgPairs);
+            }
+            return (half ? 'enable f16;\n' : '') + (sg ? 'enable subgroups;\n' : '') + src;
+        };
+
+        let p2g2Pipes = null;
+        this.usingP2G2F16 = false;
+        this.usingP2G2Subgroups = false;
+        const p2g2Variants = [];
+        if (this.gpuCaps.f16 && useMaskSubgroups) p2g2Variants.push([true, true, 'p2g_2_f16_sg']);
+        if (this.gpuCaps.f16) p2g2Variants.push([true, false, 'p2g_2_f16']);
+        if (useMaskSubgroups) p2g2Variants.push([false, true, 'p2g_2_sg']);
+        for (const [half, sg, lbl] of p2g2Variants) {
             this.device.pushErrorScope('validation');
             try {
-                const candidate = await compileP2G2(p2g2F16Code, 'p2g_2_f16');
+                const candidate = await compileP2G2(buildP2G2Code(half, sg), lbl);
                 const err = await this.device.popErrorScope();
                 if (!err) {
                     p2g2Pipes = candidate;
-                    this.usingP2G2F16 = true;
+                    this.usingP2G2F16 = half;
+                    this.usingP2G2Subgroups = sg;
+                    break;
                 } else {
-                    console.warn('p2g_2 f16 fallback:', err.message);
+                    console.warn(`${lbl} fallback:`, err.message);
                 }
             } catch (e) {
                 await this.device.popErrorScope().catch(() => {});
-                console.warn('p2g_2 f16 fallback:', e);
+                console.warn(`${lbl} fallback:`, e);
             }
         }
 
@@ -739,7 +895,6 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.clearGridBindGroups = [0, 1].map((curInd) => this.device.createBindGroup({
             layout: this.clearGridPipeline.getBindGroupLayout(0),
             entries: [
-                { binding: 0, resource: { buffer: this.cellVelBuffer } },
                 { binding: 1, resource: { buffer: this.cellMassBuffer } },
                 { binding: 2, resource: { buffer: this.indirectArgsBufs[curInd] } },
                 { binding: 3, resource: { buffer: this.cellVelF16Buffer } },
@@ -751,7 +906,6 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             entries: [
                 { binding: 0, resource: { buffer: this.activeBinsBuffer } },
                 { binding: 1, resource: { buffer: this.cellMassBuffer } },
-                { binding: 2, resource: { buffer: this.cellVelBuffer } },
                 { binding: 3, resource: { buffer: this.indirectArgsBufs[curInd] } },
                 { binding: 4, resource: { buffer: this.b6IndirectBuffer } },
                 { binding: 6, resource: { buffer: this.cellVelF16Buffer } },
@@ -761,7 +915,6 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             layout: this.allocBricksSub1Pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 1, resource: { buffer: this.cellMassBuffer } },
-                { binding: 2, resource: { buffer: this.cellVelBuffer } },
                 { binding: 3, resource: { buffer: this.indirectArgsBufs[curInd] } },
                 { binding: 4, resource: { buffer: this.b6IndirectBuffer } },
                 { binding: 5, resource: { buffer: this.renderBinBoundsBuffer } },
@@ -997,7 +1150,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this._rebuildAllBindGroups();
         this.device.queue.onSubmittedWorkDone().then(() => {
             for (const buf of oldBuffers) buf.destroy();
-        });
+        }).catch(() => {});
         return true;
     }
 

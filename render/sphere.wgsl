@@ -159,61 +159,80 @@ fn mark(
                 rx_px = rx * wf * 0.5;
                 ry_px = ry * hf * 0.5;
                 min_r = min(rx_px, ry_px);
-                if (!(min_r >= 0.50) || (submerge > 0.35 && is_submerged_interior(p_sim))) {
+                if (submerge > 0.35 && is_submerged_interior(p_sim)) {
                     alive = false;
                 } else {
                     cx = (nx * 0.5 + 0.5) * wf;
                     cy = (ny * 0.5 + 0.5) * hf;
                     max_key = depth_key(max(0.01, d - radius * 0.95));
 
-                    // Pre-stamp coarse center (min_r >= 4) and fine center (min_r < 10) before intra-WG storageBarrier
-                    if (min_r >= 4.0) {
-                        let cu = cx * 0.25;
-                        let cv = cy * 0.25;
-                        let cr_x = rx_px * 0.25;
-                        let cr_y = ry_px * 0.25;
-                        let ccx4 = clamp(i32(floor(cu)), 0, i32(cw) - 1);
-                        let ccy4 = clamp(i32(floor(cv)), 0, i32(hiz_params.coarse_h) - 1);
-                        let cidx4 = c_off + u32(ccy4) * cw + u32(ccx4);
-                        let cur4 = atomicLoad(&hiz[cidx4]);
-                        if (cur4 >= max_key) {
-                            alive = false;
-                        } else {
-                            let dxc4 = (abs(f32(ccx4) + 0.5 - cu) + 0.5) / cr_x;
-                            let dyc4 = (abs(f32(ccy4) + 0.5 - cv) + 0.5) / cr_y;
-                            let r2c4 = dxc4 * dxc4 + dyc4 * dyc4;
-                            if (r2c4 < 0.96) {
-                                let ck4 = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c4) * 0.95));
-                                if (cur4 < ck4) { atomicMax(&hiz[cidx4], ck4); }
-                            }
-                        }
-                    }
-                    if (alive && min_r < 10.0) {
-                        let px_i = i32(floor(cx));
-                        let py_i = i32(floor(cy));
-                        px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
-                        px1 = min(i32(hiz_params.w) - 1, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
-                        py0 = max(0, max(i32(ceil(cy - ry_px - 0.52)), py_i - 8));
-                        py1 = min(i32(hiz_params.h) - 1, min(i32(floor(cy + ry_px - 0.48)), py_i + 8));
-                        if (px0 <= px1 && py0 <= py1) {
-                            let ccx = clamp(px_i, px0, px1);
-                            let ccy = clamp(py_i, py0, py1);
-                            center_idx = u32(ccy) * pw + u32(ccx);
-                            let cur0 = atomicLoad(&hiz[center_idx]);
-                            if (cur0 >= max_key) {
-                                alive = false;
-                            } else {
-                                has_fine = true;
-                                let dxc = (abs(f32(ccx) + 0.5 - cx) + 0.02) / rx_px;
-                                let dyc = (abs(f32(ccy) + 0.5 - cy) + 0.02) / ry_px;
-                                let r2c = dxc * dxc + dyc * dyc;
-                                if (r2c < 0.96) {
-                                    let ck = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c) * 0.95));
-                                    if (cur0 < ck) { atomicMax(&hiz[center_idx], ck); }
+                    if (min_r < 0.50) {
+                        let px = i32(floor(cx));
+                        let py = i32(floor(cy));
+                        if (px >= 0 && px < i32(hiz_params.w) && py >= 0 && py < i32(hiz_params.h)) {
+                            let dx = (abs(f32(px) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
+                            let dy = (abs(f32(py) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
+                            let r2 = dx * dx + dy * dy;
+                            if (r2 < 0.96) {
+                                let idx = u32(py) * pw + u32(px);
+                                let cur = atomicLoad(&hiz[idx]);
+                                if (cur < max_key) {
+                                    let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.95));
+                                    if (cur < key) { atomicMax(&hiz[idx], key); }
                                 }
                             }
-                        } else if (min_r < 4.0) {
-                            alive = false;
+                        }
+                        alive = false;
+                    } else {
+                        // Pre-stamp coarse center (min_r >= 4) and fine center (min_r < 10) before intra-WG storageBarrier
+                        if (min_r >= 4.0) {
+                            let cu = cx * 0.25;
+                            let cv = cy * 0.25;
+                            let cr_x = rx_px * 0.25;
+                            let cr_y = ry_px * 0.25;
+                            let ccx4 = clamp(i32(floor(cu)), 0, i32(cw) - 1);
+                            let ccy4 = clamp(i32(floor(cv)), 0, i32(hiz_params.coarse_h) - 1);
+                            let cidx4 = c_off + u32(ccy4) * cw + u32(ccx4);
+                            let cur4 = atomicLoad(&hiz[cidx4]);
+                            if (cur4 >= max_key) {
+                                alive = false;
+                            } else {
+                                let dxc4 = (abs(f32(ccx4) + 0.5 - cu) + 0.5) / cr_x;
+                                let dyc4 = (abs(f32(ccy4) + 0.5 - cv) + 0.5) / cr_y;
+                                let r2c4 = dxc4 * dxc4 + dyc4 * dyc4;
+                                if (r2c4 < 0.96) {
+                                    let ck4 = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c4) * 0.95));
+                                    if (cur4 < ck4) { atomicMax(&hiz[cidx4], ck4); }
+                                }
+                            }
+                        }
+                        if (alive && min_r < 10.0) {
+                            let px_i = i32(floor(cx));
+                            let py_i = i32(floor(cy));
+                            px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
+                            px1 = min(i32(hiz_params.w) - 1, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
+                            py0 = max(0, max(i32(ceil(cy - ry_px - 0.52)), py_i - 8));
+                            py1 = min(i32(hiz_params.h) - 1, min(i32(floor(cy + ry_px - 0.48)), py_i + 8));
+                            if (px0 <= px1 && py0 <= py1) {
+                                let ccx = clamp(px_i, px0, px1);
+                                let ccy = clamp(py_i, py0, py1);
+                                center_idx = u32(ccy) * pw + u32(ccx);
+                                let cur0 = atomicLoad(&hiz[center_idx]);
+                                if (cur0 >= max_key) {
+                                    alive = false;
+                                } else {
+                                    has_fine = true;
+                                    let dxc = (abs(f32(ccx) + 0.5 - cx) + 0.02) / rx_px;
+                                    let dyc = (abs(f32(ccy) + 0.5 - cy) + 0.02) / ry_px;
+                                    let r2c = dxc * dxc + dyc * dyc;
+                                    if (r2c < 0.96) {
+                                        let ck = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c) * 0.95));
+                                        if (cur0 < ck) { atomicMax(&hiz[center_idx], ck); }
+                                    }
+                                }
+                            } else if (min_r < 4.0) {
+                                alive = false;
+                            }
                         }
                     }
                 }
@@ -454,12 +473,11 @@ fn fs(input: VertexOutput) -> FragmentOutput {
     }
     let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
 
+    /*F16_FS_SHADE*/
     let ca = uniforms.fluid_params.z;
     let sa = uniforms.fluid_params.w;
     let l1 = vec3f(LIGHT1_SCALED.x * ca - LIGHT1_SCALED.z * sa, LIGHT1_SCALED.y, LIGHT1_SCALED.x * sa + LIGHT1_SCALED.z * ca);
     let l2 = vec3f(LIGHT2_SCALED.x * ca - LIGHT2_SCALED.z * sa, LIGHT2_SCALED.y, LIGHT2_SCALED.x * sa + LIGHT2_SCALED.z * ca);
-
-    /*F16_FS_SHADE*/
     let normal = vec3f(normalxy, normalz);
     let total_lighting = 0.4
         + max(0.0, dot(normal, l1))

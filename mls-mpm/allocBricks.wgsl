@@ -21,7 +21,6 @@ struct BrickVelMapAtomic {
 
 @group(0) @binding(0) var<storage, read> active_bins: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read_write> brick_mass: BrickMassAtomic;
-@group(0) @binding(2) var<storage, read_write> brick_vel: BrickVelMapAtomic;
 @group(0) @binding(3) var<storage, read_write> cur_indirect: array<atomic<u32>, 3>;
 @group(0) @binding(4) var<uniform> b6_indirect: vec4<u32>;
 @group(0) @binding(5) var<storage, read> bin_bounds: array<vec2<u32>>;
@@ -38,7 +37,6 @@ fn claimBrick(bx: u32, by: u32, bz: u32) {
             if (slot < pool_cap) {
                 let val = slot + 1u;
                 atomicStore(&brick_mass.map[bi], i32(val));
-                atomicStore(&brick_vel.map[bi], val);
                 atomicStore(&brick_vel_f16.map[bi], val);
                 brick_mass.bricks[slot] = (bx << 16u) | (by << 8u) | bz;
                 atomicAdd(&cur_indirect[0], 1u);

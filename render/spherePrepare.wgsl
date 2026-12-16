@@ -169,7 +169,7 @@ fn prepare(
     var is_visible = false;
     var view_pos = vec3f(0.0);
     var speed = 0.0;
-    var rect = 0xFF00FF00u;
+    var rect = select(0xFF00FF00u, 0x00FC0FC0u, uniforms.fluid_style != 0u);
 
     if (chunk_lin < n_chunks) {
         let span = surviving[1u + select(chunk_lin, n_chunks - 1u - chunk_lin, rev)];
@@ -371,9 +371,15 @@ fn prepare(
                                     let sc = vec2f(inv_rx, inv_ry);
                                     let lo = clamp((vec2f(f32(ox0), f32(oy0)) - RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
                                     let hi = clamp((vec2f(f32(ox1 + 1), f32(oy1 + 1)) + RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
-                                    let ql = vec2u(clamp(floor((lo + 1.0) * 127.5 - 0.05), vec2f(0.0), vec2f(255.0)));
-                                    let qh = vec2u(clamp(ceil((hi + 1.0) * 127.5 + 0.05), vec2f(0.0), vec2f(255.0)));
-                                    rect = ql.x | (qh.x << 8u) | (ql.y << 16u) | (qh.y << 24u);
+                                    if (uniforms.fluid_style != 0u) {
+                                        let ql6 = vec2u(clamp(floor((lo + 1.0) * 31.5 - 0.05), vec2f(0.0), vec2f(63.0)));
+                                        let qh6 = vec2u(clamp(ceil((hi + 1.0) * 31.5 + 0.05), vec2f(0.0), vec2f(63.0)));
+                                        rect = ql6.x | (qh6.x << 6u) | (ql6.y << 12u) | (qh6.y << 18u);
+                                    } else {
+                                        let ql = vec2u(clamp(floor((lo + 1.0) * 127.5 - 0.05), vec2f(0.0), vec2f(255.0)));
+                                        let qh = vec2u(clamp(ceil((hi + 1.0) * 127.5 + 0.05), vec2f(0.0), vec2f(255.0)));
+                                        rect = ql.x | (qh.x << 8u) | (ql.y << 16u) | (qh.y << 24u);
+                                    }
                                 }
                             }
                         }
@@ -401,13 +407,17 @@ fn prepare(
     if (is_visible) {
         var packed: u32;
         if (uniforms.fluid_style != 0u) {
-            packed = pack4x8unorm(vec4f(0.0, 0.0, 0.0, speed * 0.35));
+            let spd8 = u32(round(clamp(speed * 0.35, 0.0, 1.0) * 255.0));
+            packed = rect | (spd8 << 24u);
         } else {
             let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
             packed = pack4x8unorm(vec4f(color, speed * 0.35));
         }
-        visible[wg_base + local_slot] = VisibleInstance(view_pos, packed);
-        rects[wg_base + local_slot] = rect;
+        let slot = wg_base + local_slot;
+        visible[slot] = VisibleInstance(view_pos, packed);
+        if (uniforms.fluid_style == 0u) {
+            rects[slot] = rect;
+        }
     }
     /*END_COMPACT_BODY*/
 }

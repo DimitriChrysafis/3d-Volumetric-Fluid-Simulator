@@ -495,15 +495,24 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     }
 
     // 2. World-space Top Plinth: c=(114, top_y - 2.8, top_z - 8.5), inner b=(98.4, 3.2, 9.0), r=0.4
-    let w_inv = safeInvDir(rd);
-    let w_abs_inv = abs(w_inv);
     let plinth_c = vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5);
-    let plinth_b = vec3f(FLUME_HW + 2.4, 3.2, 9.0);
-    let tp = intersectRoundedBox(ro - plinth_c, rd, w_inv, w_abs_inv, plinth_b, 0.4, best_t);
-    if (tp >= 0.0 && tp < best_t) {
-        best_t = tp; hit_scene = true; hit_floor = false;
-        best_mat = MAT_SLATE; best_bid = 0;
-        win_c = plinth_c; win_b = plinth_b; win_in_flume = false;
+    let oc_p = ro - plinth_c;
+    let cyz = oc_p.y * rd.z - oc_p.z * rd.y;
+    let dyz2 = rd.y * rd.y + rd.z * rd.z;
+    if (cyz * cyz <= 102.5 * dyz2) {
+        let p_t = clamp(-dot(oc_p, rd), 0.0, best_t);
+        let p_near = oc_p + rd * p_t;
+        if (dot(p_near, p_near) <= 9900.0) {
+            let w_inv = safeInvDir(rd);
+            let w_abs_inv = abs(w_inv);
+            let plinth_b = vec3f(FLUME_HW + 2.4, 3.2, 9.0);
+            let tp = intersectRoundedBox(oc_p, rd, w_inv, w_abs_inv, plinth_b, 0.4, best_t);
+            if (tp >= 0.0 && tp < best_t) {
+                best_t = tp; hit_scene = true; hit_floor = false;
+                best_mat = MAT_SLATE; best_bid = 0;
+                win_c = plinth_c; win_b = plinth_b; win_in_flume = false;
+            }
+        }
     }
 
     let light_a = input.light_a;

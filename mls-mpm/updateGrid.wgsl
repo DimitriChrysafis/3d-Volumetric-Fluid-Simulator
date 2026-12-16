@@ -11,7 +11,6 @@ struct CellVel {
 }
 
 struct BrickVel {
-    map: array<u32, 35964>,
     cells: array<CellVel>,
 }
 
@@ -53,7 +52,7 @@ struct DuckSimParams {
     mother_bounce: f32,
 }
 
-@group(0) @binding(0) var<storage, read> brick_vel: BrickVel;
+@group(0) @binding(0) var<storage, read_write> brick_vel: BrickVel;
 @group(0) @binding(1) var<storage, read> brick_mass: BrickMass;
 @group(0) @binding(2) var<storage, read_write> brick_vel_f16: BrickVelF16;
 @group(0) @binding(3) var<uniform> blocks: BlockUniforms;
@@ -221,6 +220,7 @@ fn updateGrid(
         let m0 = brick_mass.cells[i0];
         if (m0 > 0) {
             brick_vel_f16.cells[i0] = processCell(i0, m0, x, y0, z, sdf_flags, nd);
+            brick_vel.cells[i0] = CellVel(0, 0, 0);
         } else {
             brick_vel_f16.cells[i0] = vec2<u32>(0u);
         }
@@ -231,6 +231,7 @@ fn updateGrid(
         let m1 = brick_mass.cells[i1];
         if (m1 > 0) {
             brick_vel_f16.cells[i1] = processCell(i1, m1, x, y1, z, sdf_flags, nd);
+            brick_vel.cells[i1] = CellVel(0, 0, 0);
         } else {
             brick_vel_f16.cells[i1] = vec2<u32>(0u);
         }

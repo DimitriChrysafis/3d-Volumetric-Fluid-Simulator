@@ -5,7 +5,6 @@ struct CellVelAtomic {
 }
 
 struct BrickVelAtomic {
-    map: array<u32, 35964>,
     cells: array<CellVelAtomic>,
 }
 
@@ -33,6 +32,7 @@ override dynamic_viscosity: f32 = 0.1;
 override box_x: i32 = 228;
 override box_y: i32 = 246;
 override box_z: i32 = 318;
+override blocks_x: u32 = 29u;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
 override p2g2_pair_scatter: bool = true;
@@ -50,11 +50,14 @@ var<workgroup> s_mass8: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 568>;
 var<workgroup> s_vx8: array<atomic<i32>, 568>;
 var<workgroup> s_vy8: array<atomic<i32>, 568>;
 var<workgroup> s_vz8: array<atomic<i32>, 568>;
+var<workgroup> s_bbase8: array<i32, 8>;
 
-var<workgroup> s_mass10: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 1010>;
-var<workgroup> s_vx10: array<atomic<i32>, 1010>;
-var<workgroup> s_vy10: array<atomic<i32>, 1010>;
-var<workgroup> s_vz10: array<atomic<i32>, 1010>;
+var<workgroup> s_mass10: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 1009>;
+var<workgroup> s_vx10: array<atomic<i32>, 1009>;
+var<workgroup> s_vy10: array<atomic<i32>, 1009>;
+var<workgroup> s_vz10: array<atomic<i32>, 1009>;
+var<workgroup> s_bbase27: array<i32, 27>;
+/*P2G2_SG_DECL*//*END_P2G2_SG_DECL*/
 
 struct VelCData { v: vec4f, a: vec4f, b: vec4f, }
 /*P2G2_HELPERS*/
@@ -378,6 +381,7 @@ fn scatterPair10(lbase: u32, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
     scatterPairRow10(bx2 + 10u, wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z);
     scatterPairRow10(bx2 + 20u, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z);
 }
+/*P2G2_SG_FUNCS*//*END_P2G2_SG_FUNCS*/
 
 fn p2gGlobal(pos: vec3f, data: VelCData, inv_fp: f32, inv_rest: f32, four_dt: f32) {
     let cell_idx = floor(pos);
@@ -453,6 +457,7 @@ fn p2gGlobal(pos: vec3f, data: VelCData, inv_fp: f32, inv_rest: f32, four_dt: f3
 fn p2g_2_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
+    /*P2G2_SG_PARAMS*//*END_P2G2_SG_PARAMS*/
 ) {
     let e = wg.x + wg.y * 32768u;
     if (e >= b6_indirect.w) { return; }
@@ -467,7 +472,22 @@ fn p2g_2_sub0(
     let oz = i32(origin & 1023u);
     let interior = ox >= 1 && ox + 6 < box_x && oy >= 1 && oy + 6 < box_y && oz >= 1 && oz + 6 < box_z;
     let inv_fp = 1.0 / fixed_point_multiplier;
-    let blocks_yz = blocks_y * blocks_z;
+    let bx0 = u32(max(ox - 1, 0)) >> 3u;
+    let by0 = u32(max(oy - 1, 0)) >> 3u;
+    let bz0 = u32(max(oz - 1, 0)) >> 3u;
+    if (lid < 8u) {
+        let bx = bx0 + ((lid >> 2u) & 1u);
+        let by = by0 + ((lid >> 1u) & 1u);
+        let bz = bz0 + (lid & 1u);
+        var base = -1;
+        if (bx < blocks_x && by < blocks_y && bz < blocks_z) {
+            let s1 = brick_mass.map[(bx * blocks_y + by) * blocks_z + bz];
+            if (s1 > 0) { base = (s1 - 1) << 9; }
+        }
+        s_bbase8[lid] = base;
+    }
+    /*P2G2_SG_STORE_NQ2*//*END_P2G2_SG_STORE_NQ2*/
+    workgroupBarrier();
 
     {
         let ty0 = (lid >> 3u) & 7u;
@@ -479,20 +499,17 @@ fn p2g_2_sub0(
         let yz_in = gy0 >= 0 && gy0 < box_y && gz0 >= 0 && gz0 < box_z;
         let ugy = u32(max(gy0, 0));
         let ugz = u32(max(gz0, 0));
-        let byz = (ugy >> 3u) * blocks_z + (ugz >> 3u);
+        let dbyz = (((ugy >> 3u) - by0) << 1u) | ((ugz >> 3u) - bz0);
         let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
-        var cur_bx = 0xFFFFFFFFu;
-        var cur_s1 = 0;
 
         if (interior) {
             let base_s = tx_init * 71u + base_si;
             for (var k = 0u; k < 4u; k++) {
-                let gx = u32(ox + i32(tx_init + k * 2u) - 1);
-                let nbx = gx >> 3u;
-                if (nbx != cur_bx) { cur_bx = nbx; cur_s1 = brick_mass.map[nbx * blocks_yz + byz]; }
+                let ugx = u32(ox + i32(tx_init + k * 2u) - 1);
+                let bbase = s_bbase8[(((ugx >> 3u) - bx0) << 2u) | dbyz];
                 let si = base_s + k * 142u;
-                if (cur_s1 > 0) {
-                    storeMass8(si, ((u32(cur_s1) - 1u) << 9u) | ((gx & 7u) << 6u) | lyz, inv_fp);
+                if (bbase >= 0) {
+                    storeMass8(si, u32(bbase) | ((ugx & 7u) << 6u) | lyz, inv_fp);
                 } else {
                     zeroMass8(si);
                 }
@@ -504,10 +521,9 @@ fn p2g_2_sub0(
                 let gx = ox + i32(tx) - 1;
                 if (yz_in && gx >= 0 && gx < box_x) {
                     let ugx = u32(gx);
-                    let nbx = ugx >> 3u;
-                    if (nbx != cur_bx) { cur_bx = nbx; cur_s1 = brick_mass.map[nbx * blocks_yz + byz]; }
-                    if (cur_s1 > 0) {
-                        storeMass8(si, ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | lyz, inv_fp);
+                    let bbase = s_bbase8[(((ugx >> 3u) - bx0) << 2u) | dbyz];
+                    if (bbase >= 0) {
+                        storeMass8(si, u32(bbase) | ((ugx & 7u) << 6u) | lyz, inv_fp);
                     } else {
                         zeroMass8(si);
                     }
@@ -517,7 +533,7 @@ fn p2g_2_sub0(
             }
         }
     }
-    workgroupBarrier();
+    /*P2G2_SUB0_SYNC*/workgroupBarrier();/*END_P2G2_SUB0_SYNC*/
 
     let count = end - start;
     let nq = ab.x >> 20u;
@@ -530,6 +546,7 @@ fn p2g_2_sub0(
     let inv_rest = 1.0 / rest_density;
     let four_dt = 4.0 * sim_state.sim_dt;
 
+    /*P2G2_SUB0_PAIRS*/
     for (var pi = lid; pi < np_all; pi += 128u) {
         let pa = group_perm[start + 2u * pi];
         let pb = group_perm[start + 2u * pi + 1u];
@@ -554,6 +571,7 @@ fn p2g_2_sub0(
             scatter8(lbase, wb, fb);
         }
     }
+    /*END_P2G2_SUB0_PAIRS*/
 
     let s_base_g = start + 2u * np_all;
     for (var si = lid; si < ns; si += 128u) {
@@ -586,10 +604,8 @@ fn p2g_2_sub0(
         let yz_in = gy0 >= 0 && gy0 < box_y && gz0 >= 0 && gz0 < box_z;
         let ugy = u32(max(gy0, 0));
         let ugz = u32(max(gz0, 0));
-        let byz = (ugy >> 3u) * blocks_z + (ugz >> 3u);
+        let dbyz = (((ugy >> 3u) - by0) << 1u) | ((ugz >> 3u) - bz0);
         let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
-        var cur_bx = 0xFFFFFFFFu;
-        var cur_s1 = 0;
         for (var k = 0u; k < 4u; k++) {
             let tx = tx_init + k * 2u;
             let si = tx * 71u + base_si;
@@ -601,10 +617,9 @@ fn p2g_2_sub0(
                     let gx = ox + i32(tx) - 1;
                     if (interior || (yz_in && gx >= 0 && gx < box_x)) {
                         let ugx = u32(gx);
-                        let nbx = ugx >> 3u;
-                        if (nbx != cur_bx) { cur_bx = nbx; cur_s1 = brick_mass.map[nbx * blocks_yz + byz]; }
-                        if (cur_s1 > 0) {
-                            let gi = ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | lyz;
+                        let bbase = s_bbase8[(((ugx >> 3u) - bx0) << 2u) | dbyz];
+                        if (bbase >= 0) {
+                            let gi = u32(bbase) | ((ugx & 7u) << 6u) | lyz;
                             if (vx != 0) { atomicAdd(&brick_vel.cells[gi].vx, vx); }
                             if (vy != 0) { atomicAdd(&brick_vel.cells[gi].vy, vy); }
                             if (vz != 0) { atomicAdd(&brick_vel.cells[gi].vz, vz); }
@@ -634,8 +649,25 @@ fn p2g_2_sub1(
     let oz = i32(orig & 1023u);
     let interior = ox >= 2 && ox + 7 < box_x && oy >= 2 && oy + 7 < box_y && oz >= 2 && oz + 7 < box_z;
     let inv_fp = 1.0 / fixed_point_multiplier;
-    var cur_bi = 0xFFFFFFFFu;
-    var cur_s1 = 0;
+    let bx0 = u32(max(ox - 2, 0)) >> 3u;
+    let by0 = u32(max(oy - 2, 0)) >> 3u;
+    let bz0 = u32(max(oz - 2, 0)) >> 3u;
+    if (lid < 27u) {
+        let dx = lid / 9u;
+        let rem = lid - dx * 9u;
+        let dy = rem / 3u;
+        let dz = rem - dy * 3u;
+        let bx = bx0 + dx;
+        let by = by0 + dy;
+        let bz = bz0 + dz;
+        var base = -1;
+        if (bx < blocks_x && by < blocks_y && bz < blocks_z) {
+            let s1 = brick_mass.map[(bx * blocks_y + by) * blocks_z + bz];
+            if (s1 > 0) { base = (s1 - 1) << 9; }
+        }
+        s_bbase27[lid] = base;
+    }
+    workgroupBarrier();
 
     if (interior) {
         for (var i = lid; i < 1000u; i += 256u) {
@@ -647,10 +679,9 @@ fn p2g_2_sub1(
             let ugx = u32(ox + i32(tx) - 2);
             let ugy = u32(oy + i32(ty) - 2);
             let ugz = u32(oz + i32(tz) - 2);
-            let bi = ((ugx >> 3u) * blocks_y + (ugy >> 3u)) * blocks_z + (ugz >> 3u);
-            if (bi != cur_bi) { cur_bi = bi; cur_s1 = brick_mass.map[bi]; }
-            if (cur_s1 > 0) {
-                let gi = ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
+            let bbase = s_bbase27[((ugx >> 3u) - bx0) * 9u + ((ugy >> 3u) - by0) * 3u + ((ugz >> 3u) - bz0)];
+            if (bbase >= 0) {
+                let gi = u32(bbase) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
                 storeMass10(si, gi, inv_fp);
             } else {
                 zeroMass10(si);
@@ -670,10 +701,9 @@ fn p2g_2_sub1(
                 let ugx = u32(gx);
                 let ugy = u32(gy);
                 let ugz = u32(gz);
-                let bi = ((ugx >> 3u) * blocks_y + (ugy >> 3u)) * blocks_z + (ugz >> 3u);
-                if (bi != cur_bi) { cur_bi = bi; cur_s1 = brick_mass.map[bi]; }
-                if (cur_s1 > 0) {
-                    let gi = ((u32(cur_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
+                let bbase = s_bbase27[((ugx >> 3u) - bx0) * 9u + ((ugy >> 3u) - by0) * 3u + ((ugz >> 3u) - bz0)];
+                if (bbase >= 0) {
+                    let gi = u32(bbase) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
                     storeMass10(si, gi, inv_fp);
                 } else {
                     zeroMass10(si);
@@ -743,35 +773,30 @@ fn p2g_2_sub1(
 
     workgroupBarrier();
 
-    {
-        var f_bi = 0xFFFFFFFFu;
-        var f_s1 = 0;
-        for (var i = lid; i < 1000u; i += 256u) {
-            let tx = (i * 41u) >> 12u;
-            let si = i + tx;
-            if (loadMass10(si) > 0.0) {
-                let vx = atomicLoad(&s_vx10[si]);
-                let vy = atomicLoad(&s_vy10[si]);
-                let vz = atomicLoad(&s_vz10[si]);
-                if ((vx | vy | vz) != 0) {
-                    let rem10 = i - tx * 100u;
-                    let ty = (rem10 * 205u) >> 11u;
-                    let tz = rem10 - ty * 10u;
-                    let gx = ox + i32(tx) - 2;
-                    let gy = oy + i32(ty) - 2;
-                    let gz = oz + i32(tz) - 2;
-                    if (interior || (gx >= 0 && gx < box_x && gy >= 0 && gy < box_y && gz >= 0 && gz < box_z)) {
-                        let ugx = u32(gx);
-                        let ugy = u32(gy);
-                        let ugz = u32(gz);
-                        let bi = ((ugx >> 3u) * blocks_y + (ugy >> 3u)) * blocks_z + (ugz >> 3u);
-                        if (bi != f_bi) { f_bi = bi; f_s1 = brick_mass.map[bi]; }
-                        if (f_s1 > 0) {
-                            let gi = ((u32(f_s1) - 1u) << 9u) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
-                            if (vx != 0) { atomicAdd(&brick_vel.cells[gi].vx, vx); }
-                            if (vy != 0) { atomicAdd(&brick_vel.cells[gi].vy, vy); }
-                            if (vz != 0) { atomicAdd(&brick_vel.cells[gi].vz, vz); }
-                        }
+    for (var i = lid; i < 1000u; i += 256u) {
+        let tx = (i * 41u) >> 12u;
+        let si = i + tx;
+        if (loadMass10(si) > 0.0) {
+            let vx = atomicLoad(&s_vx10[si]);
+            let vy = atomicLoad(&s_vy10[si]);
+            let vz = atomicLoad(&s_vz10[si]);
+            if ((vx | vy | vz) != 0) {
+                let rem10 = i - tx * 100u;
+                let ty = (rem10 * 205u) >> 11u;
+                let tz = rem10 - ty * 10u;
+                let gx = ox + i32(tx) - 2;
+                let gy = oy + i32(ty) - 2;
+                let gz = oz + i32(tz) - 2;
+                if (interior || (gx >= 0 && gx < box_x && gy >= 0 && gy < box_y && gz >= 0 && gz < box_z)) {
+                    let ugx = u32(gx);
+                    let ugy = u32(gy);
+                    let ugz = u32(gz);
+                    let bbase = s_bbase27[((ugx >> 3u) - bx0) * 9u + ((ugy >> 3u) - by0) * 3u + ((ugz >> 3u) - bz0)];
+                    if (bbase >= 0) {
+                        let gi = u32(bbase) | ((ugx & 7u) << 6u) | ((ugy & 7u) << 3u) | (ugz & 7u);
+                        if (vx != 0) { atomicAdd(&brick_vel.cells[gi].vx, vx); }
+                        if (vy != 0) { atomicAdd(&brick_vel.cells[gi].vy, vy); }
+                        if (vz != 0) { atomicAdd(&brick_vel.cells[gi].vz, vz); }
                     }
                 }
             }
