@@ -4,8 +4,8 @@
 //    with fmin2 fast reject and per-splat open-pixel quad rects, live cell_mass submergence probe
 // 2. Cached raymarched static scene pre-pass (runs ONLY when camera, slope, or wood planks change!)
 // 3. Particles Mode: Single TBDR-friendly render pass with optional shader-f16 flat varyings (32B vs 52B)
-// 4. Fluid Mode: Merged 4-MRT BG+Ducks+FluidDepth pass (TRANSIENT depth) -> GPU-Driven strided Thickness w/ quarter-res Early-Z ->
-//                Single-Pass Tiled Compute Narrow-Range Filter (classify -> H2 -> V2 -> fused H1+V1) -> f16/f32 Water Composite
+// 4. Fluid Mode: Optional BG+Ducks pass (skipped when 0 ducks) -> 5 B/px Fluid Depth+Speed pass (r8 + depth32f) ->
+//                GPU-Driven strided Thickness w/ quarter-res Early-Z -> Tiled Compute Narrow-Range Filter -> f16/f32 Water Composite
 
 import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216a';
 
@@ -14,7 +14,7 @@ export class FluidRenderer {
         device, canvas, presentationFormat,
         radius, fov, posBufs,
         renderUniformBuffer, blockBuffer, duckBuffer, gpuCaps = null,
-        cellMassBuffer = null, boxX = 228, boxY = 246, boxZ = 318, bins = null
+        cellMassBuffer = null, boxX = 228, boxY = 246, boxZ = 318, bins = null, opts = null
     ) {
         this.device = device;
         this.canvas = canvas;
@@ -50,6 +50,7 @@ export class FluidRenderer {
         this.fluidTargetsAllocated = false;
         this.thickStaticDepthValid = false;
         this.fastSmooth = false;
+        this.depthCopy = !!opts?.depthCopy;
         this.usingPrepareSubgroups = false;
         this.usingSphereF16 = false;
         this.usingCompositeF16 = false;
@@ -235,7 +236,7 @@ export class FluidRenderer {
                 { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
                 { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
                 { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-                { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+                { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
                 { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
                 { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
                 { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -468,12 +469,6 @@ export class FluidRenderer {
         }
 
         const prepareModule = (prepareFluidPipe && prepareParticlesPipe) ? null : this.device.createShaderModule({ label: 'spherePrepare', code: spherePrepare });
-        const bgFluidTargets = [
-            { format: this.presentationFormat },
-            { format: 'r32float' },
-            { format: 'r32float', writeMask: 0 },
-            { format: 'r8unorm', writeMask: 0 },
-        ];
 
         const isHighCapacity = this.particleCapacity >= 6000000;
         const thickStrideBytes = isHighCapacity ? 64 : 32;
@@ -498,9 +493,7 @@ export class FluidRenderer {
             this.bakeFoamLutPipeline,
             this.scenePipeline,
             this.blitPipeline,
-            this.blitFluidPipeline,
             this.duckPipeline,
-            this.duckFluidPipeline,
             this.spherePipeline,
             this.fluidDepthPipeline,
             this.downsampleStaticDepthPipeline,
@@ -587,18 +580,6 @@ export class FluidRenderer {
                 depthStencil: { depthWriteEnabled: true, depthCompare: 'always', format: 'depth32float' },
             }),
             this.device.createRenderPipelineAsync({
-                label: 'merged 4-MRT static scene blit pipeline',
-                layout: blitPipelineLayout,
-                vertex: { module: sceneModule, entryPoint: 'vs' },
-                fragment: {
-                    module: sceneModule,
-                    entryPoint: 'fs_blit_fluid',
-                    targets: bgFluidTargets,
-                },
-                primitive: { topology: 'triangle-list' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'always', format: 'depth32float' },
-            }),
-            this.device.createRenderPipelineAsync({
                 label: 'local-space rubber ducks pipeline',
                 layout: duckPipelineLayout,
                 vertex: { module: duckModule, entryPoint: 'vs' },
@@ -606,18 +587,6 @@ export class FluidRenderer {
                     module: duckModule,
                     entryPoint: 'fs',
                     targets: [{ format: this.presentationFormat }],
-                },
-                primitive: { topology: 'triangle-list', cullMode: 'front' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
-            }),
-            this.device.createRenderPipelineAsync({
-                label: 'merged 4-MRT rubber ducks pipeline',
-                layout: duckPipelineLayout,
-                vertex: { module: duckModule, entryPoint: 'vs' },
-                fragment: {
-                    module: duckModule,
-                    entryPoint: 'fs_fluid',
-                    targets: bgFluidTargets,
                 },
                 primitive: { topology: 'triangle-list', cullMode: 'front' },
                 depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
@@ -639,7 +608,7 @@ export class FluidRenderer {
                 depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
             }),
             this.device.createRenderPipelineAsync({
-                label: 'merged 4-MRT ssfr fluid depth+speed pipeline',
+                label: 'ssfr fluid depth+speed pipeline',
                 layout: ssfrUniformPipelineLayout,
                 vertex: {
                     module: ssfrModule,
@@ -649,15 +618,10 @@ export class FluidRenderer {
                 fragment: {
                     module: ssfrModule,
                     entryPoint: 'fs_depth',
-                    targets: [
-                        { format: this.presentationFormat, writeMask: 0 },
-                        { format: 'r32float', writeMask: 0 },
-                        { format: 'r32float' },
-                        { format: 'r8unorm' },
-                    ],
+                    targets: [{ format: 'r8unorm' }],
                 },
                 primitive: { topology: 'triangle-strip' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
+                depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
             }),
             this.device.createRenderPipelineAsync({
                 label: 'ssfr downsample static depth pipeline',
@@ -830,15 +794,17 @@ export class FluidRenderer {
             colorAttachments: [{ view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' }],
             depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
         };
-        // Merged 4-MRT BG + Ducks + Fluid Depth/Speed pass sharing TRANSIENT fluidZTex (13 B/px <= 32 B)
-        this._bgFluidDepthPassDesc = {
-            colorAttachments: [
-                { view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' },
-                { view: null, clearValue: { r: 0.0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-                { view: null, clearValue: { r: 1e5, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-                { view: null, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-            ],
-            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+        this._bgDucksPassDesc = {
+            colorAttachments: [{ view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' }],
+            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+        };
+        this._fluidDepthPassDescClear = {
+            colorAttachments: [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+        };
+        this._fluidDepthPassDescLoad = {
+            colorAttachments: [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+            depthStencilAttachment: { view: null, depthLoadOp: 'load', depthStoreOp: 'store' },
         };
         this._fluidThickPassDesc = {
             colorAttachments: [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
@@ -1004,7 +970,7 @@ export class FluidRenderer {
     destroyFluidTargets() {
         if (!this.fluidTargetsAllocated) return;
         this.bgColorTex.destroy();
-        this.bgDepthColorTex.destroy();
+        this.bgDepthZTex.destroy();
         this.fluidZTex.destroy();
         this.fluidDepthA.destroy();
         this.fluidDepthB.destroy();
@@ -1027,7 +993,6 @@ export class FluidRenderer {
         const tilesY = Math.ceil(h / 16);
         const numTiles = tilesX * tilesY;
         const speedRowWords = Math.ceil(w / 4);
-        const transientBit = this.gpuCaps.transientAttachment || 0;
 
         this.smoothTilesX = tilesX;
         this.smoothTilesY = tilesY;
@@ -1048,23 +1013,23 @@ export class FluidRenderer {
             format: this.presentationFormat,
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
         });
-        this.bgDepthColorTex = this.device.createTexture({
-            label: 'ssfr offscreen bg hw depth (r32f)',
-            size: [w, h, 1],
-            format: 'r32float',
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-        });
-        this.fluidZTex = this.device.createTexture({
-            label: 'ssfr merged transient hardware depth',
+        this.bgDepthZTex = this.device.createTexture({
+            label: 'ssfr offscreen bg depth (depth32f)',
             size: [w, h, 1],
             format: 'depth32float',
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | transientBit,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+        this.fluidZTex = this.device.createTexture({
+            label: 'ssfr fluid hardware depth',
+            size: [w, h, 1],
+            format: 'depth32float',
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
         });
         this.fluidDepthA = this.device.createTexture({
             label: 'ssfr fluid linear depth A',
             size: [w, h, 1],
             format: 'r32float',
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
         });
         this.fluidDepthB = this.device.createTexture({
             label: 'ssfr fluid linear depth B',
@@ -1114,7 +1079,7 @@ export class FluidRenderer {
         });
 
         this.bgColorView = this.bgColorTex.createView();
-        this.bgDepthColorView = this.bgDepthColorTex.createView();
+        this.bgDepthZView = this.bgDepthZTex.createView();
         this.fluidZView = this.fluidZTex.createView();
         this.fluidDepthAView = this.fluidDepthA.createView();
         this.fluidDepthBView = this.fluidDepthB.createView();
@@ -1122,30 +1087,33 @@ export class FluidRenderer {
         this.thickView = this.thickTex.createView();
         this.thickStaticDepthView = this.thickStaticDepthTex.createView();
 
-        this.smoothClassifyBG = this.device.createBindGroup({
+        const bgDepthViews = [this.cachedDepthView, this.bgDepthZView];
+        this.smoothClassifyBG = bgDepthViews.map((bgDepthView) => this.device.createBindGroup({
             layout: this.smoothClassifyPipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
                 { binding: 1, resource: { buffer: this.smoothParamsBuf } },
-                { binding: 2, resource: this.fluidDepthAView },
                 { binding: 5, resource: { buffer: this.smoothTileMaskBuf } },
                 { binding: 6, resource: { buffer: this.smoothActiveTilesBuf } },
                 { binding: 7, resource: { buffer: this.smoothTileIndirectBuf } },
+                { binding: 13, resource: this.fluidZView },
+                { binding: 14, resource: bgDepthView },
             ],
-        });
-        this.smoothH2BG = this.device.createBindGroup({
+        }));
+        this.smoothH2BG = bgDepthViews.map((bgDepthView) => this.device.createBindGroup({
             layout: this.smoothH2Pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
                 { binding: 1, resource: { buffer: this.smoothParamsBuf } },
-                { binding: 2, resource: this.fluidDepthAView },
                 { binding: 3, resource: this.fluidSpeedAView },
                 { binding: 4, resource: this.fluidDepthBView },
                 { binding: 9, resource: { buffer: this.smoothActiveTilesBuf } },
                 { binding: 11, resource: { buffer: this.fluidSpeedBufB } },
                 { binding: 12, resource: { buffer: this.smoothTileIndirectBuf } },
+                { binding: 13, resource: this.fluidZView },
+                { binding: 14, resource: bgDepthView },
             ],
-        });
+        }));
         this.smoothV2BG = this.device.createBindGroup({
             layout: this.smoothV2Pipeline.getBindGroupLayout(0),
             entries: [
@@ -1167,19 +1135,24 @@ export class FluidRenderer {
                 { binding: 1, resource: { buffer: this.smoothParamsBuf } },
                 { binding: 2, resource: this.fluidDepthAView },
                 { binding: 4, resource: this.fluidDepthBView },
+                { binding: 8, resource: { buffer: this.smoothTileMaskBuf } },
                 { binding: 9, resource: { buffer: this.smoothActiveTilesBuf } },
                 { binding: 12, resource: { buffer: this.smoothTileIndirectBuf } },
             ],
         });
 
-        const makeCompositeBG = (depthView) => this.device.createBindGroup({
+        const bgPairs = [
+            [this.cachedColorView, this.cachedDepthView],
+            [this.bgColorView, this.bgDepthZView],
+        ];
+        const makeCompositeBG = (depthView, bgColorView, bgDepthView) => this.device.createBindGroup({
             layout: this.ssfrCompositeLayout,
             entries: [
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
                 { binding: 1, resource: depthView },
                 { binding: 2, resource: { buffer: this.smoothTileMaskBuf } },
-                { binding: 3, resource: this.bgColorView },
-                { binding: 4, resource: this.bgDepthColorView },
+                { binding: 3, resource: bgColorView },
+                { binding: 4, resource: bgDepthView },
                 { binding: 5, resource: this.thickView },
                 { binding: 6, resource: this.linearSampler },
                 { binding: 7, resource: this.foamNoiseView },
@@ -1189,14 +1162,15 @@ export class FluidRenderer {
                 { binding: 12, resource: { buffer: this.smoothParamsBuf } },
             ],
         });
-        this.ssfrCompositeBindGroupFull = makeCompositeBG(this.fluidDepthBView);
-        this.ssfrCompositeBindGroupFast = makeCompositeBG(this.fluidDepthAView);
+        this.ssfrCompositeBindGroupFull = bgPairs.map(([c, d]) => makeCompositeBG(this.fluidDepthBView, c, d));
+        this.ssfrCompositeBindGroupFast = bgPairs.map(([c, d]) => makeCompositeBG(this.fluidDepthAView, c, d));
 
-        this._bgFluidDepthPassDesc.colorAttachments[0].view = this.bgColorView;
-        this._bgFluidDepthPassDesc.colorAttachments[1].view = this.bgDepthColorView;
-        this._bgFluidDepthPassDesc.colorAttachments[2].view = this.fluidDepthAView;
-        this._bgFluidDepthPassDesc.colorAttachments[3].view = this.fluidSpeedAView;
-        this._bgFluidDepthPassDesc.depthStencilAttachment.view = this.fluidZView;
+        this._bgDucksPassDesc.colorAttachments[0].view = this.bgColorView;
+        this._bgDucksPassDesc.depthStencilAttachment.view = this.bgDepthZView;
+        this._fluidDepthPassDescClear.colorAttachments[0].view = this.fluidSpeedAView;
+        this._fluidDepthPassDescClear.depthStencilAttachment.view = this.fluidZView;
+        this._fluidDepthPassDescLoad.colorAttachments[0].view = this.fluidSpeedAView;
+        this._fluidDepthPassDescLoad.depthStencilAttachment.view = this.fluidZView;
         this._fluidThickPassDesc.colorAttachments[0].view = this.thickView;
         this._fluidThickPassDesc.depthStencilAttachment.view = this.thickStaticDepthView;
         this._downsampleStaticDepthPassDesc.depthStencilAttachment.view = this.thickStaticDepthView;
@@ -1361,7 +1335,7 @@ export class FluidRenderer {
             label: 'cached scene depth',
             size: [w, h, 1],
             format: 'depth32float',
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
         });
 
         this.depthView = this.depthTex.createView();
@@ -1535,18 +1509,35 @@ export class FluidRenderer {
             }
             const visBuf = this.posBufs[this.lastCullPosIdx ^ 1];
 
-            // 1. Merged 4-MRT BG + Ducks + Fluid Surface Depth/Speed Pass (shared TRANSIENT fluidZTex!)
-            const depthPass = commandEncoder.beginRenderPass(
-                profiler ? profiler.withRenderTimestamps(this._bgFluidDepthPassDesc, 'render_fluidDepth') : this._bgFluidDepthPassDesc
-            );
-            depthPass.setPipeline(this.blitFluidPipeline);
-            depthPass.setBindGroup(0, this.blitBindGroup);
-            depthPass.draw(3);
+            const bgIdx = duckCount > 0 ? 1 : 0;
+
+            // 1A. Offscreen BG + Ducks pass (skipped completely when duckCount === 0)
             if (duckCount > 0) {
-                depthPass.setPipeline(this.duckFluidPipeline);
-                depthPass.setBindGroup(0, this.duckBindGroup);
-                depthPass.draw(36, duckCount);
+                const bgPass = commandEncoder.beginRenderPass(
+                    profiler ? profiler.withRenderTimestamps(this._bgDucksPassDesc, 'render_bgDucks') : this._bgDucksPassDesc
+                );
+                bgPass.setPipeline(this.blitPipeline);
+                bgPass.setBindGroup(0, this.blitBindGroup);
+                bgPass.draw(3);
+                bgPass.setPipeline(this.duckPipeline);
+                bgPass.setBindGroup(0, this.duckBindGroup);
+                bgPass.draw(36, duckCount);
+                bgPass.end();
             }
+
+            // 1B. Minimal-MRT 5 B/px Fluid Surface Depth + Speed Splat (r8unorm + depth32float)
+            const activeBgDepthTex = bgIdx ? this.bgDepthZTex : this.cachedDepthTex;
+            if (this.depthCopy) {
+                commandEncoder.copyTextureToTexture(
+                    { texture: activeBgDepthTex, aspect: 'all' },
+                    { texture: this.fluidZTex, aspect: 'all' },
+                    { width: this.texW, height: this.texH, depthOrArrayLayers: 1 },
+                );
+            }
+            const fluidDepthPassDesc = this.depthCopy ? this._fluidDepthPassDescLoad : this._fluidDepthPassDescClear;
+            const depthPass = commandEncoder.beginRenderPass(
+                profiler ? profiler.withRenderTimestamps(fluidDepthPassDesc, 'render_fluidDepth') : fluidDepthPassDesc
+            );
             depthPass.setPipeline(this.fluidDepthPipeline);
             depthPass.setBindGroup(0, this.ssfrUniformBindGroup);
             depthPass.setVertexBuffer(0, visBuf);
@@ -1569,7 +1560,7 @@ export class FluidRenderer {
                 ? profiler.beginCompute(commandEncoder, profiler.splitPasses ? 'render_smooth_classify' : 'render_smooth')
                 : commandEncoder.beginComputePass();
             sPass.setPipeline(this.smoothClassifyPipeline);
-            sPass.setBindGroup(0, this.smoothClassifyBG);
+            sPass.setBindGroup(0, this.smoothClassifyBG[bgIdx]);
             sPass.dispatchWorkgroups(this.smoothTilesX, this.smoothTilesY, 1);
 
             sPass.setPipeline(this.smoothFinalizePipeline);
@@ -1578,7 +1569,7 @@ export class FluidRenderer {
 
             if (profiler) sPass = profiler.nextCompute(commandEncoder, sPass, 'render_smooth_h2');
             sPass.setPipeline(this.smoothH2Pipeline);
-            sPass.setBindGroup(0, this.smoothH2BG);
+            sPass.setBindGroup(0, this.smoothH2BG[bgIdx]);
             sPass.dispatchWorkgroupsIndirect(this.smoothTileIndirectBuf, 0);
 
             if (profiler) sPass = profiler.nextCompute(commandEncoder, sPass, 'render_smooth_v2');
@@ -1601,7 +1592,7 @@ export class FluidRenderer {
                 profiler ? profiler.withRenderTimestamps(this._compositePassDesc, 'render_composite') : this._compositePassDesc
             );
             compPass.setPipeline(this.fluidCompositePipeline);
-            compPass.setBindGroup(0, this.fastSmooth ? this.ssfrCompositeBindGroupFast : this.ssfrCompositeBindGroupFull);
+            compPass.setBindGroup(0, (this.fastSmooth ? this.ssfrCompositeBindGroupFast : this.ssfrCompositeBindGroupFull)[bgIdx]);
             compPass.draw(3);
             compPass.end();
             return;

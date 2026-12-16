@@ -1,7 +1,7 @@
 // High-performance Photorealistic Screen-Space Fluid Rendering (SSFR)
 // Pipeline:
-//   1. Merged 4-MRT BG + Fluid Depth/Speed pass (bgColor + bgDepthColor r32f + fluidDepthA r32f + fluidSpeedA r8)
-//      sharing TRANSIENT depth32float -> hardware depth test replaces fs_depth BG textureLoad (0.0 LSB exact!)
+//   1. Minimal-MRT 5 B/px Fluid Depth+Speed pass (fluidSpeedA r8 + fluidZ depth32f; BG+Ducks pass skipped when 0 ducks)
+//      Raw linear fluid depth reconstructed directly from depth32float in ssfrSmooth.wgsl
 //   2. Half-res additive thickness (stride-32/64 + GPU drawIndirect args + static Early-Z depth)
 //   3. Single-pass tiled compute narrow-range filter in ssfrSmooth.wgsl (classify -> H2 -> V2 -> fused H1+V1)
 //   4. Physically-based water composite (optional f16 color path): above-water PBR + underwater Beer-Lambert/caustics/Snell's Window
@@ -56,7 +56,7 @@ fn linearize_depth(hw_depth: f32) -> f32 {
 }
 
 // =========================================================================
-// 1. FLUID SURFACE DEPTH + SPEED SPLAT (Draw 3 of merged 4-MRT BG+Fluid pass)
+// 1. FLUID SURFACE DEPTH + SPEED SPLAT (5 B/px: r8unorm speed + depth32float)
 // =========================================================================
 
 struct DepthVsOut {
@@ -67,8 +67,7 @@ struct DepthVsOut {
 }
 
 struct DepthFsOut {
-    @location(2) depth_out: vec4f,
-    @location(3) speed_out: vec4f,
+    @location(0) speed_out: vec4f,
     @builtin(frag_depth) frag_depth: f32,
 }
 
@@ -109,7 +108,6 @@ fn fs_depth(input: DepthVsOut) -> DepthFsOut {
     let vz = min(input.view_z + nz * r, -0.501);
     let hw_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
     return DepthFsOut(
-        vec4f(-vz, 0.0, 0.0, 1.0),
         vec4f(input.speed_norm, 0.0, 0.0, 1.0),
         hw_depth,
     );
@@ -252,7 +250,7 @@ struct SmoothParams {
 @group(0) @binding(1) var comp_depth_tex: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read> smooth_tile_mask: array<u32>;
 @group(0) @binding(3) var comp_bg_color_tex: texture_2d<f32>;
-@group(0) @binding(4) var comp_bg_depth_tex: texture_2d<f32>;
+@group(0) @binding(4) var comp_bg_depth_tex: texture_depth_2d;
 @group(0) @binding(5) var comp_thick_tex: texture_2d<f32>;
 @group(0) @binding(6) var linear_samp: sampler;
 @group(0) @binding(7) var comp_foam_tex: texture_2d<f32>;
@@ -423,7 +421,7 @@ fn shade_underwater_fluid(
                              + uniforms.view_matrix[2].xy * n_world_uw.z;
         let refr_uv_uw = clamp(uv + n_view_rip_uw_xy * vec2f(-0.022, 0.022), texel, vec2f(1.0) - texel);
         let refr_pix_uw = clamp(vec2i(refr_uv_uw * vec2f(dims)), vec2i(0), max_pix);
-        let r_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix_uw, 0).r;
+        let r_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix_uw, 0);
         var outside_col: c3;
         if (r_bg_hw > 1e-6 && linearize_depth(r_bg_hw) > d0) {
             outside_col = c3(textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv_uw, 0.0).rgb);
@@ -463,7 +461,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         if (sub_pix <= 0.0) {
             return vec4f(vec3f(bg_col), 1.0);
         }
-        let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0).r;
+        let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0);
         let d_bg = linearize_depth(bg_hw);
         let uw_col = shade_underwater_solid(
             bg_col, bg_hw, d_bg, input.cam_sim, input.ray_world_raw, ray_world, input.sun_dir, cf(uniforms.fluid_params.x), uniforms.sim_time,
@@ -471,7 +469,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         return vec4f(vec3f(highlight_rolloff(mix(bg_col, uw_col, cf(sub_pix)))), 1.0);
     }
 
-    let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0).r;
+    let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0);
     let d_bg = linearize_depth(bg_hw);
     let light_intensity = cf(uniforms.fluid_params.x);
     let t = uniforms.sim_time;
@@ -604,7 +602,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         var refr_bg_hw = bg_hw;
         var refr_bg_d = d_bg;
         if (refr_pix.x != pix.x || refr_pix.y != pix.y) {
-            refr_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix, 0).r;
+            refr_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix, 0);
             refr_bg_d = linearize_depth(refr_bg_hw);
         }
 

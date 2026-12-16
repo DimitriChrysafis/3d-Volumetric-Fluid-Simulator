@@ -605,17 +605,3 @@ fn fs_blit(input: BlitVsOut) -> SceneOut {
     let dep = textureLoad(cached_depth_tex, pix, 0);
     return SceneOut(col, dep);
 }
-
-struct BlitFluidOut {
-    @location(0) color: vec4f,
-    @location(1) bg_depth: vec4f,
-    @builtin(frag_depth) frag_depth: f32,
-}
-
-@fragment
-fn fs_blit_fluid(input: BlitVsOut) -> BlitFluidOut {
-    let pix = vec2i(input.pos.xy);
-    let col = textureLoad(cached_color_tex, pix, 0);
-    let dep = textureLoad(cached_depth_tex, pix, 0);
-    return BlitFluidOut(col, vec4f(dep, 0.0, 0.0, 0.0), dep);
-}

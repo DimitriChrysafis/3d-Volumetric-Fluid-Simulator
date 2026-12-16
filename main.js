@@ -119,12 +119,13 @@ async function init() {
     maxBuffersPerBindGroup: 8,
     maxStorageTexturesPerShaderStage: 4,
     maxStorageTexturesPerBindGroup: 4,
+    maxComputeWorkgroupStorageSize: 16384,
   };
   const requiredLimits = {};
   for (const [key, defaultVal] of Object.entries(coreLimitDefaults)) {
     const adapterVal = adapter.limits[key];
     if (typeof adapterVal === 'number' && adapterVal > defaultVal) {
-      requiredLimits[key] = adapterVal;
+      requiredLimits[key] = key === 'maxComputeWorkgroupStorageSize' ? Math.min(adapterVal, 32768) : adapterVal;
     }
   }
 
@@ -142,11 +143,15 @@ async function init() {
   const sgMin = adapter.info?.subgroupMinSize ?? 0;
   const sgMax = adapter.info?.subgroupMaxSize ?? 0;
   const hasSubgroups = device.features.has('subgroups');
-  const hasSubgroupId = hasSubgroups && (navigator.gpu.wgslLanguageFeatures?.has('subgroup_id') ?? false);
+  const wgslLang = navigator.gpu.wgslLanguageFeatures;
+  const hasSubgroupId = hasSubgroups && (wgslLang?.has('subgroup_id') ?? false);
+  const hasSubgroupUniformity = hasSubgroups && (wgslLang?.has('subgroup_uniformity') ?? false);
   const gpuCaps = {
     subgroups: hasSubgroups && sgMin >= 4 && sgMax <= 128,
     subgroupsMax32: hasSubgroups && sgMin >= 4 && sgMax <= 32,
     subgroupsScan256: hasSubgroupId && sgMin >= 16 && sgMax <= 128,
+    hasSubgroupId,
+    hasSubgroupUniformity,
     f16: device.features.has('shader-f16'),
     timestampQuery: device.features.has('timestamp-query'),
     transientAttachment: 'TRANSIENT_ATTACHMENT' in GPUTextureUsage ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0,
@@ -395,6 +400,9 @@ async function main() {
         b6IndirectBuffer: simulator.b6IndirectBuffer,
         maxActiveBins: simulator.maxActiveBins,
         groupPermBuffer: simulator.groupPermBuffer,
+      },
+      {
+        depthCopy: urlParams.get('depthCopy') === '1',
       }
     );
     await renderer.initialize();

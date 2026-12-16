@@ -262,12 +262,6 @@ struct DuckOut {
     @builtin(frag_depth) frag_depth: f32,
 }
 
-struct DuckFluidOut {
-    @location(0) color: vec4f,
-    @location(1) bg_depth: vec4f,
-    @builtin(frag_depth) frag_depth: f32,
-}
-
 fn evalDuckFragment(input: VsOut) -> DuckOut {
     let ro_l = input.ro_local;
     let rd_l = normalize(input.q_pos - ro_l);
@@ -395,10 +389,4 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
 @fragment
 fn fs(input: VsOut) -> DuckOut {
     return evalDuckFragment(input);
-}
-
-@fragment
-fn fs_fluid(input: VsOut) -> DuckFluidOut {
-    let r = evalDuckFragment(input);
-    return DuckFluidOut(r.color, vec4f(r.frag_depth, 0.0, 0.0, 0.0), r.frag_depth);
 }

@@ -1,8 +1,8 @@
 // Tiled Compute SSFR Narrow-Range Filter + Fused H1+V1 (100% Core WebGPU):
-// 1. classify_tiles   : 16x16 per-tile max coarse stride -> tile_mask + indirect active tile list (skips ~70-80% empty BG!)
+// 1. classify_tiles   : 16x16 per-tile max coarse stride from splat_depth vs bg_depth -> tile_mask + indirect active tile list
 // 2. smooth_h2        : active-tile indirect SMEM-staged horizontal coarse filter -> depth_b (r32f) + packed 4x u8 speed_buf_b
 // 3. smooth_v2        : active-tile indirect SMEM-staged vertical coarse filter (tile_mask guarded) -> depth_a + packed 4x u8 speed_buf_a
-// 4. smooth_hv1_fused : active-tile indirect 22x22 SMEM-staged fused H1+V1 fine filter (!fastSmooth) -> depth_b
+// 4. smooth_hv1_fused : active-tile indirect 22x22 SMEM-staged fused H1+V1 fine filter (tile_mask guarded, !fastSmooth) -> depth_b
 
 struct RenderUniforms {
     texel_size: vec2f,
@@ -49,6 +49,15 @@ const WS_FINE   = array<f32, 3>(0.85746492, 0.55315741, 0.29820525);
 @group(0) @binding(10) var<storage, read> speed_in: array<u32>;
 @group(0) @binding(11) var<storage, read_write> speed_out: array<u32>;
 @group(0) @binding(12) var<storage, read> tile_indirect_ro: array<u32>;
+@group(0) @binding(13) var splat_depth: texture_depth_2d;
+@group(0) @binding(14) var bg_depth: texture_depth_2d;
+
+fn rawFluidDepth(p: vec2i) -> f32 {
+    let hw = textureLoad(splat_depth, p, 0);
+    let bg = textureLoad(bg_depth, p, 0);
+    if (!(hw > bg)) { return 1e5; }
+    return uniforms.projection_matrix[3][2] / (hw + uniforms.projection_matrix[2][2]);
+}
 
 fn fluid_splat_radius() -> f32 {
     return select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
@@ -84,7 +93,7 @@ fn classify_tiles(
 
     var stride = 0u;
     if (px < params.w && py < params.h) {
-        let d0 = textureLoad(depth_in, vec2i(i32(px), i32(py)), 0).r;
+        let d0 = rawFluidDepth(vec2i(i32(px), i32(py)));
         if (d0 <= 9e4) {
             let r_world = fluid_splat_radius();
             let px_r = clamp(
@@ -157,7 +166,7 @@ fn smooth_h2(
         let gx = clamp(base_x + i32(sx) - halo, 0, max_x);
         let gy = clamp(base_y + i32(sy), 0, max_y);
         let p = vec2i(gx, gy);
-        let d = textureLoad(depth_in, p, 0).r;
+        let d = rawFluidDepth(p);
         s_d[idx] = d;
         if (d <= 9e4) {
             s_s[idx] = textureLoad(speed_tex_in, p, 0).r;
@@ -388,7 +397,12 @@ fn smooth_hv1_fused(
         let sx = idx - sy * 22u;
         let gx = clamp(base_x + i32(sx) - 3, 0, max_x);
         let gy = clamp(base_y + i32(sy) - 3, 0, max_y);
-        s_d22[idx] = textureLoad(depth_in, vec2i(gx, gy), 0).r;
+        let ti = (u32(gy) >> 4u) * params.tiles_x + (u32(gx) >> 4u);
+        var d = 1e5;
+        if (tile_mask_ro[ti] != 0u) {
+            d = textureLoad(depth_in, vec2i(gx, gy), 0).r;
+        }
+        s_d22[idx] = d;
     }
     workgroupBarrier();
 
