@@ -21,13 +21,13 @@ const AUTO_LEVELS = [
 ];
 
 function normalizeRenderScale(raw) {
-  if (raw === null || raw === undefined || raw === '') return 'Auto';
+  if (raw === null || raw === undefined || raw === '') return '1.0x';
   const s = String(raw).trim().toLowerCase();
   if (s === 'auto') return 'Auto';
   if (s === '0.5' || s === '0.5x') return '0.5x';
   if (s === '0.75' || s === '0.75x') return '0.75x';
   if (s === '1' || s === '1.0' || s === '1.0x') return '1.0x';
-  return 'Auto';
+  return '1.0x';
 }
 
 function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale = 1.0) {
@@ -41,14 +41,14 @@ function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale 
     const isDesktopReal = !gpuCaps.isFallback && !gpuCaps.isMobile;
     let effDpr, tierPx;
     if (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal) {
-      effDpr = Math.min(rawDpr, 2.0);
-      tierPx = 8.5e6;
+      effDpr = Math.min(rawDpr, 3.0);
+      tierPx = 16.0e6;
     } else if (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal) {
-      effDpr = Math.min(rawDpr, 1.5);
-      tierPx = 2.5e6;
+      effDpr = Math.min(rawDpr, 2.0);
+      tierPx = 4.5e6;
     } else {
-      effDpr = Math.min(rawDpr, 1.25);
-      tierPx = gpuCaps.isMobile ? 1.0e6 : 1.5e6;
+      effDpr = Math.min(rawDpr, 1.5);
+      tierPx = gpuCaps.isMobile ? 1.5e6 : 2.5e6;
     }
     let scale = 1.0;
     const uncappedPx = (effDpr * cssW) * (effDpr * cssH);
@@ -60,7 +60,7 @@ function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale 
       height = Math.max(Math.min(height, 256), Math.round(height * autoScale));
     }
   } else {
-    const effDpr = Math.min(rawDpr, 2.0);
+    const effDpr = Math.min(rawDpr, 3.0);
     const scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
     width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
     height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
@@ -1195,7 +1195,7 @@ async function main() {
       const gui = new window.dat.GUI({ width: 235 });
       fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(v => { applyFluidMode(v); camera.focusCanvas(); });
       addParticlesCtrl = gui.add(settings, 'addParticles').name('Add 1M Particles (A)');
-      renderScaleCtrl = gui.add(settings, 'renderScale', ['Auto', '1.0x', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
+      renderScaleCtrl = gui.add(settings, 'renderScale', ['1.0x', 'Auto', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
       fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { userTouchedFastSmooth = true; applyFastSmooth(v); camera.focusCanvas(); });
       movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(v => { applyMovableBlocks(v); camera.focusCanvas(); });
       gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(v => applySlope(v));
@@ -1425,13 +1425,13 @@ async function main() {
           lastFpsShown = fps;
         }
         if (settings.renderScale === 'Auto' && adaptiveEnabled && !settings.isPaused && !document.hidden && autoWarmupFrames >= 45 && frameMsEma >= 0) {
-          if (frameMsEma > 36.0) {
+          if (frameMsEma > 50.0) {
             slowWindows++;
             fastWindows = 0;
             if (slowWindows >= 3 && autoLevel < AUTO_LEVELS.length - 1 && (now - lastAutoStepMs) >= 3000) {
               applyAutoLevel(autoLevel + 1, now);
             }
-          } else if (frameMsEma < 22.0) {
+          } else if (frameMsEma < 28.0) {
             fastWindows++;
             slowWindows = 0;
             if (fastWindows >= 8 && autoLevel > 0 && (now - lastAutoStepMs) >= 3000) {
