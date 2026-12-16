@@ -7,8 +7,8 @@ import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
   FLUME_CENTER_X, FLUME_HALF_W, FLUME_MID_Y, FLUME_MID_Z,
-  MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG,
-  RIVER_CONFIG, slopeTrig, fromFlumeLocal, fromFlumeLocalInto,
+  MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
+  RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocal, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
 } from './scenes.js?v=20261216a';
 
@@ -289,8 +289,8 @@ async function main() {
     if (finalParticles !== requestedParticles) {
       console.warn(`Particle count ${requestedParticles.toLocaleString()} clamped to ${finalParticles.toLocaleString()} (GPU limit ${gpuMaxCap.toLocaleString()}).`);
     }
-    if (finalParticles !== 1000000) {
-      const scale = finalParticles / 1000000;
+    if (finalParticles !== 2000000) {
+      const scale = finalParticles / 2000000;
       RIVER_CONFIG.particles = finalParticles;
       RIVER_CONFIG.initialBurst = Math.min(finalParticles, Math.max(1, Math.round(RIVER_CONFIG.initialBurst * scale)));
       RIVER_CONFIG.emitRate = Math.max(1, Math.round(RIVER_CONFIG.emitRate * scale));
@@ -566,13 +566,14 @@ async function main() {
       const count = Math.min(batch, room);
       if (!ensureDuckCapacity(simulator.duckCount + count)) return;
       const flock = new Array(count);
+      const lipY = waterfallLipY(flumeTrig);
       for (let i = 0; i < count; i++) {
         duckSpawnCounter++;
         const duck = createRandomTopDuck(duckSpawnCounter, slopeDeg);
         const band = (i + Math.random() * 0.75) / count;
         const x = 26.0 + band * 176.0;
-        const qz = -126.0 + Math.random() * 18.0;
-        duck.pos = fromFlumeLocal(x, 11.5 + (i % 3) * 1.4, qz, flumeTrig);
+        const z = flumeTrig.topZ - 12.0 + Math.random() * 8.0;
+        duck.pos = [x, lipY + 7.5 + (i % 3) * 1.4, z];
         flock[i] = duck;
       }
       simulator.spawnDuckFlock(flock);
@@ -688,7 +689,7 @@ async function main() {
 
       const minX = FLUME_CENTER_X - FLUME_HALF_W + a.halfX;
       const maxX = FLUME_CENTER_X + FLUME_HALF_W - a.halfX;
-      const minS = -108.0 + a.halfZ;
+      const minS = -90.0 + a.halfZ;
       const maxS = 120.0 - a.halfZ;
       x = Math.max(minX, Math.min(maxX, x));
       s = Math.max(minS, Math.min(maxS, s));
@@ -736,8 +737,8 @@ async function main() {
     function pickTargetInto(clientX, clientY) {
       computeSimRayInto(canvasRect, clientX, clientY, _rayRo, _rayRd);
       _motherCenter[0] = FLUME_CENTER_X;
-      _motherCenter[1] = flumeTrig.topY + 12.2;
-      _motherCenter[2] = flumeTrig.topZ - 8.5;
+      _motherCenter[1] = waterfallLipY(flumeTrig) + WATERFALL_BACK_WALL_H + 12.2;
+      _motherCenter[2] = flumeTrig.topZ - 21.0;
       const tMother = raySphereIntersect(_rayRo, _rayRd, _motherCenter, 17.0);
 
       let bestIdx = -1;
@@ -1183,8 +1184,8 @@ async function main() {
       const cy = canvasRect.top + canvasRect.height * 0.5;
       computeSimRayInto(canvasRect, cx, cy, _rayRo, _rayRd);
       _motherCenter[0] = FLUME_CENTER_X;
-      _motherCenter[1] = flumeTrig.topY + 12.2;
-      _motherCenter[2] = flumeTrig.topZ - 8.5;
+      _motherCenter[1] = waterfallLipY(flumeTrig) + WATERFALL_BACK_WALL_H + 12.2;
+      _motherCenter[2] = flumeTrig.topZ - 21.0;
       if (raySphereIntersect(_rayRo, _rayRd, _motherCenter, 17.0) > 0) {
         simulator.motherBounce = 1.0;
         triggerDropDuckFlock(8);

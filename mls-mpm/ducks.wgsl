@@ -68,7 +68,7 @@ fn updateDucks(
             let bounce = dparams.mother_bounce;
             let t = f32(dparams.frame_seed) * 0.045;
             let idle_bob = sin(t) * 0.42;
-            d.pos = vec3f(FLUME_CX, blocks.top_y + 0.8 + d.scale * 0.56 + idle_bob + bounce * 6.8, blocks.top_z - 7.5);
+            d.pos = vec3f(FLUME_CX, wfLipY() + WF_BACK_H + 0.8 + d.scale * 0.56 + idle_bob + bounce * 6.8, blocks.top_z - 21.0);
             d.vel = vec3f(0.0);
             d.yaw = sin(t * 0.55) * 0.14;
             d.pitch = -0.14 * bounce + sin(t * 0.8) * 0.03;
@@ -262,7 +262,7 @@ fn updateDucks(
     var ql = toFlumeLocal(d.pos);
     let cnt = min(blocks.count, 8u);
     let all_planks = select((1u << cnt) - 1u, 0u, cnt == 0u);
-    let hit = evalSceneSdfHit(d.pos, ql, 0x100u | all_planks, duck_r);
+    let hit = evalSceneSdfHit(d.pos, ql, 0x500u | all_planks, duck_r);
     if (hit.x < duck_r) {
         let n = hit.yzw;
         d.pos += n * (duck_r - hit.x);
@@ -276,20 +276,19 @@ fn updateDucks(
         ql = toFlumeLocal(d.pos);
     }
 
-    let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
 
-    if (ql.z < 134.0 && ql.y < flume_r) {
+    if (ql.z < 134.0 && ql.z > -135.0 && ql.y < flume_r) {
         d.pos += deck_n * (flume_r - ql.y);
         let vn = dot(d.vel, deck_n);
         if (vn < 0.0) {
             d.vel -= deck_n * (1.28 * vn);
         }
     }
-    if (ql.z < -131.5) {
-        d.pos += deck_t * (-131.5 - ql.z);
-        let vt = dot(d.vel, deck_t);
-        if (vt < 0.0) { d.vel -= deck_t * (1.35 * vt); }
+    let duck_back = wfSpillBackZ() + duck_r * 0.65;
+    if (d.pos.z < duck_back) {
+        d.pos.z = duck_back;
+        d.vel.z = abs(d.vel.z) * 0.45;
     }
     let min_x = 18.8 + duck_r * 0.75;
     let max_x_w = 209.2 - duck_r * 0.75;

@@ -1,6 +1,6 @@
-// Analytic studio renderer for the wall-free slanted deck and tall snap-together wood planks.
-// - Exact analytic intersectRoundedBox + tight flume OBB (0 SDF march steps!) + 0-tap analytic bevel normals
-// - Flume-local cone-padded 11-bit primitive mask calcSoftShadow (-95 to -98% primitive evals!),
+// Analytic studio renderer for the wall-free slanted deck, 76-unit waterfall cliff & ledges, and tall wood planks.
+// - Exact analytic intersectRoundedBox + tight flume OBB & waterfall AABB (0 SDF march steps!) + 0-tap analytic bevel normals
+// - Cone-padded 11-bit primitive mask calcSoftShadow (deck, rails, planks, waterfall cliff & ledges),
 //   plank bounding radii hoisted to flat varyings (0 per-pixel sqrt)
 // - Bit-exact flat-deck calcAO fast-out + plank pre-mask + flat-hoisted lights + squaring-chain pow()
 // Prepended with mls-mpm/sceneSdf.wgsl at pipeline creation.
@@ -230,81 +230,92 @@ fn slabTestPad(ro_c: vec3f, inv: vec3f, abs_inv: vec3f, B: vec3f, pad: f32) -> v
     return vec2f(max(max(t1.x, t1.y), t1.z), min(min(t2.x, t2.y), t2.z));
 }
 
-// Flume-local cone-padded 11-bit primitive-masked soft shadow (-95% to -98% primitive evals!)
+// Cone-padded 11-bit primitive-masked soft shadow (flume deck, rails, planks + world-space waterfall assembly)
 fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f, plank_r0: vec4f, plank_r1: vec4f) -> f32 {
     let qo = toFlumeLocal(ro);
     let q_abs_inv = abs(q_inv);
-    let c_obb = vec3f(0.0, 5.6, -8.7);
-    let pad_obb = clamp(dot(c_obb - qo, q_rd) + 240.0, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-    let h_obb = slabTestPad(qo - c_obb, q_inv, q_abs_inv, vec3f(98.85, 23.5, 147.4), pad_obb);
-    if (!(h_obb.x < h_obb.y && h_obb.y > 1.2 && h_obb.x < 340.0)) {
-        return 1.0;
-    }
+    let c_obb = vec3f(0.0, 11.1, 0.0);
+    let pad_obb = clamp(dot(c_obb - qo, q_rd) + 172.0, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+    let h_obb = slabTestPad(qo - c_obb, q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), pad_obb);
+    let obb_hit = h_obb.x < h_obb.y && h_obb.y > 1.2 && h_obb.x < 340.0;
 
     let w_abs_inv = abs(w_inv);
+    let lip_y = wfLipY();
+    let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.2), blocks.top_y - 7.0, blocks.top_z - 26.5);
+    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 39.5);
+    let wf_c = 0.5 * (wf_min + wf_max);
+    let wf_b = 0.5 * (wf_max - wf_min);
 
     var mask = 0u;
     var t_lo = 340.0;
     var t_hi = 0.0;
-    let up_clear = q_rd.y >= 0.15;
 
-    // Bit 8: deck (c = (0, -3.2, 0), B = (97.4, 3.6, 138.4), R = 169.3)
-    if (!(up_clear && qo.y > 0.35)) {
-        let c_d = vec3f(0.0, -3.2, 0.0);
-        let pad = clamp(dot(c_d - qo, q_rd) + 169.3, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-        let h = slabTestPad(qo - c_d, q_inv, q_abs_inv, vec3f(97.4, 3.6, 138.4), pad);
-        if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
-            mask |= 0x100u;
-            t_lo = min(t_lo, max(1.2, h.x));
-            t_hi = max(t_hi, min(340.0, h.y));
-        }
-    }
-    // Bit 9: left & right rails (c = (+/-97.4, 0.45, 0), B = (1.45, 1.40, 138.65), R = 138.7)
-    if (!(up_clear && qo.y > 1.85)) {
-        let c_r0 = vec3f(-97.4, 0.45, 0.0);
-        let pad0 = clamp(dot(c_r0 - qo, q_rd) + 138.7, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-        let h0 = slabTestPad(qo - c_r0, q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad0);
-        var rail_hit = h0.x < h0.y && h0.y > 1.2 && h0.x < 340.0;
-        if (rail_hit) {
-            t_lo = min(t_lo, max(1.2, h0.x));
-            t_hi = max(t_hi, min(340.0, h0.y));
-        }
-        let c_r1 = vec3f(97.4, 0.45, 0.0);
-        let pad1 = clamp(dot(c_r1 - qo, q_rd) + 138.7, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-        let h1 = slabTestPad(qo - c_r1, q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad1);
-        if (h1.x < h1.y && h1.y > 1.2 && h1.x < 340.0) {
-            rail_hit = true;
-            t_lo = min(t_lo, max(1.2, h1.x));
-            t_hi = max(t_hi, min(340.0, h1.y));
-        }
-        if (rail_hit) { mask |= 0x200u; }
-    }
-    // Bit 10: world-space top plinth (c = (114, top_y - 2.8, top_z - 8.5), B = (98.8, 3.6, 9.4), R = 99.4)
-    if (!(rd.y >= 0.15 && ro.y > blocks.top_y + 0.8)) {
-        let c_p = vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5);
-        let pad = clamp(dot(c_p - ro, rd) + 99.4, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-        let h = slabTestPad(ro - c_p, w_inv, w_abs_inv, vec3f(98.8, 3.6, 9.4), pad);
-        if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
+    // Bit 10: world-space waterfall assembly (cliff monolith, rear headwall, upper curbs, 6 staggered ledges)
+    if (!(rd.y >= 0.15 && ro.y > lip_y + 8.5)) {
+        let wf_R = length(wf_b);
+        let pad_wf = clamp(dot(wf_c - ro, rd) + wf_R, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+        let h_wf = slabTestPad(ro - wf_c, w_inv, w_abs_inv, wf_b, pad_wf);
+        if (h_wf.x < h_wf.y && h_wf.y > 1.2 && h_wf.x < 340.0) {
             mask |= 0x400u;
-            t_lo = min(t_lo, max(1.2, h.x));
-            t_hi = max(t_hi, min(340.0, h.y));
+            t_lo = min(t_lo, max(1.2, h_wf.x));
+            t_hi = max(t_hi, min(340.0, h_wf.y));
         }
     }
-    // Bits 0..7: wood planks
-    let cnt = min(blocks.count, 8u);
-    if (!(up_clear && qo.y > 29.0)) {
-        for (var i = 0u; i < cnt; i++) {
-            let blk = blocks.items[i];
-            let hh = blk.height * 0.5;
-            let c_b = vec3f(blk.pos.x - FLUME_CX, hh, blk.blk_qz);
-            let B_b = vec3f(blk.half_x, hh, blk.half_z);
-            let R_b = select(plank_r1[i & 3u], plank_r0[i & 3u], i < 4u);
-            let pad = clamp(dot(c_b - qo, q_rd) + R_b, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h = slabTestPad(qo - c_b, q_inv, q_abs_inv, B_b, pad);
+
+    if (!obb_hit && mask == 0u) {
+        return 1.0;
+    }
+
+    if (obb_hit) {
+        let up_clear = q_rd.y >= 0.15;
+
+        // Bit 8: deck (c = (0, -3.2, 0), B = (97.4, 3.6, 138.4), R = 169.3)
+        if (!(up_clear && qo.y > 0.35)) {
+            let c_d = vec3f(0.0, -3.2, 0.0);
+            let pad = clamp(dot(c_d - qo, q_rd) + 169.3, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+            let h = slabTestPad(qo - c_d, q_inv, q_abs_inv, vec3f(97.4, 3.6, 138.4), pad);
             if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
-                mask |= (1u << i);
+                mask |= 0x100u;
                 t_lo = min(t_lo, max(1.2, h.x));
                 t_hi = max(t_hi, min(340.0, h.y));
+            }
+        }
+        // Bit 9: left & right rails (c = (+/-97.4, 0.45, 0), B = (1.45, 1.40, 138.65), R = 138.7)
+        if (!(up_clear && qo.y > 1.85)) {
+            let c_r0 = vec3f(-97.4, 0.45, 0.0);
+            let pad0 = clamp(dot(c_r0 - qo, q_rd) + 138.7, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+            let h0 = slabTestPad(qo - c_r0, q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad0);
+            var rail_hit = h0.x < h0.y && h0.y > 1.2 && h0.x < 340.0;
+            if (rail_hit) {
+                t_lo = min(t_lo, max(1.2, h0.x));
+                t_hi = max(t_hi, min(340.0, h0.y));
+            }
+            let c_r1 = vec3f(97.4, 0.45, 0.0);
+            let pad1 = clamp(dot(c_r1 - qo, q_rd) + 138.7, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+            let h1 = slabTestPad(qo - c_r1, q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad1);
+            if (h1.x < h1.y && h1.y > 1.2 && h1.x < 340.0) {
+                rail_hit = true;
+                t_lo = min(t_lo, max(1.2, h1.x));
+                t_hi = max(t_hi, min(340.0, h1.y));
+            }
+            if (rail_hit) { mask |= 0x200u; }
+        }
+        // Bits 0..7: wood planks
+        let cnt = min(blocks.count, 8u);
+        if (!(up_clear && qo.y > 29.0)) {
+            for (var i = 0u; i < cnt; i++) {
+                let blk = blocks.items[i];
+                let hh = blk.height * 0.5;
+                let c_b = vec3f(blk.pos.x - FLUME_CX, hh, blk.blk_qz);
+                let B_b = vec3f(blk.half_x, hh, blk.half_z);
+                let R_b = select(plank_r1[i & 3u], plank_r0[i & 3u], i < 4u);
+                let pad = clamp(dot(c_b - qo, q_rd) + R_b, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+                let h = slabTestPad(qo - c_b, q_inv, q_abs_inv, B_b, pad);
+                if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
+                    mask |= (1u << i);
+                    t_lo = min(t_lo, max(1.2, h.x));
+                    t_hi = max(t_hi, min(340.0, h.y));
+                }
             }
         }
     }
@@ -314,6 +325,12 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
     }
 
     let plank_mask = mask & 0xFFu;
+    let wf_h = max(0.0, lip_y - blocks.top_y);
+    let wf_has_ledges = wf_h >= 26.0;
+    let tz = blocks.top_z;
+    let ledge_c = vec3f(105.5, lip_y - 0.50 * wf_h - 0.2, tz + 15.5);
+    let ledge_b = vec3f(88.0, 0.26 * wf_h + 4.2, 15.7);
+
     var res = 1.0;
     var t = t_lo;
     for (var step = 0; step < 16; step++) {
@@ -327,7 +344,16 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
         }
         if ((mask & 0x400u) != 0u) {
             let pw = ro + rd * t;
-            h = min(h, sdBox(pw - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4);
+            var d_wf = evalWaterfallDist(pw);
+            if (wf_has_ledges && !(pw.z > tz - 4.0 && pw.z < tz + 43.0 && pw.y < lip_y + 2.0 && pw.y > blocks.top_y - 4.0)) {
+                let ledge_lb = sdBox(pw - ledge_c, ledge_b);
+                if (ledge_lb < min(h, d_wf)) {
+                    for (var k = 3u; k < 9u; k++) {
+                        d_wf = min(d_wf, evalWfBoxDist(pw, k));
+                    }
+                }
+            }
+            h = min(h, d_wf);
         }
         if (plank_mask != 0u) {
             let px = q.x + FLUME_CX;
@@ -354,7 +380,7 @@ fn calcAO(pos: vec3f, nor: vec3f, best_bid: i32) -> f32 {
     var pmask = 0u;
     var near_flat = false;
     var other_near = false;
-    let on_flat_deck = abs(q0.y - 0.4) < 0.15 && abs(q0.x) < 87.8 && q0.z > -128.0 && q0.z < 129.8;
+    let on_flat_deck = abs(q0.y - 0.4) < 0.15 && abs(q0.x) < 87.8 && q0.z > -98.0 && q0.z < 129.8;
     for (var i = 0u; i < cnt; i++) {
         let blk = blocks.items[i];
         let dx = abs(pos.x - blk.pos.x) - blk.half_x;
@@ -372,7 +398,7 @@ fn calcAO(pos: vec3f, nor: vec3f, best_bid: i32) -> f32 {
     if (on_flat_deck && !near_flat) {
         return 1.0;
     }
-    if (best_bid > 0 && !other_near && qn.y >= -0.01 && q0.y > 10.2 && q0.z > -116.0) {
+    if (best_bid > 0 && !other_near && qn.y >= -0.01 && q0.y > 10.2 && q0.z > -98.0) {
         return 1.0;
     }
     var occ = 0.0;
@@ -402,7 +428,7 @@ fn woodGrain(p: vec3f) -> f32 {
 
 fn materialAlbedo(mat: f32, p: vec3f) -> vec4f {
     if (mat == MAT_SLATE) {
-        let subtle = 0.97 + 0.03 * sin(p.x * 0.15 + p.z * 0.12);
+        let subtle = 0.95 + 0.03 * sin(p.y * 0.45 + sin(p.x * 0.09) * 1.4) + 0.02 * sin(p.x * 0.15 + p.z * 0.12);
         return vec4f(vec3f(0.24, 0.27, 0.32) * subtle, 0.10);
     }
     if (mat == MAT_TRIM) {
@@ -494,23 +520,42 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         }
     }
 
-    // 2. World-space Top Plinth: c=(114, top_y - 2.8, top_z - 8.5), inner b=(98.4, 3.2, 9.0), r=0.4
-    let plinth_c = vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5);
-    let oc_p = ro - plinth_c;
-    let cyz = oc_p.y * rd.z - oc_p.z * rd.y;
-    let dyz2 = rd.y * rd.y + rd.z * rd.z;
-    if (cyz * cyz <= 102.5 * dyz2) {
-        let p_t = clamp(-dot(oc_p, rd), 0.0, best_t);
-        let p_near = oc_p + rd * p_t;
-        if (dot(p_near, p_near) <= 9900.0) {
-            let w_inv = safeInvDir(rd);
-            let w_abs_inv = abs(w_inv);
-            let plinth_b = vec3f(FLUME_HW + 2.4, 3.2, 9.0);
-            let tp = intersectRoundedBox(oc_p, rd, w_inv, w_abs_inv, plinth_b, 0.4, best_t);
-            if (tp >= 0.0 && tp < best_t) {
-                best_t = tp; hit_scene = true; hit_floor = false;
-                best_mat = MAT_SLATE; best_bid = 0;
-                win_c = plinth_c; win_b = plinth_b; win_in_flume = false;
+    // 2. World-space Waterfall Assembly (cliff monolith, rear headwall, upper curbs, 6 staggered ledges)
+    let lip_y = wfLipY();
+    let wf_h = wfHeight();
+    let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.2), blocks.top_y - 7.0, blocks.top_z - 26.5);
+    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 39.5);
+    let wf_c = 0.5 * (wf_min + wf_max);
+    let wf_b = 0.5 * (wf_max - wf_min);
+    let w_inv = safeInvDir(rd);
+    let w_abs_inv = abs(w_inv);
+    let wf_h_hit = slabTestPad(ro - wf_c, w_inv, w_abs_inv, wf_b, 0.0);
+    if (wf_h_hit.x < wf_h_hit.y && wf_h_hit.y > 0.0 && wf_h_hit.x < best_t) {
+        let max_k = select(3u, 9u, wf_h >= 26.0);
+        for (var k = 0u; k < max_k; k++) {
+            let wb = wfBoxByIdx(k);
+            if (k == 2u) {
+                let c_l = vec3f(FLUME_CX - wb.c.x, wb.c.y, wb.c.z);
+                let tl = intersectRoundedBox(ro - c_l, rd, w_inv, w_abs_inv, wb.b, wb.r, best_t);
+                if (tl >= 0.0 && tl < best_t) {
+                    best_t = tl; hit_scene = true; hit_floor = false;
+                    best_mat = wb.mat; best_bid = 0;
+                    win_c = c_l; win_b = wb.b; win_in_flume = false;
+                }
+                let c_r = vec3f(FLUME_CX + wb.c.x, wb.c.y, wb.c.z);
+                let tr = intersectRoundedBox(ro - c_r, rd, w_inv, w_abs_inv, wb.b, wb.r, best_t);
+                if (tr >= 0.0 && tr < best_t) {
+                    best_t = tr; hit_scene = true; hit_floor = false;
+                    best_mat = wb.mat; best_bid = 0;
+                    win_c = c_r; win_b = wb.b; win_in_flume = false;
+                }
+            } else {
+                let tw = intersectRoundedBox(ro - wb.c, rd, w_inv, w_abs_inv, wb.b, wb.r, best_t);
+                if (tw >= 0.0 && tw < best_t) {
+                    best_t = tw; hit_scene = true; hit_floor = false;
+                    best_mat = wb.mat; best_bid = 0;
+                    win_c = wb.c; win_b = wb.b; win_in_flume = false;
+                }
             }
         }
     }

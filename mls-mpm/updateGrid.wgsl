@@ -125,9 +125,9 @@ fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd
     let vz = f32(cv.vz) * inv_mass;
     var v = vec3f(vx, vy, vz);
 
-    if ((sdf_flags & 0x1FFu) != 0u || nd > 0u) {
+    if ((sdf_flags & 0x5FFu) != 0u || nd > 0u) {
         let p = vec3f(f32(ix), f32(iy), f32(iz));
-        if ((sdf_flags & 0x1FFu) != 0u) {
+        if ((sdf_flags & 0x5FFu) != 0u) {
             let q = toFlumeLocal(p);
             let hit = evalSceneSdfHit(p, q, sdf_flags, 0.75);
             if (hit.x < 0.75) {

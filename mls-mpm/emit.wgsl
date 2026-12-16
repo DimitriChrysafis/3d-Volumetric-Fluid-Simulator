@@ -11,8 +11,8 @@ struct EmitParams {
 }
 
 const FLUME_CX: f32 = 114.0;
-const FLUME_MID_Y: f32 = 120.0;
-const FLUME_MID_Z: f32 = 164.0;
+const FLUME_MID_Y: f32 = 112.0;
+const FLUME_MID_Z: f32 = 169.0;
 
 @group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;
 @group(0) @binding(1) var<storage, read_write> vel_cmat_buf: array<vec4<u32>>;
@@ -36,17 +36,17 @@ fn rand3(seed: u32) -> vec3f {
 
 fn writeRiverParticle(idx: u32, r: vec3f) {
     let x = 20.5 + r.x * 187.0;
-    let qz = -132.0 + r.z * 24.0;
-    let qy = 1.6 + r.y * 9.4;
     let c = params.flume_cos;
     let s = params.flume_sin;
-    let wy = FLUME_MID_Y + qy * c - qz * s;
-    let wz = FLUME_MID_Z + qy * s + qz * c;
+    let top_y = FLUME_MID_Y + 138.0 * s;
+    let top_z = FLUME_MID_Z - 138.0 * c;
+    let lip_y = min(top_y + 76.0, 228.0);
+    let wy = min(lip_y + 1.1 + r.y * 8.2, 241.0);
+    let wz = max(5.0, top_z - 14.5 + r.z * 14.8);
 
-    let c_prof = 1.0 - 0.14 * abs(r.x * 2.0 - 1.0);
-    let spd = (1.75 + s * 2.1) * c_prof;
-    let vy = -spd * s - 0.08;
-    let vz = spd * c;
+    let c_prof = 1.0 - 0.12 * abs(r.x * 2.0 - 1.0);
+    let vz = (1.18 + s * 0.35) * c_prof;
+    let vy = -0.06;
     let v_len = sqrt(vy * vy + vz * vz);
     pos_buf[idx] = vec4f(x, wy, wz, v_len);
     vel_cmat_buf[idx] = vec4<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
@@ -54,10 +54,10 @@ fn writeRiverParticle(idx: u32, r: vec3f) {
 
 fn writeCannonParticle(idx: u32, r: vec3f) {
     let x = 36.0 + r.x * 156.0;
-    let qz = -124.0 + r.z * 80.0;
+    let qz = -90.0 + r.z * 78.0;
     let c = params.flume_cos;
     let s = params.flume_sin;
-    let qy_cap = min(62.0, max(24.0, (116.0 + qz * s) / max(c, 0.5)));
+    let qy_cap = min(62.0, max(24.0, (124.0 + qz * s) / max(c, 0.5)));
     let qy_lo = max(12.0, qy_cap - 24.0);
     let qy = qy_lo + r.y * (qy_cap - qy_lo);
     let wy = FLUME_MID_Y + qy * c - qz * s;
@@ -89,7 +89,7 @@ fn emit(
             let dz = pos.z - FLUME_MID_Z;
             let qy = dy * params.flume_cos + dz * params.flume_sin;
             let qz = -dy * params.flume_sin + dz * params.flume_cos;
-            if (qz > 132.0 || pos.y < 4.0 || pos.x < 16.0 || pos.x > 212.0 || qy < -1.5) {
+            if (qz > 132.0 || pos.y < 4.0 || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0)) {
                 if (atomicLoad(&recycle_counter[0]) < params.max_recycle) {
                     let slot = atomicAdd(&recycle_counter[0], 1u);
                     if (slot < params.max_recycle) {
@@ -127,7 +127,7 @@ fn emit(
         let qy = dy * params.flume_cos + dz * params.flume_sin;
         let qz = -dy * params.flume_sin + dz * params.flume_cos;
         let stray = pos.y < 4.0;
-        if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || qy < -1.5) {
+        if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0)) {
             let gate = select(pcg(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
             if (gate == 0u) {
                 let slot = atomicAdd(&recycle_counter[0], 1u);

@@ -10,9 +10,17 @@ export const DUCK_STRIDE_FLOATS = 12;  // 48 bytes
 // Rigid-body rotating river deck (0 deg flat to 50 deg steep chute!)
 export const FLUME_CENTER_X = 114.0;
 export const FLUME_HALF_W = 96.0;      // inner river width = 192 units (x in [18, 210])
-export const FLUME_MID_Y = 120.0;
-export const FLUME_MID_Z = 164.0;
+export const FLUME_MID_Y = 112.0;
+export const FLUME_MID_Z = 169.0;
 export const FLUME_HALF_L = 138.0;     // river length along deck = 276 units (s in [-138, +138])
+
+export const WATERFALL_MAX_H = 76.0;
+export const WATERFALL_MAX_LIP_Y = 228.0;
+export const WATERFALL_BACK_WALL_H = 7.6;
+
+export function waterfallLipY(trig) {
+  return Math.min(trig.topY + WATERFALL_MAX_H, WATERFALL_MAX_LIP_Y);
+}
 
 export const MIN_SLOPE_DEG = 0.0;
 export const MAX_SLOPE_DEG = 50.0;
@@ -60,20 +68,20 @@ export function clampBlockLocal(x, s, halfX = 14.4, halfZ = 4.2) {
   const minX = FLUME_CENTER_X - FLUME_HALF_W + halfX;
   const maxX = FLUME_CENTER_X + FLUME_HALF_W - halfX;
   const cx = Math.max(minX, Math.min(maxX, x));
-  const cs = Math.max(-108.0 + halfZ, Math.min(120.0 - halfZ, s));
+  const cs = Math.max(-90.0 + halfZ, Math.min(120.0 - halfZ, s));
   return { x: cx, s: cs };
 }
 
 export const RIVER_CONFIG = {
-  particles: 1000000,
-  initialBurst: 42500,
-  emitRate: 5200,
-  recycleRate: 4600,
+  particles: 2000000,
+  initialBurst: 92000,
+  emitRate: 12000,
+  recycleRate: 10500,
   camera: {
-    distance: 445,
-    target: [FLUME_CENTER_X, FLUME_MID_Y - 5, FLUME_MID_Z + 2],
-    xTheta: 0.62,
-    yTheta: -0.47,
+    distance: 515,
+    target: [FLUME_CENTER_X + 22, FLUME_MID_Y + 26, FLUME_MID_Z - 14],
+    xTheta: 0.64,
+    yTheta: -0.36,
   },
 };
 
@@ -107,15 +115,16 @@ export function createDefaultBlocks(slopeDeg = DEFAULT_SLOPE_DEG) {
   });
 }
 
-// Slot 0: Giant Mother Rubber Duck perched upright on the level top plinth!
+// Slot 0: Giant Mother Rubber Duck perched upright on the raised upper waterfall overlook!
 export function createMotherDuck(slopeDeg = DEFAULT_SLOPE_DEG) {
   const trig = slopeTrig(slopeDeg);
+  const lipY = waterfallLipY(trig);
   return {
-    pos: [FLUME_CENTER_X, trig.topY + 9.0, trig.topZ - 8.5],
+    pos: [FLUME_CENTER_X, lipY + WATERFALL_BACK_WALL_H + 0.8 + 15.0 * 0.56, trig.topZ - 21.0],
     yaw: 0.0,
     vel: [0, 0, 0],
     angVel: 0,
-    pitch: 0.04,
+    pitch: 0.06,
     roll: 0,
     scale: 15.0,
     style: 0,
@@ -124,18 +133,18 @@ export function createMotherDuck(slopeDeg = DEFAULT_SLOPE_DEG) {
 
 export function createRandomTopDuck(idx = 1, slopeDeg = DEFAULT_SLOPE_DEG) {
   const trig = slopeTrig(slopeDeg);
+  const lipY = waterfallLipY(trig);
   const x = 26.0 + Math.random() * 176.0;
-  const qz = -126.0 + Math.random() * 18.0;
-  const pos = fromFlumeLocal(x, 11.5, qz, trig);
-  const spd = 2.1 + trig.sin * 1.4 + Math.random() * 0.5;
+  const z = trig.topZ - 12.0 + Math.random() * 8.0;
+  const pos = [x, lipY + 6.5 + Math.random() * 2.0, z];
   const styleRoll = idx % 5;
   const style = styleRoll === 3 ? 2 : (styleRoll === 4 ? 3 : (idx % 2));
   return {
     pos,
     yaw: (Math.random() - 0.5) * 0.7,
-    vel: [(Math.random() - 0.5) * 0.6, -spd * trig.sin - 0.1, spd * trig.cos],
+    vel: [(Math.random() - 0.5) * 0.5, -0.15, 1.35 + Math.random() * 0.45],
     angVel: 0,
-    pitch: 0.12,
+    pitch: 0.14,
     roll: 0,
     scale: 4.6 + (idx % 3) * 0.35,
     style,
@@ -144,23 +153,38 @@ export function createRandomTopDuck(idx = 1, slopeDeg = DEFAULT_SLOPE_DEG) {
 
 export function createInitialDucks(babyCount = 12, slopeDeg = DEFAULT_SLOPE_DEG) {
   const trig = slopeTrig(slopeDeg);
+  const lipY = waterfallLipY(trig);
   const ducks = [createMotherDuck(slopeDeg)];
   const spd = 2.2 + trig.sin * 1.2;
   for (let i = 0; i < babyCount; i++) {
     const laneFrac = (i + 0.5) / babyCount;
     const x = Math.max(25, Math.min(203, 26.0 + laneFrac * 176.0 + (Math.random() - 0.5) * 10.0));
-    const qz = -114.0 + ((i * 39) % 210);
-    const pos = fromFlumeLocal(x, 11.5, qz, trig);
-    ducks.push({
-      pos,
-      yaw: (Math.random() - 0.5) * 0.5,
-      vel: [0, -spd * trig.sin, spd * trig.cos],
-      angVel: 0,
-      pitch: 0.12,
-      roll: 0,
-      scale: 4.6 + (i % 3) * 0.35,
-      style: i % 5 === 3 ? 2 : (i % 5 === 4 ? 3 : (i % 2)),
-    });
+    const style = i % 5 === 3 ? 2 : (i % 5 === 4 ? 3 : (i % 2));
+    if (i < 4) {
+      ducks.push({
+        pos: [x, lipY + 6.5 + (i % 2) * 1.6, trig.topZ - 11.0 + i * 2.4],
+        yaw: (Math.random() - 0.5) * 0.5,
+        vel: [0, -0.12, 1.35],
+        angVel: 0,
+        pitch: 0.14,
+        roll: 0,
+        scale: 4.6 + (i % 3) * 0.35,
+        style,
+      });
+    } else {
+      const qz = -90.0 + (((i - 4) * 42) % 190);
+      const pos = fromFlumeLocal(x, 11.5, qz, trig);
+      ducks.push({
+        pos,
+        yaw: (Math.random() - 0.5) * 0.5,
+        vel: [0, -spd * trig.sin, spd * trig.cos],
+        angVel: 0,
+        pitch: 0.12,
+        roll: 0,
+        scale: 4.6 + (i % 3) * 0.35,
+        style,
+      });
+    }
   }
   return ducks;
 }

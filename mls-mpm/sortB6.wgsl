@@ -20,8 +20,8 @@ struct EmitParams {
     emit_mode: u32,
 }
 
-const FLUME_MID_Y: f32 = 120.0;
-const FLUME_MID_Z: f32 = 164.0;
+const FLUME_MID_Y: f32 = 112.0;
+const FLUME_MID_Z: f32 = 169.0;
 override heavy_bin_threshold: u32 = 512u;
 override max_chunk_particles: u32 = 1024u;
 
@@ -58,17 +58,17 @@ fn rand3(seed: u32) -> vec3f {
 
 fn writeRiverParticleFused(idx: u32, r: vec3f) -> vec3f {
     let x = 20.5 + r.x * 187.0;
-    let qz = -132.0 + r.z * 24.0;
-    let qy = 1.6 + r.y * 9.4;
     let c = emit_params.flume_cos;
     let s = emit_params.flume_sin;
-    let wy = FLUME_MID_Y + qy * c - qz * s;
-    let wz = FLUME_MID_Z + qy * s + qz * c;
+    let top_y = FLUME_MID_Y + 138.0 * s;
+    let top_z = FLUME_MID_Z - 138.0 * c;
+    let lip_y = min(top_y + 76.0, 228.0);
+    let wy = min(lip_y + 1.1 + r.y * 8.2, 241.0);
+    let wz = max(5.0, top_z - 14.5 + r.z * 14.8);
 
-    let c_prof = 1.0 - 0.14 * abs(r.x * 2.0 - 1.0);
-    let spd = (1.75 + s * 2.1) * c_prof;
-    let vy = -spd * s - 0.08;
-    let vz = spd * c;
+    let c_prof = 1.0 - 0.12 * abs(r.x * 2.0 - 1.0);
+    let vz = (1.18 + s * 0.35) * c_prof;
+    let vy = -0.06;
     let v_len = sqrt(vy * vy + vz * vz);
     pos_out[idx] = vec4f(x, wy, wz, v_len);
     vel_cmat_out[idx] = vec4<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
@@ -77,10 +77,10 @@ fn writeRiverParticleFused(idx: u32, r: vec3f) -> vec3f {
 
 fn writeCannonParticleFused(idx: u32, r: vec3f) -> vec3f {
     let x = 36.0 + r.x * 156.0;
-    let qz = -124.0 + r.z * 80.0;
+    let qz = -90.0 + r.z * 78.0;
     let c = emit_params.flume_cos;
     let s = emit_params.flume_sin;
-    let qy_cap = min(62.0, max(24.0, (116.0 + qz * s) / max(c, 0.5)));
+    let qy_cap = min(62.0, max(24.0, (124.0 + qz * s) / max(c, 0.5)));
     let qy_lo = max(12.0, qy_cap - 24.0);
     let qy = qy_lo + r.y * (qy_cap - qy_lo);
     let wy = FLUME_MID_Y + qy * c - qz * s;
@@ -151,7 +151,7 @@ fn emit_histogram(
                 let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
                 let qz = -dy * emit_params.flume_sin + dz * emit_params.flume_cos;
                 let stray = pos.y < 4.0;
-                if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || qy < -1.5) {
+                if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0)) {
                     var eligible = true;
                     if (stride <= 1u) {
                         let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;

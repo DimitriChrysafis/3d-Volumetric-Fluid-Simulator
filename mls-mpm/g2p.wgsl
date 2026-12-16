@@ -380,7 +380,7 @@ fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_
 
     if (flags != 0u) {
         var ql = toFlumeLocal(position);
-        if ((flags & 0x1FFu) != 0u) {
+        if ((flags & 0x5FFu) != 0u) {
             let hit = evalSceneSdfHit(position, ql, flags, 0.65);
             if (hit.x < 0.65) {
                 let n = hit.yzw;
@@ -394,12 +394,12 @@ fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_
         }
         if (position.x < 18.8) { position.x = 18.8; velocity.x = abs(velocity.x) * 0.35; }
         else if (position.x > 209.2) { position.x = 209.2; velocity.x = -abs(velocity.x) * 0.35; }
-        if (ql.z < -134.5) {
-            position += env.deck_t * (-134.5 - ql.z);
-            let vt = dot(velocity, env.deck_t);
-            if (vt < 0.0) { velocity -= env.deck_t * (1.35 * vt); }
+        let spill_back = wfSpillBackZ() + 0.65;
+        if (position.z < spill_back) {
+            position.z = spill_back;
+            if (velocity.z < 0.0) { velocity.z = -velocity.z * 0.35; }
         }
-        if (ql.z < 135.5 && ql.y < 0.55) {
+        if (ql.z < 135.5 && ql.z > -135.5 && ql.y < 0.55) {
             position += env.deck_n * (0.55 - ql.y);
             let vn = dot(velocity, env.deck_n);
             if (vn < 0.0) { velocity -= env.deck_n * (1.15 * vn); }
@@ -1005,7 +1005,7 @@ fn g2p_sub1_hist(
             let ras = abs(blocks.flume_sin);
             let rqmin_y = rqc.y - (rh.y * rac + rh.z * ras);
             let rqmax_z = rqc.z + (rh.y * ras + rh.z * rac);
-            if (rqmax_z > 132.0 || rlo.y < 4.0 || rlo.x < 16.0 || rhi.x > 212.0 || rqmin_y < -1.5) {
+            if (rqmax_z > 132.0 || rlo.y < 4.0 || rlo.x < 16.0 || rhi.x > 212.0 || (rqmin_y < -1.5 && rqmax_z > -136.0)) {
                 let max_rb = min(arrayLength(&recycle_bins.bins), 65535u);
                 if (atomicLoad(&recycle_bins.wg_x) < max_rb) {
                     let rslot = atomicAdd(&recycle_bins.wg_x, 1u);

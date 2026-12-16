@@ -14,10 +14,94 @@ const MAT_WALNUT: f32 = 12.0;
 
 const FLUME_CX: f32 = 114.0;
 const FLUME_HW: f32 = 96.0;
-const FLUME_MID_Y: f32 = 120.0;
-const FLUME_MID_Z: f32 = 164.0;
+const FLUME_MID_Y: f32 = 112.0;
+const FLUME_MID_Z: f32 = 169.0;
 const FLUME_HALF_L: f32 = 138.0;
 const CREASE_DELTA: f32 = 0.5;
+const WF_MAX_H: f32 = 76.0;
+const WF_MAX_LIP_Y: f32 = 228.0;
+const WF_BACK_H: f32 = 7.6;
+
+struct WfBox {
+    c: vec3f,
+    b: vec3f,
+    r: f32,
+    mat: f32,
+}
+
+fn wfLipY() -> f32 {
+    return min(blocks.top_y + WF_MAX_H, WF_MAX_LIP_Y);
+}
+
+fn wfHeight() -> f32 {
+    return max(0.0, wfLipY() - blocks.top_y);
+}
+
+fn wfSpillBackZ() -> f32 {
+    return blocks.top_z - 16.0;
+}
+
+// 9 waterfall primitives (IDs 10..18):
+// 10 = main slate cliff monolith, 11 = raised rear headwall (Mother Duck perch), 12 = upper spillway side curbs (mirrored X),
+// 13..18 = 6 staggered protruding rock/timber ledges sticking out from the waterfall face!
+fn wfBoxByIdx(k: u32) -> WfBox {
+    let lip_y = wfLipY();
+    let wf_h = max(0.0, lip_y - blocks.top_y);
+    let tz = blocks.top_z;
+    let zf = tz + 1.5;
+    if (k == 0u) {
+        let y_lo = blocks.top_y - 6.4;
+        let cy = 0.5 * (y_lo + lip_y);
+        let hy = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
+        return WfBox(vec3f(FLUME_CX, cy, tz - 12.0), vec3f(FLUME_HW + 2.4, hy, 13.0), 0.5, MAT_SLATE);
+    }
+    if (k == 1u) {
+        return WfBox(vec3f(FLUME_CX, lip_y + 3.6, tz - 21.0), vec3f(FLUME_HW + 2.4, 3.6, 4.5), 0.4, MAT_SLATE);
+    }
+    if (k == 2u) {
+        // Upper spillway trim curbs (evaluated using abs(p.x - FLUME_CX) - (FLUME_HW + 1.4))
+        return WfBox(vec3f(FLUME_HW + 1.4, lip_y + 3.5, tz - 11.8), vec3f(1.2, 3.5, 13.4), 0.25, MAT_TRIM);
+    }
+    if (k == 3u) {
+        return WfBox(vec3f(54.0, lip_y - 0.24 * wf_h, zf + 12.0), vec3f(24.0, 4.2, 12.5), 0.55, MAT_SLATE);
+    }
+    if (k == 4u) {
+        return WfBox(vec3f(164.0, lip_y - 0.29 * wf_h, zf + 13.0), vec3f(23.0, 4.0, 13.5), 0.42, MAT_CEDAR);
+    }
+    if (k == 5u) {
+        return WfBox(vec3f(114.0, lip_y - 0.50 * wf_h, zf + 16.0), vec3f(27.0, 4.8, 16.5), 0.65, MAT_SLATE);
+    }
+    if (k == 6u) {
+        return WfBox(vec3f(36.0, lip_y - 0.57 * wf_h, zf + 14.5), vec3f(14.0, 3.8, 15.0), 0.40, MAT_WALNUT);
+    }
+    if (k == 7u) {
+        return WfBox(vec3f(76.0, lip_y - 0.74 * wf_h, zf + 17.5), vec3f(19.0, 4.2, 18.0), 0.45, MAT_OAK);
+    }
+    return WfBox(vec3f(160.0, lip_y - 0.76 * wf_h, zf + 17.0), vec3f(25.0, 4.6, 17.5), 0.60, MAT_SLATE);
+}
+
+fn evalWfBoxDist(p: vec3f, k: u32) -> f32 {
+    let wb = wfBoxByIdx(k);
+    if (k == 2u) {
+        return sdBox(vec3f(abs(p.x - FLUME_CX) - wb.c.x, p.y - wb.c.y, p.z - wb.c.z), wb.b) - wb.r;
+    }
+    return sdBox(p - wb.c, wb.b) - wb.r;
+}
+
+fn evalWaterfallDist(p: vec3f) -> f32 {
+    let lip_y = wfLipY();
+    let wf_h = max(0.0, lip_y - blocks.top_y);
+    let tz = blocks.top_z;
+    var best_d = evalWfBoxDist(p, 0u);
+    best_d = min(best_d, evalWfBoxDist(p, 1u));
+    best_d = min(best_d, evalWfBoxDist(p, 2u));
+    if (wf_h >= 26.0 && p.z > tz - 4.0 && p.z < tz + 43.0 && p.y < lip_y + 2.0 && p.y > blocks.top_y - 4.0) {
+        for (var k = 3u; k < 9u; k++) {
+            best_d = min(best_d, evalWfBoxDist(p, k));
+        }
+    }
+    return best_d;
+}
 
 struct WoodBlock {
     pos: vec3f,
@@ -64,9 +148,9 @@ fn evalDeckSdf(p: vec3f) -> vec2f {
     let q = toFlumeLocal(p);
     let deck = sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4;
     let rails = sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25;
-    let top_plinth = sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4;
+    let wf_d = evalWaterfallDist(p);
 
-    var res = vec2f(min(deck, top_plinth), MAT_SLATE);
+    var res = vec2f(min(deck, wf_d), MAT_SLATE);
     res = opMin(res, vec2f(rails, MAT_TRIM));
     return res;
 }
@@ -77,9 +161,16 @@ fn evalDeckDist(p: vec3f, q: vec3f) -> f32 {
     if (rails_lb < best_d) {
         best_d = min(best_d, sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25);
     }
-    let plinth_lb = max(abs(p.z - (blocks.top_z - 8.5)) - 9.4, abs(p.y - (blocks.top_y - 2.8)) - 3.6);
-    if (plinth_lb < best_d) {
-        best_d = min(best_d, sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4);
+    let lip_y = wfLipY();
+    let wf_lb = max(
+        abs(p.x - FLUME_CX) - (FLUME_HW + 3.0),
+        max(
+            max(blocks.top_y - 6.8 - p.y, p.y - (lip_y + 8.2)),
+            max(blocks.top_z - 26.2 - p.z, p.z - (blocks.top_z + 39.0))
+        )
+    );
+    if (wf_lb < best_d) {
+        best_d = min(best_d, evalWaterfallDist(p));
     }
     return best_d;
 }
@@ -116,13 +207,21 @@ fn computeWgSdfFlags(c: vec3f, radius: f32) -> u32 {
     }
     let deck_lb = max(abs(qc.x) - 97.4, max(abs(qc.y + 3.2) - 3.6, abs(qc.z) - 138.4));
     let rails_lb = max(abs(abs(qc.x) - (FLUME_HW + 1.4)) - 1.45, max(abs(qc.y - 0.45) - 1.4, abs(qc.z) - 138.65));
-    let plinth_lb = max(abs(c.x - FLUME_CX) - 98.8, max(abs(c.y - (blocks.top_y - 2.8)) - 3.6, abs(c.z - (blocks.top_z - 8.5)) - 9.4));
-    if (min(deck_lb, min(rails_lb, plinth_lb)) < radius) {
-        if (evalDeckDist(c, qc) < radius) {
-            flags |= 0x100u;
-        }
+    if (min(deck_lb, rails_lb) < radius) {
+        flags |= 0x100u;
     }
-    if (c.x < 18.8 + radius || c.x > 209.2 - radius || qc.z < -134.5 + radius || qc.y < 0.55 + radius) {
+    let lip_y = wfLipY();
+    let wf_lb = max(
+        abs(c.x - FLUME_CX) - (FLUME_HW + 3.0),
+        max(
+            max(blocks.top_y - 6.8 - c.y, c.y - (lip_y + 8.2)),
+            max(blocks.top_z - 26.2 - c.z, c.z - (blocks.top_z + 39.0))
+        )
+    );
+    if (wf_lb < radius) {
+        flags |= 0x400u;
+    }
+    if (c.x < 18.8 + radius || c.x > 209.2 - radius || c.z < wfSpillBackZ() + 1.5 + radius || qc.y < 0.55 + radius) {
         flags |= 0x200u;
     }
     return flags;
@@ -177,17 +276,20 @@ fn computeWgSdfFlagsAabb(lo: vec3f, hi: vec3f, max_move: f32, max_d: f32) -> u32
         );
         deck_hit = dot(rail_gap, rail_gap) < rail_r * rail_r;
     }
-    if (!deck_hit) {
-        let pmin = vec3f(FLUME_CX - (FLUME_HW + 2.4), blocks.top_y - 6.0, blocks.top_z - 17.5);
-        let pmax = vec3f(FLUME_CX + (FLUME_HW + 2.4), blocks.top_y + 0.4, blocks.top_z + 0.5);
-        deck_hit = aabbGapSq(lo, hi, pmin, pmax) < deck_r * deck_r;
-    }
     if (deck_hit) {
         flags |= 0x100u;
     }
 
+    let lip_y = wfLipY();
+    let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.0), blocks.top_y - 6.8, blocks.top_z - 26.2);
+    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.0), lip_y + 8.2, blocks.top_z + 39.0);
+    let wf_r = E + CREASE_DELTA + 0.65;
+    if (aabbGapSq(lo, hi, wf_min, wf_max) < wf_r * wf_r) {
+        flags |= 0x400u;
+    }
+
     let T_guard = max_move + 0.05;
-    if (lo.x < 18.8 + T_guard || hi.x > 209.2 - T_guard || qmin.z < -134.5 + T_guard || (qmin.z < 135.5 + T_guard && qmin.y < 0.55 + T_guard)) {
+    if (lo.x < 18.8 + T_guard || hi.x > 209.2 - T_guard || lo.z < wfSpillBackZ() + 1.5 + T_guard || (qmin.z < 135.5 + T_guard && qmax.z > -135.5 - T_guard && qmin.y < 0.55 + T_guard)) {
         flags |= 0x200u;
     }
     return flags;
@@ -196,10 +298,22 @@ fn computeWgSdfFlagsAabb(lo: vec3f, hi: vec3f, max_move: f32, max_d: f32) -> u32
 fn evalRiverScene(p: vec3f) -> vec3f {
     let q = toFlumeLocal(p);
     var res = vec2f(sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4, MAT_SLATE);
-    let plinth_lb = max(abs(p.z - (blocks.top_z - 8.5)) - 9.4, abs(p.y - (blocks.top_y - 2.8)) - 3.6);
-    if (plinth_lb <= res.x) {
-        let top_plinth = sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4;
-        res = opMin(res, vec2f(top_plinth, MAT_SLATE));
+    let lip_y = wfLipY();
+    let wf_lb = max(
+        abs(p.x - FLUME_CX) - (FLUME_HW + 3.0),
+        max(
+            max(blocks.top_y - 6.8 - p.y, p.y - (lip_y + 8.2)),
+            max(blocks.top_z - 26.2 - p.z, p.z - (blocks.top_z + 39.0))
+        )
+    );
+    if (wf_lb <= res.x) {
+        let wf_h = max(0.0, lip_y - blocks.top_y);
+        let max_k = select(3u, 9u, wf_h >= 26.0);
+        for (var k = 0u; k < max_k; k++) {
+            let wb = wfBoxByIdx(k);
+            let rel = select(p - wb.c, vec3f(abs(p.x - FLUME_CX) - wb.c.x, p.y - wb.c.y, p.z - wb.c.z), k == 2u);
+            res = opMin(res, vec2f(sdBox(rel, wb.b) - wb.r, wb.mat));
+        }
     }
     let rails_lb = max(abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45, abs(q.y - 0.45) - 1.4);
     if (!(rails_lb > res.x)) {
@@ -254,12 +368,21 @@ fn sceneSdfDist(p: vec3f) -> f32 {
 
 fn sceneSdfDistBoundMasked(p: vec3f, q: vec3f, max_d: f32, flags: u32) -> f32 {
     var m = flags & 0xFFu;
-    if (m == 0u && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
+    let has_wf = (flags & 0x400u) != 0u;
+    if (m == 0u && !has_wf && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
         return max_d;
     }
     var best_d = max_d;
     if ((flags & 0x100u) != 0u) {
-        best_d = min(best_d, evalDeckDist(p, q));
+        let deck_d = sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4;
+        best_d = min(best_d, deck_d);
+        let rails_lb = max(abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45, abs(q.y - 0.45) - 1.4);
+        if (rails_lb < best_d) {
+            best_d = min(best_d, sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25);
+        }
+    }
+    if (has_wf) {
+        best_d = min(best_d, evalWaterfallDist(p));
     }
 
     while (m != 0u) {
@@ -414,8 +537,15 @@ fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
         nl.x *= select(-1.0, 1.0, q.x >= 0.0);
         return flumeToWorldNormal(nl);
     }
-    if (id == 10u) {
-        return sdBoxNormal(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0));
+    if (id >= 10u && id <= 18u) {
+        let k = id - 10u;
+        let wb = wfBoxByIdx(k);
+        if (k == 2u) {
+            var nl = sdBoxNormal(vec3f(abs(p.x - FLUME_CX) - wb.c.x, p.y - wb.c.y, p.z - wb.c.z), wb.b);
+            nl.x *= select(-1.0, 1.0, p.x >= FLUME_CX);
+            return nl;
+        }
+        return sdBoxNormal(p - wb.c, wb.b);
     }
     let blk = blocks.items[id];
     let half_h = blk.height * 0.5;
@@ -428,7 +558,8 @@ fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
 
 fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
     var m = flags & 0xFFu;
-    if (m == 0u && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
+    let has_wf = (flags & 0x400u) != 0u;
+    if (m == 0u && !has_wf && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
         return vec4f(max_d, 0.0, 1.0, 0.0);
     }
 
@@ -464,19 +595,28 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
                 id2 = 9u;
             }
         }
-        let plinth_lb = max(abs(p.x - FLUME_CX) - (FLUME_HW + 2.8), max(abs(p.y - (blocks.top_y - 2.8)) - 3.6, abs(p.z - (blocks.top_z - 8.5)) - 9.4));
-        if (plinth_lb < d1 + CREASE_DELTA) {
-            let d = sdBox(p - vec3f(FLUME_CX, blocks.top_y - 2.8, blocks.top_z - 8.5), vec3f(FLUME_HW + 2.4, 3.2, 9.0)) - 0.4;
+    }
+
+    if (has_wf) {
+        let lip_y = wfLipY();
+        let wf_h = max(0.0, lip_y - blocks.top_y);
+        let max_k = select(3u, 9u, wf_h >= 26.0);
+        for (var k = 0u; k < max_k; k++) {
+            let wb = wfBoxByIdx(k);
+            let rel = select(p - wb.c, vec3f(abs(p.x - FLUME_CX) - wb.c.x, p.y - wb.c.y, p.z - wb.c.z), k == 2u);
+            let lb = max(abs(rel.x) - (wb.b.x + wb.r), max(abs(rel.y) - (wb.b.y + wb.r), abs(rel.z) - (wb.b.z + wb.r)));
+            if (lb >= d1 + CREASE_DELTA) { continue; }
+            let d = sdBox(rel, wb.b) - wb.r;
             if (d < d1) {
                 if (id1 != 255u) {
                     d2 = d1;
                     id2 = id1;
                 }
                 d1 = d;
-                id1 = 10u;
+                id1 = 10u + k;
             } else if (d < d2) {
                 d2 = d;
-                id2 = 10u;
+                id2 = 10u + k;
             }
         }
     }
