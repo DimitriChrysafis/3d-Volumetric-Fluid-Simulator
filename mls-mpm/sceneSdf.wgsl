@@ -41,14 +41,11 @@ fn wfSpillBackZ() -> f32 {
     return blocks.top_z - 16.0;
 }
 
-// 9 waterfall primitives (IDs 10..18):
-// 10 = main slate cliff monolith, 11 = raised rear headwall (Mother Duck perch), 12 = upper spillway side curbs (mirrored X),
-// 13..18 = 6 staggered protruding rock/timber ledges sticking out from the waterfall face!
+// 3 waterfall primitives (IDs 10..12):
+// 10 = main slate cliff monolith, 11 = raised rear headwall (Mother Duck perch), 12 = upper spillway side curbs (mirrored X)
 fn wfBoxByIdx(k: u32) -> WfBox {
     let lip_y = wfLipY();
-    let wf_h = max(0.0, lip_y - blocks.top_y);
     let tz = blocks.top_z;
-    let zf = tz + 1.5;
     if (k == 0u) {
         let y_lo = blocks.top_y - 6.4;
         let cy = 0.5 * (y_lo + lip_y);
@@ -58,26 +55,8 @@ fn wfBoxByIdx(k: u32) -> WfBox {
     if (k == 1u) {
         return WfBox(vec3f(FLUME_CX, lip_y + 3.6, tz - 21.0), vec3f(FLUME_HW + 2.4, 3.6, 4.5), 0.4, MAT_SLATE);
     }
-    if (k == 2u) {
-        // Upper spillway trim curbs (evaluated using abs(p.x - FLUME_CX) - (FLUME_HW + 1.4))
-        return WfBox(vec3f(FLUME_HW + 1.4, lip_y + 3.5, tz - 11.8), vec3f(1.2, 3.5, 13.4), 0.25, MAT_TRIM);
-    }
-    if (k == 3u) {
-        return WfBox(vec3f(54.0, lip_y - 0.24 * wf_h, zf + 12.0), vec3f(24.0, 4.2, 12.5), 0.55, MAT_SLATE);
-    }
-    if (k == 4u) {
-        return WfBox(vec3f(164.0, lip_y - 0.29 * wf_h, zf + 13.0), vec3f(23.0, 4.0, 13.5), 0.42, MAT_CEDAR);
-    }
-    if (k == 5u) {
-        return WfBox(vec3f(114.0, lip_y - 0.50 * wf_h, zf + 16.0), vec3f(27.0, 4.8, 16.5), 0.65, MAT_SLATE);
-    }
-    if (k == 6u) {
-        return WfBox(vec3f(36.0, lip_y - 0.57 * wf_h, zf + 14.5), vec3f(14.0, 3.8, 15.0), 0.40, MAT_WALNUT);
-    }
-    if (k == 7u) {
-        return WfBox(vec3f(76.0, lip_y - 0.74 * wf_h, zf + 17.5), vec3f(19.0, 4.2, 18.0), 0.45, MAT_OAK);
-    }
-    return WfBox(vec3f(160.0, lip_y - 0.76 * wf_h, zf + 17.0), vec3f(25.0, 4.6, 17.5), 0.60, MAT_SLATE);
+    // Upper spillway trim curbs (evaluated using abs(p.x - FLUME_CX) - (FLUME_HW + 1.4))
+    return WfBox(vec3f(FLUME_HW + 1.4, lip_y + 3.5, tz - 11.8), vec3f(1.2, 3.5, 13.4), 0.25, MAT_TRIM);
 }
 
 fn evalWfBoxDist(p: vec3f, k: u32) -> f32 {
@@ -89,17 +68,9 @@ fn evalWfBoxDist(p: vec3f, k: u32) -> f32 {
 }
 
 fn evalWaterfallDist(p: vec3f) -> f32 {
-    let lip_y = wfLipY();
-    let wf_h = max(0.0, lip_y - blocks.top_y);
-    let tz = blocks.top_z;
     var best_d = evalWfBoxDist(p, 0u);
     best_d = min(best_d, evalWfBoxDist(p, 1u));
     best_d = min(best_d, evalWfBoxDist(p, 2u));
-    if (wf_h >= 26.0 && p.z > tz - 4.0 && p.z < tz + 43.0 && p.y < lip_y + 2.0 && p.y > blocks.top_y - 4.0) {
-        for (var k = 3u; k < 9u; k++) {
-            best_d = min(best_d, evalWfBoxDist(p, k));
-        }
-    }
     return best_d;
 }
 
@@ -166,7 +137,7 @@ fn evalDeckDist(p: vec3f, q: vec3f) -> f32 {
         abs(p.x - FLUME_CX) - (FLUME_HW + 3.0),
         max(
             max(blocks.top_y - 6.8 - p.y, p.y - (lip_y + 8.2)),
-            max(blocks.top_z - 26.2 - p.z, p.z - (blocks.top_z + 39.0))
+            max(blocks.top_z - 26.2 - p.z, p.z - (blocks.top_z + 3.0))
         )
     );
     if (wf_lb < best_d) {
@@ -215,7 +186,7 @@ fn computeWgSdfFlags(c: vec3f, radius: f32) -> u32 {
         abs(c.x - FLUME_CX) - (FLUME_HW + 3.0),
         max(
             max(blocks.top_y - 6.8 - c.y, c.y - (lip_y + 8.2)),
-            max(blocks.top_z - 26.2 - c.z, c.z - (blocks.top_z + 39.0))
+            max(blocks.top_z - 26.2 - c.z, c.z - (blocks.top_z + 3.0))
         )
     );
     if (wf_lb < radius) {
@@ -282,7 +253,7 @@ fn computeWgSdfFlagsAabb(lo: vec3f, hi: vec3f, max_move: f32, max_d: f32) -> u32
 
     let lip_y = wfLipY();
     let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.0), blocks.top_y - 6.8, blocks.top_z - 26.2);
-    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.0), lip_y + 8.2, blocks.top_z + 39.0);
+    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.0), lip_y + 8.2, blocks.top_z + 3.0);
     let wf_r = E + CREASE_DELTA + 0.65;
     if (aabbGapSq(lo, hi, wf_min, wf_max) < wf_r * wf_r) {
         flags |= 0x400u;
@@ -303,13 +274,11 @@ fn evalRiverScene(p: vec3f) -> vec3f {
         abs(p.x - FLUME_CX) - (FLUME_HW + 3.0),
         max(
             max(blocks.top_y - 6.8 - p.y, p.y - (lip_y + 8.2)),
-            max(blocks.top_z - 26.2 - p.z, p.z - (blocks.top_z + 39.0))
+            max(blocks.top_z - 26.2 - p.z, p.z - (blocks.top_z + 3.0))
         )
     );
     if (wf_lb <= res.x) {
-        let wf_h = max(0.0, lip_y - blocks.top_y);
-        let max_k = select(3u, 9u, wf_h >= 26.0);
-        for (var k = 0u; k < max_k; k++) {
+        for (var k = 0u; k < 3u; k++) {
             let wb = wfBoxByIdx(k);
             let rel = select(p - wb.c, vec3f(abs(p.x - FLUME_CX) - wb.c.x, p.y - wb.c.y, p.z - wb.c.z), k == 2u);
             res = opMin(res, vec2f(sdBox(rel, wb.b) - wb.r, wb.mat));
@@ -537,7 +506,7 @@ fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
         nl.x *= select(-1.0, 1.0, q.x >= 0.0);
         return flumeToWorldNormal(nl);
     }
-    if (id >= 10u && id <= 18u) {
+    if (id >= 10u && id <= 12u) {
         let k = id - 10u;
         let wb = wfBoxByIdx(k);
         if (k == 2u) {
@@ -598,10 +567,7 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
     }
 
     if (has_wf) {
-        let lip_y = wfLipY();
-        let wf_h = max(0.0, lip_y - blocks.top_y);
-        let max_k = select(3u, 9u, wf_h >= 26.0);
-        for (var k = 0u; k < max_k; k++) {
+        for (var k = 0u; k < 3u; k++) {
             let wb = wfBoxByIdx(k);
             let rel = select(p - wb.c, vec3f(abs(p.x - FLUME_CX) - wb.c.x, p.y - wb.c.y, p.z - wb.c.z), k == 2u);
             let lb = max(abs(rel.x) - (wb.b.x + wb.r), max(abs(rel.y) - (wb.b.y + wb.r), abs(rel.z) - (wb.b.z + wb.r)));

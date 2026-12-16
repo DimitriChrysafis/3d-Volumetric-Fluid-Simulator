@@ -242,7 +242,7 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
     let w_abs_inv = abs(w_inv);
     let lip_y = wfLipY();
     let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.2), blocks.top_y - 7.0, blocks.top_z - 26.5);
-    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 39.5);
+    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 3.0);
     let wf_c = 0.5 * (wf_min + wf_max);
     let wf_b = 0.5 * (wf_max - wf_min);
 
@@ -250,7 +250,7 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
     var t_lo = 340.0;
     var t_hi = 0.0;
 
-    // Bit 10: world-space waterfall assembly (cliff monolith, rear headwall, upper curbs, 6 staggered ledges)
+    // Bit 10: world-space waterfall assembly (cliff monolith, rear headwall, upper curbs)
     if (!(rd.y >= 0.15 && ro.y > lip_y + 8.5)) {
         let wf_R = length(wf_b);
         let pad_wf = clamp(dot(wf_c - ro, rd) + wf_R, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
@@ -325,11 +325,6 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
     }
 
     let plank_mask = mask & 0xFFu;
-    let wf_h = max(0.0, lip_y - blocks.top_y);
-    let wf_has_ledges = wf_h >= 26.0;
-    let tz = blocks.top_z;
-    let ledge_c = vec3f(105.5, lip_y - 0.50 * wf_h - 0.2, tz + 15.5);
-    let ledge_b = vec3f(88.0, 0.26 * wf_h + 4.2, 15.7);
 
     var res = 1.0;
     var t = t_lo;
@@ -343,17 +338,7 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
             h = min(h, sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25);
         }
         if ((mask & 0x400u) != 0u) {
-            let pw = ro + rd * t;
-            var d_wf = evalWaterfallDist(pw);
-            if (wf_has_ledges && !(pw.z > tz - 4.0 && pw.z < tz + 43.0 && pw.y < lip_y + 2.0 && pw.y > blocks.top_y - 4.0)) {
-                let ledge_lb = sdBox(pw - ledge_c, ledge_b);
-                if (ledge_lb < min(h, d_wf)) {
-                    for (var k = 3u; k < 9u; k++) {
-                        d_wf = min(d_wf, evalWfBoxDist(pw, k));
-                    }
-                }
-            }
-            h = min(h, d_wf);
+            h = min(h, evalWaterfallDist(ro + rd * t));
         }
         if (plank_mask != 0u) {
             let px = q.x + FLUME_CX;
@@ -520,19 +505,17 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         }
     }
 
-    // 2. World-space Waterfall Assembly (cliff monolith, rear headwall, upper curbs, 6 staggered ledges)
+    // 2. World-space Waterfall Assembly (cliff monolith, rear headwall, upper curbs)
     let lip_y = wfLipY();
-    let wf_h = wfHeight();
     let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.2), blocks.top_y - 7.0, blocks.top_z - 26.5);
-    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 39.5);
+    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 3.0);
     let wf_c = 0.5 * (wf_min + wf_max);
     let wf_b = 0.5 * (wf_max - wf_min);
     let w_inv = safeInvDir(rd);
     let w_abs_inv = abs(w_inv);
     let wf_h_hit = slabTestPad(ro - wf_c, w_inv, w_abs_inv, wf_b, 0.0);
     if (wf_h_hit.x < wf_h_hit.y && wf_h_hit.y > 0.0 && wf_h_hit.x < best_t) {
-        let max_k = select(3u, 9u, wf_h >= 26.0);
-        for (var k = 0u; k < max_k; k++) {
+        for (var k = 0u; k < 3u; k++) {
             let wb = wfBoxByIdx(k);
             if (k == 2u) {
                 let c_l = vec3f(FLUME_CX - wb.c.x, wb.c.y, wb.c.z);

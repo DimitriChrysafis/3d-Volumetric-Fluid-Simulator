@@ -68,7 +68,7 @@ export function clampBlockLocal(x, s, halfX = 14.4, halfZ = 4.2) {
   const minX = FLUME_CENTER_X - FLUME_HALF_W + halfX;
   const maxX = FLUME_CENTER_X + FLUME_HALF_W - halfX;
   const cx = Math.max(minX, Math.min(maxX, x));
-  const cs = Math.max(-90.0 + halfZ, Math.min(120.0 - halfZ, s));
+  const cs = Math.max(-108.0 + halfZ, Math.min(120.0 - halfZ, s));
   return { x: cx, s: cs };
 }
 

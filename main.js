@@ -689,7 +689,7 @@ async function main() {
 
       const minX = FLUME_CENTER_X - FLUME_HALF_W + a.halfX;
       const maxX = FLUME_CENTER_X + FLUME_HALF_W - a.halfX;
-      const minS = -90.0 + a.halfZ;
+      const minS = -108.0 + a.halfZ;
       const maxS = 120.0 - a.halfZ;
       x = Math.max(minX, Math.min(maxX, x));
       s = Math.max(minS, Math.min(maxS, s));
