@@ -22,7 +22,7 @@ struct BrickVelF16 {
 
 struct BrickMass {
     map: array<i32, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
     cells: array<i32>,
 }
@@ -221,6 +221,8 @@ fn updateGrid(
         let m0 = brick_mass.cells[i0];
         if (m0 > 0) {
             brick_vel_f16.cells[i0] = processCell(i0, m0, x, y0, z, sdf_flags, nd);
+        } else {
+            brick_vel_f16.cells[i0] = vec2<u32>(0u);
         }
     }
     let y1 = y0 + 4;
@@ -229,6 +231,8 @@ fn updateGrid(
         let m1 = brick_mass.cells[i1];
         if (m1 > 0) {
             brick_vel_f16.cells[i1] = processCell(i1, m1, x, y1, z, sdf_flags, nd);
+        } else {
+            brick_vel_f16.cells[i1] = vec2<u32>(0u);
         }
     }
 }

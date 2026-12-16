@@ -65,10 +65,10 @@ export function clampBlockLocal(x, s, halfX = 14.4, halfZ = 4.2) {
 }
 
 export const RIVER_CONFIG = {
-  particles: 2000000,
-  initialBurst: 85000,
-  emitRate: 10400,
-  recycleRate: 9200,
+  particles: 1000000,
+  initialBurst: 42500,
+  emitRate: 5200,
+  recycleRate: 4600,
   camera: {
     distance: 445,
     target: [FLUME_CENTER_X, FLUME_MID_Y - 5, FLUME_MID_Z + 2],

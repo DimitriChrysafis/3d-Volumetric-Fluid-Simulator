@@ -19,7 +19,7 @@ struct BrickVelMap {
 
 struct BrickMass {
     map: array<i32, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
     cells: array<i32>,
 }
@@ -49,6 +49,7 @@ fn clearGrid(
         brick_vel_f16.map[block_idx] = 0u;
         if (slot == 0u) {
             brick_mass.hdr[0] = 0u;
+            brick_mass.hdr[1] = 0u;
             next_indirect[0] = 0u;
         }
     }
@@ -58,13 +59,9 @@ fn clearGrid(
     let zero_v = CellVel(0, 0, 0);
 
     let i0 = base | loc0;
-    if (brick_mass.cells[i0] != 0) {
-        brick_mass.cells[i0] = 0;
-        brick_vel.cells[i0] = zero_v;
-    }
+    brick_mass.cells[i0] = 0;
+    brick_vel.cells[i0] = zero_v;
     let i1 = i0 + 32u;
-    if (brick_mass.cells[i1] != 0) {
-        brick_mass.cells[i1] = 0;
-        brick_vel.cells[i1] = zero_v;
-    }
+    brick_mass.cells[i1] = 0;
+    brick_vel.cells[i1] = zero_v;
 }

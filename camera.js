@@ -1,5 +1,5 @@
 import { mat4, vec3 } from 'https://unpkg.com/wgpu-matrix@3.4.0/dist/3.x/wgpu-matrix.module.js'
-import { renderUniformsViews } from './common.js?v=20261214l'
+import { renderUniformsViews } from './common.js?v=20261216a'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
 const DEFAULT_FLY_SPEED = 140.0;
@@ -425,10 +425,17 @@ export class Camera {
     setProjection(canvasElement, fov) {
         this.fov = fov;
         const aspect = Math.max(0.1, canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight));
-        mat4.perspective(fov, aspect, 0.1, 50000, this._proj);
-        mat4.inverse(this._proj, this._invProj);
-        renderUniformsViews.projection_matrix.set(this._proj);
-        renderUniformsViews.inv_projection_matrix.set(this._invProj);
+        const near = 0.5;
+        const fy = 1.0 / Math.tan(fov * 0.5);
+        const fx = fy / aspect;
+        const p = this._proj;
+        p.fill(0);
+        p[0] = fx; p[5] = fy; p[11] = -1.0; p[14] = near;
+        const ip = this._invProj;
+        ip.fill(0);
+        ip[0] = 1.0 / fx; ip[5] = 1.0 / fy; ip[11] = 1.0 / near; ip[14] = -1.0;
+        renderUniformsViews.projection_matrix.set(p);
+        renderUniformsViews.inv_projection_matrix.set(ip);
         this.dirty = true;
     }
 

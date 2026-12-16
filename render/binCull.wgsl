@@ -38,7 +38,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    off_coarse_fmin: u32,
+    _pad: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -202,7 +202,7 @@ fn bin_cull(
             }
         }
         let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), fluid);
-        let near_cull = mix(0.15, 2.8, submerge);
+        let near_cull = mix(0.5, 2.8, submerge);
 
         var mode = 2u;
         if (bad) {

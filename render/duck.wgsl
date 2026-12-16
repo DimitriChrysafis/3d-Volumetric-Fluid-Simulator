@@ -75,7 +75,7 @@ const BASE_LIGHT_B = vec3f(-0.62108785, 0.45078958, -0.64112294);
 @vertex
 fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
     let d = ducks[iid];
-    if (d.scale <= 0.0) {
+    if (!(d.scale > 0.0) || any(d.pos != d.pos)) {
         var dead: VsOut;
         dead.pos = vec4f(0.0, 0.0, 2.0, 1.0);
         return dead;
@@ -138,7 +138,7 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsO
     let vz_row = vec3f(uniforms.view_matrix[0][2], uniforms.view_matrix[1][2], uniforms.view_matrix[2][2]);
     let vz_origin = dot(vz_row, d.pos + vec3f(0.0, 0.0, uniforms.render_z_offset)) + uniforms.view_matrix[3][2];
     let vz_plane = vec4f((r_inv * vz_row) * d.scale, vz_origin);
-    let pixel_world_size = (2.0 * uniforms.texel_size.y / abs(uniforms.projection_matrix[1][1])) * max(-vz_origin, 0.15);
+    let pixel_world_size = (2.0 * uniforms.texel_size.y / abs(uniforms.projection_matrix[1][1])) * max(-vz_origin, 0.5);
     let hit_eps = max(0.035, 0.30 * pixel_world_size) / d.scale;
 
     return VsOut(
@@ -273,12 +273,13 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let rd_l = normalize(input.q_pos - ro_l);
 
     // Tight local-space ray-AABB intersection
-    let inv_rd = 1.0 / rd_l;
+    let safe_rd = select(rd_l, select(vec3f(1e-7), vec3f(-1e-7), rd_l < vec3f(0.0)), abs(rd_l) < vec3f(1e-7));
+    let inv_rd = 1.0 / safe_rd;
     let t0 = (DUCK_BMIN - ro_l) * inv_rd;
     let t1 = (DUCK_BMAX - ro_l) * inv_rd;
     let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
     let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-    if (tmin >= tmax || tmax <= 0.0) { discard; }
+    if (!(tmin < tmax && tmax > 0.0)) { discard; }
 
     let hit_eps = input.up_eps.w;
 
@@ -293,7 +294,7 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let r2 = 0.82 + hit_eps;
     let disc2 = b2 * b2 - (dot(oc2, oc2) - r2 * r2);
 
-    if (disc1 < 0.0 && disc2 < 0.0) { discard; }
+    if (!(disc1 >= 0.0) && !(disc2 >= 0.0)) { discard; }
 
     var ts_min = 1e9;
     var ts_max = -1e9;
@@ -310,15 +311,15 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
 
     let t_start = max(max(tmin, ts_min), 0.0);
     let t_end = min(tmax, ts_max);
-    if (t_start >= t_end) { discard; }
+    if (!(t_start < t_end)) { discard; }
     if (t_start <= 0.0 && evalDuckDist(ro_l) < 0.0) { discard; }
 
     // Early-Z skip behind planks/deck using conservative 2-sphere hull entry depth
     let q_start = ro_l + rd_l * t_start;
     let vz_start = dot(input.vz_plane.xyz, q_start) + input.vz_plane.w;
-    if (vz_start < -0.15) {
-        let min_hw_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz_start;
-        if (min_hw_depth > textureLoad(cached_depth_tex, vec2i(input.pos.xy), 0) + 1e-6) {
+    if (vz_start < -0.5) {
+        let max_hw_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz_start;
+        if (max_hw_depth < textureLoad(cached_depth_tex, vec2i(input.pos.xy), 0) - 1e-7) {
             discard;
         }
     }
@@ -385,6 +386,7 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let col = mix(lit, env, 0.08 + 0.24 * fresnel) + vec3f(1.0, 0.99, 0.96) * spec;
 
     let vz = dot(input.vz_plane.xyz, q_hit) + input.vz_plane.w;
+    if (!(vz < -0.5)) { discard; }
     let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
 
     return DuckOut(vec4f(col, 1.0), frag_depth);

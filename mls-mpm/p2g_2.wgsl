@@ -11,7 +11,7 @@ struct BrickVelAtomic {
 
 struct BrickMass {
     map: array<i32, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
     cells: array<i32>,
 }
@@ -112,14 +112,14 @@ fn particleAffine(data: VelCData, d: vec3f, raw_density: f32, inv_rest: f32, fou
     let volume = 1.0 / density;
     let ratio = min(density * inv_rest, 3.0);
     let r2 = ratio * ratio;
-    let pressure = max(-0.0, stiffness * (r2 * r2 * ratio - 1.0));
+    let pressure = max(0.0, stiffness * (r2 * r2 * ratio - 1.0));
 
     let c0 = p0.x; let c1 = p0.y; let c2 = p1.x;
     let c3 = p1.y; let c4 = p2.x; let c5 = p2.y;
     let c6 = p3.x; let c7 = p3.y;
 
     let four_dt_vol = four_dt * volume;
-    let alpha = four_dt_vol * dynamic_viscosity;
+    let alpha = min(four_dt_vol * dynamic_viscosity, 0.45);
     let p_diag = four_dt_vol * pressure;
     let a2 = 2.0 * alpha;
     let a01 = alpha * (c3 + c1);

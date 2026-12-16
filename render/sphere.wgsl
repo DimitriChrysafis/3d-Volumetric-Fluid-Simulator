@@ -8,7 +8,7 @@ override submerge_center_thr: i32 = 1468006;
 
 struct BrickMass {
     map: array<i32, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
     cells: array<i32>,
 }
@@ -52,7 +52,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    off_coarse_fmin: u32,
+    _pad: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -139,8 +139,8 @@ fn mark(
         d = -view_pos.z;
 
         let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
-        let min_d = max(radius + 0.2, mix(0.15, 2.8, submerge));
-        if (d <= min_d || d >= 50000.0) {
+        let min_d = max(radius + 0.2, mix(0.5, 2.8, submerge));
+        if (!(d > min_d && d < 50000.0)) {
             alive = false;
         } else {
             let inv_d = 1.0 / d;
@@ -151,7 +151,7 @@ fn mark(
             let rx = abs(fx) * radius * inv_d;
             let ry = abs(fy) * radius * inv_d;
 
-            if (nx + rx < -1.0 || nx - rx > 1.0 || ny + ry < -1.0 || ny - ry > 1.0) {
+            if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) {
                 alive = false;
             } else {
                 let wf = f32(hiz_params.w);
@@ -159,7 +159,7 @@ fn mark(
                 rx_px = rx * wf * 0.5;
                 ry_px = ry * hf * 0.5;
                 min_r = min(rx_px, ry_px);
-                if (min_r < 0.50 || (submerge > 0.35 && is_submerged_interior(p_sim))) {
+                if (!(min_r >= 0.50) || (submerge > 0.35 && is_submerged_interior(p_sim))) {
                     alive = false;
                 } else {
                     cx = (nx * 0.5 + 0.5) * wf;
@@ -424,7 +424,7 @@ fn vs(
     let c = vec2f(select(b.x, b.y, k.x > 0.0), select(b.z, b.w, k.y > 0.0));
     var out_position = vec4f(0.0, 0.0, 2.0, 1.0);
     var rim_fade = 0.0;
-    if (view_position.z < -0.15) {
+    if (view_position.z < -0.5) {
         let p = uniforms.projection_matrix;
         let vx = view_position.x + c.x * uniforms.half_size;
         let vy = view_position.y + c.y * uniforms.half_size;
@@ -443,13 +443,13 @@ fn vs(
 fn fs(input: VertexOutput) -> FragmentOutput {
     let normalxy = input.uv;
     let r2 = dot(normalxy, normalxy);
-    if (r2 > 1.0) {
+    if (!(r2 <= 1.0)) {
         discard;
     }
     let normalz = sqrt(1.0 - r2);
 
     let vz = input.view_z + normalz * uniforms.half_size;
-    if (vz >= -0.15) {
+    if (!(vz < -0.5)) {
         discard;
     }
     let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;

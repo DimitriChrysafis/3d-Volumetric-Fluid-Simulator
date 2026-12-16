@@ -1,7 +1,8 @@
-import { Camera } from './camera.js?v=20261214l';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261214l';
-import { FluidRenderer } from './render/fluidRender.js?v=20261214l';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261214l';
+import { Camera } from './camera.js?v=20261216a';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261216a';
+import { FluidRenderer } from './render/fluidRender.js?v=20261216a';
+import { GpuProfiler } from './profiler.js';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261216a';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -9,7 +10,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG,
   RIVER_CONFIG, slopeTrig, fromFlumeLocal, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261214l';
+} from './scenes.js?v=20261216a';
 
 function normalizeRenderScale(raw) {
   if (raw === null || raw === undefined || raw === '') return '1.0x';
@@ -151,11 +152,9 @@ function computeSimRayInto(rect, clientX, clientY, outRo, outRd) {
   const invP = renderUniformsViews.inv_projection_matrix;
   const invV = renderUniformsViews.inv_view_matrix;
 
-  const cx = invP[0] * ndcX + invP[4] * ndcY + invP[12];
-  const cy = invP[1] * ndcX + invP[5] * ndcY + invP[13];
-  const cz = invP[2] * ndcX + invP[6] * ndcY + invP[14];
-  const cw = invP[3] * ndcX + invP[7] * ndcY + invP[15];
-  const vx = cx / cw, vy = cy / cw, vz = cz / cw;
+  const vx = invP[0] * ndcX;
+  const vy = invP[5] * ndcY;
+  const vz = -1.0;
   const vlen = Math.hypot(vx, vy, vz) || 1;
   const dvx = vx / vlen, dvy = vy / vlen, dvz = vz / vlen;
 
@@ -241,22 +240,26 @@ async function main() {
     renderUniformsViews.fluid_params.set([1.0, 0.30, 1.0, 0.0]);
 
     const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
-    const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16) & ~1);
-    const minCap = Math.min(50000, gpuMaxCap) & ~1;
+    const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16) & ~3);
+    const minCap = Math.min(50000, gpuMaxCap) & ~3;
     const paramParticles = parseInt(urlParams.get('particles') || '', 10);
     const requestedParticles = Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
-    const finalParticles = Math.max(minCap, Math.min(gpuMaxCap, requestedParticles)) & ~1;
+    const finalParticles = Math.max(minCap, Math.min(gpuMaxCap, requestedParticles)) & ~3;
     if (finalParticles !== requestedParticles) {
       console.warn(`Particle count ${requestedParticles.toLocaleString()} clamped to ${finalParticles.toLocaleString()} (GPU limit ${gpuMaxCap.toLocaleString()}).`);
     }
-    if (finalParticles !== 2000000) {
-      const scale = finalParticles / 2000000;
+    if (finalParticles !== 1000000) {
+      const scale = finalParticles / 1000000;
       RIVER_CONFIG.particles = finalParticles;
       RIVER_CONFIG.initialBurst = Math.min(finalParticles, Math.max(1, Math.round(RIVER_CONFIG.initialBurst * scale)));
       RIVER_CONFIG.emitRate = Math.max(1, Math.round(RIVER_CONFIG.emitRate * scale));
       RIVER_CONFIG.recycleRate = Math.max(1, Math.round(RIVER_CONFIG.recycleRate * scale));
     }
     const particleCapacity = finalParticles;
+    let vramSafeCap = maxSingleBuf >= 1073741824
+      ? Math.min(gpuMaxCap, 16000000)
+      : (maxSingleBuf >= 268435456 ? Math.min(gpuMaxCap, 8000000) : Math.min(gpuMaxCap, 4000000));
+    vramSafeCap = Math.max(vramSafeCap, finalParticles) & ~3;
 
     // 500K-16M parity: radius ~ density^(-1/3) on the 0.01 slider grid (1.24 @ 500K, 0.98 @ 1M, 0.78 @ 2M,
     // 0.68 @ 3M, 0.62 @ 4M, 0.57 @ 5M, 0.54 @ 6M, 0.49 @ 8M, 0.46 @ 10M, 0.43 @ 12M, 0.39 @ 16M), per-splat thickness ~ density^(1/6)
@@ -275,12 +278,12 @@ async function main() {
     const posBuffer = device.createBuffer({
       label: 'position + speed buffer (16B)',
       size: 16 * particleCapacity,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     const velCmatBuffer = device.createBuffer({
       label: 'unified packed vel + APIC C buffer (16B)',
       size: 16 * particleCapacity,
-      usage: GPUBufferUsage.STORAGE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     const renderUniformBuffer = device.createBuffer({
       label: 'render uniform buffer',
@@ -410,6 +413,7 @@ async function main() {
       }
       blocksDirty = true;
       sceneVisualDirty = true;
+      renderer.invalidateCull();
     }
 
     function syncBlocksToGpu() {
@@ -470,6 +474,7 @@ async function main() {
       renderer.invalidateCull();
       renderer.invalidateBins();
       syncBlocksToGpu();
+      updateAddParticlesLabel();
       updateParticleCounter(performance.now(), true);
     }
 
@@ -479,6 +484,7 @@ async function main() {
       selectedIdx = -1;
       blocksDirty = true;
       sceneVisualDirty = true;
+      renderer.invalidateCull();
       syncBlocksToGpu();
     }
 
@@ -501,6 +507,51 @@ async function main() {
       }
       simulator.spawnDuckFlock(flock);
       updateParticleCounter(performance.now(), true);
+    }
+
+    let addParticlesCtrl = null;
+    function updateAddParticlesLabel() {
+      if (!addParticlesCtrl) return;
+      if (simulator.targetParticles >= vramSafeCap) {
+        addParticlesCtrl.name(`Max Particles (${(vramSafeCap / 1e6).toFixed(0)}M)`);
+      } else {
+        addParticlesCtrl.name('Add 1M Particles (A)');
+      }
+    }
+
+    function triggerAddParticles(delta = 1000000) {
+      const add = Math.min(delta, vramSafeCap - simulator.targetParticles) & ~3;
+      if (add <= 0) {
+        updateAddParticlesLabel();
+        return 0;
+      }
+      const needed = simulator.targetParticles + add;
+      if (needed > simulator.particleCapacity) {
+        if (!simulator.growCapacity(needed)) {
+          updateAddParticlesLabel();
+          return 0;
+        }
+        renderer.setParticleBuffers(
+          simulator.posBufs,
+          simulator.cellMassBuffer,
+          {
+            activeBinsBuffer: simulator.activeBinsBuffer,
+            renderBinBoundsBuffer: simulator.renderBinBoundsBuffer,
+            b6IndirectBuffer: simulator.b6IndirectBuffer,
+            maxActiveBins: simulator.maxActiveBins,
+            groupPermBuffer: simulator.groupPermBuffer,
+          },
+          simulator.particleCapacity,
+        );
+      }
+      const added = simulator.queueCannonBurst(add);
+      if (settings.isPaused) {
+        settings.isPaused = false;
+        pauseCtrl?.updateDisplay();
+      }
+      updateAddParticlesLabel();
+      updateParticleCounter(performance.now(), true);
+      return added;
     }
 
     function snapAndPlaceBlock(idx, rawX, rawS) {
@@ -803,11 +854,18 @@ async function main() {
       gpuCaps.timestampQuery ? 'ts' : null,
     ].filter(Boolean).join('+') || 'core';
 
+    const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
+    const gpuProfiler = profileEnabled ? new GpuProfiler(device, true, passTimingEnabled) : null;
+
     const profileState = {
       enabled: profileEnabled,
       hasTimestampQuery: gpuCaps.timestampQuery,
+      passTiming: passTimingEnabled,
       gpuMs: 0,
       gpuMsEma: -1,
+      hwGpuMs: -1,
+      hwGpuMsEma: -1,
+      passes: gpuProfiler ? gpuProfiler.passes : {},
       cpuMs: 0,
       cpuMsEma: -1,
       fps: 0,
@@ -818,6 +876,7 @@ async function main() {
       vramTier,
       maxSingleBufBytes: maxSingleBuf,
       gpuMaxCap,
+      vramSafeCap,
       samples: 0,
     };
 
@@ -918,7 +977,7 @@ async function main() {
     const startFastSmooth = urlParams.get('fastSmooth') === '1';
     const settings = {
       fluidMode: startFluidMode,
-      particlePreset: String(RIVER_CONFIG.particles),
+      addParticles: () => triggerAddParticles(1000000),
       renderScale: initialRenderScale,
       fastSmooth: startFastSmooth,
       movableBlocks: false,
@@ -1030,36 +1089,7 @@ async function main() {
     if (window.dat) {
       const gui = new window.dat.GUI({ width: 235 });
       fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(v => { applyFluidMode(v); camera.focusCanvas(); });
-      const presetCandidates = [
-        ['500K', 500000],
-        ['1M', 1000000],
-        ['2M', 2000000],
-        ['3M', 3000000],
-        ['4M', 4000000],
-        ['5M', 5000000],
-        ['6M', 6000000],
-        ['8M', 8000000],
-        ['10M', 10000000],
-        ['12M', 12000000],
-        ['16M', 16000000],
-      ];
-      const particlePresets = {};
-      for (const [label, count] of presetCandidates) {
-        if (count <= gpuMaxCap) particlePresets[label] = String(count);
-      }
-      if (!Object.values(particlePresets).includes(settings.particlePreset)) {
-        const p = RIVER_CONFIG.particles;
-        const customLabel = p < 1e6 ? `${Math.round(p / 1e3)}K` : `${(p / 1e6).toFixed(2)}M`;
-        particlePresets[customLabel] = settings.particlePreset;
-      }
-      gui.add(settings, 'particlePreset', particlePresets).name('Particles').onChange((val) => {
-        const nextUrl = new URL(window.location.href);
-        nextUrl.searchParams.set('particles', String(val));
-        nextUrl.searchParams.delete('radius');
-        if (settings.fluidMode) nextUrl.searchParams.set('mode', 'fluid');
-        else nextUrl.searchParams.delete('mode');
-        window.location.assign(nextUrl.toString());
-      });
+      addParticlesCtrl = gui.add(settings, 'addParticles').name('Add 1M Particles (A)');
       renderScaleCtrl = gui.add(settings, 'renderScale', ['Auto', '1.0x', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
       fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { applyFastSmooth(v); camera.focusCanvas(); });
       movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(v => { applyMovableBlocks(v); camera.focusCanvas(); });
@@ -1113,6 +1143,9 @@ async function main() {
           applyTimeScale(savedNormalScale > 0.25 ? savedNormalScale : 1.0);
         }
         if (timeScaleCtrl) timeScaleCtrl.updateDisplay();
+      } else if (event.code === 'KeyA') {
+        if (event.repeat) return;
+        triggerAddParticles(1000000);
       }
       else if (event.code === 'KeyU') triggerDropDuckFlock();
       else if (event.code === 'KeyR') {
@@ -1136,6 +1169,8 @@ async function main() {
       blocks,
       gpuCaps,
       profile: profileState,
+      profiler: gpuProfiler,
+      resetProfileStats: () => { if (gpuProfiler) { gpuProfiler.resetStats(); profileState.passes = gpuProfiler.passes; } },
       setFluidMode: (on) => { applyFluidMode(on); if (fluidModeCtrl) fluidModeCtrl.updateDisplay(); },
       setRenderScale: (v) => { applyRenderScale(v); if (renderScaleCtrl) renderScaleCtrl.updateDisplay(); },
       setFastSmooth: (on) => { applyFastSmooth(on); if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay(); },
@@ -1148,13 +1183,14 @@ async function main() {
       setThickScale: (v) => { renderUniformsViews.absorption[0] = v; renderUniformsDirty = true; },
       setLighting: (i, rim, ang) => { settings.lightIntensity = i; settings.rimGlow = rim; settings.lightAngle = ang; applyLighting(); },
       spawnDucks: (n) => triggerDropDuckFlock(n || 8),
+      addParticles: (n = 1000000) => triggerAddParticles(n),
       resetRiver: () => resetRiverOnly(),
       setPaused: (p) => { settings.isPaused = !!p; if (p) cancelBlockInteraction(); if (pauseCtrl) pauseCtrl.updateDisplay(); },
     };
 
     const prepareCullHook = (enc, count) => renderer.prepareCull(enc, count);
     const probeCamHook = (pass) => renderer.appendCamWaterProbe(pass);
-    const appendCullHook = (pass, count, posIdx) => renderer.appendCull(pass, count, posIdx, true, true);
+    const appendCullHook = (pass, count, posIdx, enc, prof) => renderer.appendCull(pass, count, posIdx, true, true, enc, prof);
 
     let lastTime = performance.now();
     function frame() {
@@ -1200,10 +1236,11 @@ async function main() {
       sceneVisualDirty = false;
 
       const profileCpuStart = profileEnabled ? performance.now() : 0;
+      if (gpuProfiler) gpuProfiler.beginFrame();
       const commandEncoder = device.createCommandEncoder();
       renderer.prepareSceneCache(commandEncoder, sceneDirty);
       if (!settings.isPaused) {
-        simulator.execute(commandEncoder, deltaTime, prepareCullHook, appendCullHook, probeCamHook);
+        simulator.execute(commandEncoder, deltaTime, prepareCullHook, appendCullHook, probeCamHook, gpuProfiler);
       } else if (simulator.numParticles > 0 && (cameraChanged || !renderer.cullValid)) {
         renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx);
       }
@@ -1214,8 +1251,15 @@ async function main() {
         profileLastVisCopyMs = now;
         queuedVisReadback = true;
       }
-      renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, false);
+      renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, false, gpuProfiler);
+      if (gpuProfiler) gpuProfiler.resolve(commandEncoder);
       device.queue.submit([commandEncoder.finish()]);
+      if (gpuProfiler) {
+        gpuProfiler.afterSubmit();
+        profileState.hwGpuMs = gpuProfiler.totalMs;
+        profileState.hwGpuMsEma = gpuProfiler.totalMsEma;
+        profileState.passes = gpuProfiler.passes;
+      }
       simulator.pollDuckStats();
 
       if (profileEnabled) {
@@ -1262,7 +1306,8 @@ async function main() {
       }
       if (profileEnabled && profileHudEl && (now - profileLastHudMs) >= 250) {
         profileLastHudMs = now;
-        const gpuStr = profileState.gpuMsEma >= 0 ? `${profileState.gpuMsEma.toFixed(1)}ms` : '--ms';
+        const hwMs = profileState.hwGpuMsEma >= 0 ? profileState.hwGpuMsEma : profileState.gpuMsEma;
+        const gpuStr = hwMs >= 0 ? `${hwMs.toFixed(2)}ms` : '--ms';
         const cpuStr = profileState.cpuMsEma >= 0 ? `${profileState.cpuMsEma.toFixed(1)}ms` : '--ms';
         const fpsStr = profileState.fps > 0 ? `${profileState.fps}` : '--';
         const visStr = profileState.visCount >= 0

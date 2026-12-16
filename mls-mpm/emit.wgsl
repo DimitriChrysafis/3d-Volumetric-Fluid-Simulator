@@ -7,7 +7,7 @@ struct EmitParams {
     max_recycle: u32,
     flume_cos: f32,
     flume_sin: f32,
-    _p2: u32,
+    emit_mode: u32,
 }
 
 const FLUME_CX: f32 = 114.0;
@@ -52,6 +52,26 @@ fn writeRiverParticle(idx: u32, r: vec3f) {
     vel_cmat_buf[idx] = vec4<u32>(pack2x16float(vec2f(0.0, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
 }
 
+fn writeCannonParticle(idx: u32, r: vec3f) {
+    let x = 36.0 + r.x * 156.0;
+    let qz = -124.0 + r.z * 80.0;
+    let c = params.flume_cos;
+    let s = params.flume_sin;
+    let qy_cap = min(62.0, max(24.0, (116.0 + qz * s) / max(c, 0.5)));
+    let qy_lo = max(12.0, qy_cap - 24.0);
+    let qy = qy_lo + r.y * (qy_cap - qy_lo);
+    let wy = FLUME_MID_Y + qy * c - qz * s;
+    let wz = FLUME_MID_Z + qy * s + qz * c;
+    let vx = (r.x - 0.5) * 0.45;
+    let v_qy = -2.20;
+    let v_qz = 3.40;
+    let vy = v_qy * c - v_qz * s;
+    let vz = v_qy * s + v_qz * c;
+    let v_len = sqrt(vx * vx + vy * vy + vz * vz);
+    pos_buf[idx] = vec4f(x, wy, wz, v_len);
+    vel_cmat_buf[idx] = vec4<u32>(pack2x16float(vec2f(vx, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
+}
+
 @compute @workgroup_size(128)
 fn emit(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -91,7 +111,11 @@ fn emit(
         if (pid >= params.new_count) { return; }
         let seed = (pid * 1973u) ^ (params.frame_seed * 9277u) ^ 26699u;
         if (pid >= params.old_count) {
-            writeRiverParticle(pid, rand3(seed));
+            if (params.emit_mode == 1u) {
+                writeCannonParticle(pid, rand3(seed));
+            } else {
+                writeRiverParticle(pid, rand3(seed));
+            }
             return;
         }
 

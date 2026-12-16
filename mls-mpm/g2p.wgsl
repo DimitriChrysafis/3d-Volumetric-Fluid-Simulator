@@ -316,8 +316,23 @@ struct G2PEnv {
     nd: u32,
 }
 
-fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool) -> vec3u {
+fn g2pFinish(p: u32, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool, is_sub0: bool) -> vec3u {
     var velocity = r.v;
+    if (dot(velocity, velocity) == 0.0) {
+        let fc = vec3i(floor(orig_pos));
+        if (fc.x >= 0 && fc.x < box_x && fc.y >= 0 && fc.y < box_y && fc.z >= 0 && fc.z < box_z) {
+            let bi = ((u32(fc.x) >> 3u) * blocks_y + (u32(fc.y) >> 3u)) * blocks_z + (u32(fc.z) >> 3u);
+            if (brick_vel_f16.map[bi] == 0u) {
+                if (is_sub0) {
+                    velocity = vec3f(0.0, -0.34 * env.sim_dt, 0.0);
+                } else {
+                    let raw_old = vel_cmat_buf[p];
+                    let ov = vec3f(unpack2x16float(raw_old.x), unpack2x16float(raw_old.y & 0xFFFFu).x);
+                    velocity = ov + vec3f(0.0, -0.34 * env.sim_dt, 0.0);
+                }
+            }
+        }
+    }
     let spd2 = dot(velocity, velocity);
     if (spd2 > 17.64) { velocity *= 4.2 * inverseSqrt(spd2); }
 
@@ -503,12 +518,13 @@ fn g2p_sub0(
     if (start + lid < end) {
         var pos = pos_buf[start + lid].xyz;
         for (var p = start + lid; p < end; p += 128u) {
-            let pos_next = pos_buf[min(p + 128u, end - 1u)].xyz;
+            var pos_next = vec3f(0.0);
+            if (p + 128u < end) { pos_next = pos_buf[p + 128u].xyz; }
             let cell = floor(pos);
             let l = vec3u(vec3i(cell) - o);
             let d = pos - (cell + 0.5);
             let r = tileOut(gather8(l.x * 65u + l.y * 8u + l.z, tileWeights(d)), d);
-            let c = g2pFinish(p, pos, r, wg_flags, env, write_speed);
+            let c = g2pFinish(p, pos, r, wg_flags, env, write_speed, true);
             lmin = min(lmin, c); lmax = max(lmax, c);
             pos = pos_next;
         }
@@ -681,7 +697,8 @@ fn g2p_sub1(
     if (start + lid < end) {
         var pos = pos_buf[start + lid].xyz;
         for (var p = start + lid; p < end; p += 128u) {
-            let pos_next = pos_buf[min(p + 128u, end - 1u)].xyz;
+            var pos_next = vec3f(0.0);
+            if (p + 128u < end) { pos_next = pos_buf[p + 128u].xyz; }
             let cell = floor(pos);
             let l = vec3u(vec3i(cell) - o + 1);
             var r: G2POut;
@@ -691,7 +708,7 @@ fn g2p_sub1(
             } else {
                 r = gatherGlobal(pos);
             }
-            let c = g2pFinish(p, pos, r, wg_flags, env, true);
+            let c = g2pFinish(p, pos, r, wg_flags, env, true, false);
             lmin = min(lmin, c); lmax = max(lmax, c);
             pos = pos_next;
         }
@@ -888,7 +905,8 @@ fn g2p_sub1_hist(
         let in_range = p < end;
         var my_bin = 0xFFFFFFFFu;
         if (in_range) {
-            let pos_next = pos_buf[min(p + 128u, end - 1u)].xyz;
+            var pos_next = vec3f(0.0);
+            if (p + 128u < end) { pos_next = pos_buf[p + 128u].xyz; }
             let cell = floor(pos);
             let l = vec3u(vec3i(cell) - o + 1);
             var r: G2POut;
@@ -898,7 +916,7 @@ fn g2p_sub1_hist(
             } else {
                 r = gatherGlobal(pos);
             }
-            let c = g2pFinish(p, pos, r, wg_flags, env, true);
+            let c = g2pFinish(p, pos, r, wg_flags, env, true, false);
             lmin = min(lmin, c); lmax = max(lmax, c);
             pos = pos_next;
             let bx = (c.x * 10923u) >> 16u;
@@ -976,8 +994,15 @@ fn g2p_sub1_hist(
             let rqmin_y = rqc.y - (rh.y * rac + rh.z * ras);
             let rqmax_z = rqc.z + (rh.y * ras + rh.z * rac);
             if (rqmax_z > 132.0 || rlo.y < 4.0 || rlo.x < 16.0 || rhi.x > 212.0 || rqmin_y < -1.5) {
-                let rslot = atomicAdd(&recycle_bins.wg_x, 1u);
-                recycle_bins.bins[rslot] = e;
+                let max_rb = min(arrayLength(&recycle_bins.bins), 65535u);
+                if (atomicLoad(&recycle_bins.wg_x) < max_rb) {
+                    let rslot = atomicAdd(&recycle_bins.wg_x, 1u);
+                    if (rslot < max_rb) {
+                        recycle_bins.bins[rslot] = e;
+                    } else {
+                        atomicMin(&recycle_bins.wg_x, max_rb);
+                    }
+                }
             }
         } else {
             bin_bounds[e] = vec2<u32>(0x3FFFFFFFu, 0u);

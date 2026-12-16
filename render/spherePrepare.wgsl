@@ -15,7 +15,7 @@ override submerge_center_thr: i32 = 1468006;
 
 struct BrickMass {
     map: array<i32, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
     cells: array<i32>,
 }
@@ -64,7 +64,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    off_coarse_fmin: u32,
+    _pad: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -188,9 +188,9 @@ fn prepare(
             let d = -view_pos.z;
 
             let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
-            let near_cull = mix(0.15, 2.8, submerge);
+            let near_cull = mix(0.5, 2.8, submerge);
 
-            if (d <= near_cull || d - radius > 50000.0) {
+            if (!(d > near_cull && d - radius <= 50000.0)) {
                 is_visible = false;
             } else {
                 let inv_d = 1.0 / d;
@@ -201,7 +201,7 @@ fn prepare(
                 let rx = abs(fx) * radius * inv_d;
                 let ry = abs(fy) * radius * inv_d;
 
-                if (nx + rx < -1.0 || nx - rx > 1.0 || ny + ry < -1.0 || ny - ry > 1.0) {
+                if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) {
                     is_visible = false;
                 } else if (submerge > 0.35 && is_submerged_interior(ps.xyz)) {
                     is_visible = false;

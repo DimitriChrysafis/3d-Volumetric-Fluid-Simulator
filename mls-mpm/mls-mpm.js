@@ -1,10 +1,11 @@
-import { numParticlesMax, FIXED_POINT_MULTIPLIER } from '../common.js?v=20261214l';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261214l';
+import { numParticlesMax, FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216a';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216a';
 
 export const mlsmpmParticleStructSize = 24;
 
 export class MLSMPMSimulator {
     constructor(posBuffer, velCmatBuffer, obstacleBuffer, duckBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth, particleCapacity = numParticlesMax, gpuCaps = null) {
+        this.device = device;
         this.gpuCaps = gpuCaps || { subgroups: false, subgroupsMax32: false, subgroupsScan256: false, f16: false, transientAttachment: 0 };
         this.particleCapacity = Math.min(numParticlesMax, Math.max(1, particleCapacity));
         this.boxWidth = Math.trunc(boxWidth);
@@ -14,15 +15,15 @@ export class MLSMPMSimulator {
         this.blocksY = Math.ceil(this.boxHeight / 8);
         this.blocksZ = Math.ceil(this.boxDepth / 8);
         this.totalBlocks = this.blocksX * this.blocksY * this.blocksZ;
-        this.brickPoolCap = 10240;
+        this.brickMaxPoolCap = 24576;
         this.brickMapWords = 35964;
         if (this.totalBlocks > this.brickMapWords) {
             throw new Error(`totalBlocks (${this.totalBlocks}) exceeds ${this.brickMapWords} brick map capacity`);
         }
-        this.brickMassMetaOffset = (this.brickMapWords + this.brickPoolCap) * 4;
-        this.brickMassBytes = (this.brickMapWords + this.brickPoolCap + 4 + this.brickPoolCap * 512) * 4;
-        this.brickVelBytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 12;
-        this.brickVelF16Bytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 8;
+        this.brickMassHeaderWords = this.brickMapWords + this.brickMaxPoolCap + 4;
+        this.brickMassMetaOffset = (this.brickMapWords + this.brickMaxPoolCap) * 4;
+        this.brickPoolCap = this._chooseBrickPoolCap(this.particleCapacity);
+        this._updateBrickByteSizes();
         this.b6X = Math.ceil(this.boxWidth / 6);
         this.b6Y = Math.ceil(this.boxHeight / 6);
         this.b6Z = Math.ceil(this.boxDepth / 6);
@@ -52,7 +53,6 @@ export class MLSMPMSimulator {
         this.frameCounter = 0;
         this.gridCount = 0;
         this.renderDiameter = renderDiameter;
-        this.device = device;
         this.posBuffer = posBuffer;
         this.velCmatBuffer = velCmatBuffer;
         this.obstacleBuffer = obstacleBuffer;
@@ -92,6 +92,10 @@ export class MLSMPMSimulator {
         this.framesSinceSort = 0;
         this.sortInterval = 3;
         this.initialBurstPending = 0;
+        this.cannonPending = 0;
+        this.cannonCarry = 0;
+        this.cannonRate = 50000;
+        this.recycleThreshold = 0;
         this.preHistValid = false;
         this.preHistBufIdx = -1;
         this.preHistCount = -1;
@@ -99,8 +103,21 @@ export class MLSMPMSimulator {
         this.preHistSin = 0;
     }
 
+    _chooseBrickPoolCap(capacity) {
+        const maxSingleBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
+        if (capacity >= 8000000 && maxSingleBuf >= this.brickMapWords * 4 + 24576 * 512 * 12) return 24576;
+        if (capacity > 3000000 && maxSingleBuf >= this.brickMapWords * 4 + 16384 * 512 * 12) return 16384;
+        return 10240;
+    }
+
+    _updateBrickByteSizes() {
+        this.brickMassBytes = (this.brickMassHeaderWords + this.brickPoolCap * 512) * 4;
+        this.brickVelBytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 12;
+        this.brickVelF16Bytes = this.brickMapWords * 4 + this.brickPoolCap * 512 * 8;
+    }
+
     async initialize() {
-        const v = '20261214l';
+        const v = '20261216a';
         const useSortSubgroups = !!(this.gpuCaps.subgroupsMax32 && this.gpuCaps.subgroupsScan256);
         const useMaskSubgroups = !!this.gpuCaps.subgroups;
         const [sceneSdf, emitSrc, sortB6, sortB6Sg, clearGrid, allocBricksSrc, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
@@ -530,19 +547,19 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.updateGridSlowPipeline = updateGridSlowPipeline;
         this.ducksPipeline = ducksPipeline;
 
-        // Sparse 8x8x8 brick pool (10240 cap): 20.18 MiB mass + 60.14 MiB i32 mom + 40.14 MiB f16 vel = 120.46 MiB
+        // Sparse 8x8x8 brick pool (dynamic 10240 / 16384 / 24576 cap)
         this.cellMassBuffer = this.device.createBuffer({
-            label: 'sparse brick mass buffer (20.18 MiB)',
+            label: `sparse brick mass buffer (${this.brickPoolCap} cap)`,
             size: this.brickMassBytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
         this.cellVelBuffer = this.device.createBuffer({
-            label: 'sparse brick momentum buffer (60.14 MiB)',
+            label: `sparse brick momentum buffer (${this.brickPoolCap} cap)`,
             size: this.brickVelBytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
         this.cellVelF16Buffer = this.device.createBuffer({
-            label: 'sparse brick vel f16 buffer (40.14 MiB)',
+            label: `sparse brick vel f16 buffer (${this.brickPoolCap} cap)`,
             size: this.brickVelF16Bytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
@@ -560,7 +577,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.posScratchBuffer = this.device.createBuffer({
             label: 'pos ping-pong',
             size: 16 * this.particleCapacity,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.posBufs = [this.posBuffer, this.posScratchBuffer];
 
@@ -582,12 +599,12 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.activeBinsBuffer = this.device.createBuffer({
             label: 'packed active b6 bins vec4 buffer',
             size: this.maxActiveBins * 16,
-            usage: GPUBufferUsage.STORAGE,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.renderBinBoundsBuffer = this.device.createBuffer({
             label: 'exact per-bin render bounds vec2<u32> sidecar',
             size: this.maxActiveBins * 8,
-            usage: GPUBufferUsage.STORAGE,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.groupPermBuffer = this.device.createBuffer({
             label: 'cell-grouped pair permutation',
@@ -643,6 +660,10 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
 
+        this._rebuildAllBindGroups();
+    }
+
+    _rebuildAllBindGroups() {
         this.emitBindGroups = [0, 1].map((idx) => this.device.createBindGroup({
             layout: this.emitPipeline.getBindGroupLayout(0),
             entries: [
@@ -850,6 +871,145 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this._rebuildDuckBoundGroups();
     }
 
+    growCapacity(newCapacity) {
+        const maxSingleBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
+        const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16)) & ~3;
+        const aligned = Math.min(gpuMaxCap, Math.floor(newCapacity)) & ~3;
+        if (aligned <= this.particleCapacity) return false;
+
+        const oldBuffers = [
+            this.posBufs[0],
+            this.posBufs[1],
+            this.velCmatBuffer,
+            this.groupPermBuffer,
+            this.activeBinsBuffer,
+            this.renderBinBoundsBuffer,
+            this.recycleBinsBuffer,
+        ];
+        const oldActivePos = this.posBufs[this.bufIdx];
+        const oldVelCmat = this.velCmatBuffer;
+        const oldActiveBins = this.activeBinsBuffer;
+        const oldRenderBinBounds = this.renderBinBoundsBuffer;
+        const oldMaxActiveBins = this.maxActiveBins;
+
+        const newMaxActiveBins = this.numB6 + Math.ceil(aligned / this.maxChunkParticles) + 1024;
+        const newPosBuffer = this.device.createBuffer({
+            label: `position + speed buffer (${aligned})`,
+            size: 16 * aligned,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const newPosScratchBuffer = this.device.createBuffer({
+            label: `pos ping-pong (${aligned})`,
+            size: 16 * aligned,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const newVelCmatBuffer = this.device.createBuffer({
+            label: `unified packed vel + APIC C buffer (${aligned})`,
+            size: 16 * aligned,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const newGroupPermBuffer = this.device.createBuffer({
+            label: `cell-grouped pair permutation (${aligned})`,
+            size: 4 * aligned,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
+        });
+        const newActiveBinsBuffer = this.device.createBuffer({
+            label: 'packed active b6 bins vec4 buffer',
+            size: newMaxActiveBins * 16,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const newRenderBinBoundsBuffer = this.device.createBuffer({
+            label: 'exact per-bin render bounds vec2<u32> sidecar',
+            size: newMaxActiveBins * 8,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const newRecycleBinsBuffer = this.device.createBuffer({
+            label: 'recycle bins indirect list',
+            size: (4 + newMaxActiveBins) * 4,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(newRecycleBinsBuffer, 0, new Uint32Array([0, 1, 1, 0]));
+
+        const nextBrickCap = Math.max(this.brickPoolCap, this._chooseBrickPoolCap(aligned));
+        const upgradeBricks = nextBrickCap > this.brickPoolCap;
+        let newCellMassBuffer = this.cellMassBuffer;
+        let newCellVelBuffer = this.cellVelBuffer;
+        let newCellVelF16Buffer = this.cellVelF16Buffer;
+        if (upgradeBricks) {
+            oldBuffers.push(this.cellMassBuffer, this.cellVelBuffer, this.cellVelF16Buffer);
+            this.brickPoolCap = nextBrickCap;
+            this._updateBrickByteSizes();
+            newCellMassBuffer = this.device.createBuffer({
+                label: `sparse brick mass buffer (${this.brickPoolCap} cap)`,
+                size: this.brickMassBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            newCellVelBuffer = this.device.createBuffer({
+                label: `sparse brick momentum buffer (${this.brickPoolCap} cap)`,
+                size: this.brickVelBytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            newCellVelF16Buffer = this.device.createBuffer({
+                label: `sparse brick vel f16 buffer (${this.brickPoolCap} cap)`,
+                size: this.brickVelF16Bytes,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+        }
+
+        const enc = this.device.createCommandEncoder();
+        if (this.numParticles > 0) {
+            const pBytes = this.numParticles * 16;
+            enc.copyBufferToBuffer(oldActivePos, 0, newPosBuffer, 0, pBytes);
+            enc.copyBufferToBuffer(oldVelCmat, 0, newVelCmatBuffer, 0, pBytes);
+        }
+        if (oldMaxActiveBins > 0) {
+            enc.copyBufferToBuffer(oldActiveBins, 0, newActiveBinsBuffer, 0, oldMaxActiveBins * 16);
+            enc.copyBufferToBuffer(oldRenderBinBounds, 0, newRenderBinBoundsBuffer, 0, oldMaxActiveBins * 8);
+        }
+        if (upgradeBricks) {
+            enc.clearBuffer(newCellMassBuffer);
+            enc.clearBuffer(newCellVelBuffer);
+            enc.clearBuffer(newCellVelF16Buffer);
+            enc.clearBuffer(this.indirectArgsBufs[0], 0, 4);
+            enc.clearBuffer(this.indirectArgsBufs[1], 0, 4);
+        }
+        this.device.queue.submit([enc.finish()]);
+
+        this.particleCapacity = aligned;
+        this.maxActiveBins = newMaxActiveBins;
+        this.posBuffer = newPosBuffer;
+        this.posScratchBuffer = newPosScratchBuffer;
+        this.posBufs = [newPosBuffer, newPosScratchBuffer];
+        this.velCmatBuffer = newVelCmatBuffer;
+        this.groupPermBuffer = newGroupPermBuffer;
+        this.activeBinsBuffer = newActiveBinsBuffer;
+        this.renderBinBoundsBuffer = newRenderBinBoundsBuffer;
+        this.recycleBinsBuffer = newRecycleBinsBuffer;
+        this.cellMassBuffer = newCellMassBuffer;
+        this.cellVelBuffer = newCellVelBuffer;
+        this.cellVelF16Buffer = newCellVelF16Buffer;
+
+        this.bufIdx = 0;
+        this.sortPending = true;
+        this.preHistValid = false;
+        this.lastSortedCount = -1;
+
+        this._rebuildAllBindGroups();
+        this.device.queue.onSubmittedWorkDone().then(() => {
+            for (const buf of oldBuffers) buf.destroy();
+        });
+        return true;
+    }
+
+    queueCannonBurst(count) {
+        const room = Math.max(0, this.particleCapacity - this.targetParticles);
+        const add = Math.min(Math.max(0, Math.floor(count)), room) & ~1;
+        if (add <= 0) return 0;
+        this.targetParticles += add;
+        this.cannonPending += add;
+        return add;
+    }
+
     uploadDucks(ducksList) {
         const count = ducksList.length;
         this.duckCount = count;
@@ -924,6 +1084,9 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.simTime = 0;
         this.frameCounter = 0;
         this.targetParticles = Math.min(config.particles, this.particleCapacity);
+        this.recycleThreshold = Math.round(this.targetParticles * 0.45);
+        this.cannonPending = 0;
+        this.cannonCarry = 0;
         this.emitRate = config.emitRate;
         this.recycleRate = config.recycleRate;
         this.numParticles = 0;
@@ -957,7 +1120,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.preHistValid = false;
     }
 
-    execute(commandEncoder, deltaTime = 1 / 60, onBeforeComputePass = null, onBeforeEndComputePass = null, onAfterFinalMass = null) {
+    execute(commandEncoder, deltaTime = 1 / 60, onBeforeComputePass = null, onBeforeEndComputePass = null, onAfterFinalMass = null, profiler = null) {
         const ts = this.timeScale;
         const singleSubstep = ts <= 0.5;
         const simDt = (singleSubstep ? 0.40 : 0.20) * ts;
@@ -972,9 +1135,17 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
 
         const oldCount = this.numParticles;
         let addNow = 0;
+        let emitMode = 0;
         if (this.initialBurstPending > 0) {
             addNow = this.initialBurstPending;
             this.initialBurstPending = 0;
+        } else if (this.cannonPending > 0 && oldCount < this.targetParticles) {
+            emitMode = 1;
+            this.cannonCarry += this.cannonRate * ts;
+            addNow = Math.min(this.cannonPending, this.targetParticles - oldCount, Math.floor(this.cannonCarry));
+            this.cannonCarry -= addNow;
+            this.cannonPending -= addNow;
+            if (this.cannonPending === 0) this.cannonCarry = 0;
         } else if (oldCount < this.targetParticles) {
             this.emitCarry += this.emitRate * ts;
             addNow = Math.floor(this.emitCarry);
@@ -1006,18 +1177,18 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             }
             vbar = Math.min(256 / Math.max(T, 1e-3), 4.2);
         }
-        const scale = this.particleScale || (this.particleCapacity / 2000000);
+        const activeScale = Math.max(this.particleScale || 0.5, this.numParticles / 2000000);
         const baseRecycleRate = Math.max(
             this.recycleRate,
             Math.ceil(1.15 * this.numParticles * 0.4 * vbar / 256)
         );
-        if (oldCount >= this.targetParticles * 0.45) {
+        if (oldCount >= this.recycleThreshold) {
             this.recycleCarry += baseRecycleRate * ts;
         }
         // Defer steady-state recycling exclusively to doSort frames with bounded per-sort burst cap
-        const maxSortBurst = Math.round(42000 * scale);
+        const maxSortBurst = Math.round(42000 * activeScale);
         let maxRecycle = 0;
-        if (doSort && oldCount >= this.targetParticles * 0.45) {
+        if (doSort && oldCount >= this.recycleThreshold) {
             maxRecycle = Math.min(maxSortBurst, Math.floor(this.recycleCarry));
             this.recycleCarry -= maxRecycle;
         }
@@ -1034,7 +1205,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             this.emitParamsData[4] = maxRecycle;
             this.emitParamsFloats[5] = this.flumeCos;
             this.emitParamsFloats[6] = this.flumeSin;
-            this.emitParamsData[7] = 0;
+            this.emitParamsData[7] = emitMode;
             this.device.queue.writeBuffer(this.emitParamsBuffer, 0, this.emitParamsBuf);
         }
 
@@ -1117,7 +1288,9 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         }
 
         // Single Mega Compute Pass: fused emit+sort + Bit-Exact Half-G2P2G 2-substep MPM + ducks + Hi-Z cull
-        const computePass = commandEncoder.beginComputePass();
+        let computePass = profiler
+            ? profiler.beginCompute(commandEncoder, profiler.splitPasses ? (doSort ? 'sort' : (runEmit ? 'emit' : 'clearGrid')) : 'megaCompute')
+            : commandEncoder.beginComputePass();
 
         const pWgX = Math.min(particleGroups, 32768);
         const pWgY = Math.ceil(particleGroups / 32768);
@@ -1143,6 +1316,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             computePass.setPipeline(this.finalizeBinsPipeline);
             computePass.setBindGroup(0, this.finalizeBinsBindGroup);
             computePass.dispatchWorkgroups(this.numB6Groups);
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'sort_scatter');
             computePass.setPipeline(this.scatterPipeline);
             computePass.setBindGroup(0, this.scatterBindGroups[this.bufIdx]);
             computePass.dispatchWorkgroups(pWgX, pWgY, 1);
@@ -1167,10 +1341,12 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             const isLast = (i === numSubsteps - 1);
             const isFreshSorted = doSort && (i === 0);
 
+            if (profiler && (doSort || runEmit || i > 0)) computePass = profiler.nextCompute(commandEncoder, computePass, 'clearGrid');
             computePass.setPipeline(this.clearGridPipeline);
             computePass.setBindGroup(0, this.clearGridBindGroups[curInd]);
             computePass.dispatchWorkgroupsIndirect(this.indirectArgsBufs[prevInd], 0);
 
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'allocBricks');
             if (isFreshSorted) {
                 computePass.setPipeline(this.allocBricksSub0Pipeline);
                 computePass.setBindGroup(0, this.allocBricksSub0BindGroups[curInd]);
@@ -1180,6 +1356,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             }
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
 
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_1_sub0' : 'p2g_1_sub1');
             if (isFreshSorted) {
                 computePass.setPipeline(this.p2g1Sub0Pipeline);
                 computePass.setBindGroup(0, this.p2g1Sub0BindGroups[bi]);
@@ -1193,6 +1370,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 onAfterFinalMass(computePass);
             }
 
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_2_sub0' : 'p2g_2_sub1');
             if (isFreshSorted) {
                 computePass.setPipeline(this.p2g2Sub0Pipeline);
                 computePass.setBindGroup(0, this.p2g2Sub0BindGroups[bi]);
@@ -1202,16 +1380,19 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
             }
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
 
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'updateGrid');
             computePass.setPipeline(singleSubstep ? this.updateGridSlowPipeline : this.updateGridPipeline);
             computePass.setBindGroup(0, singleSubstep ? this.updateGridSlowBindGroup : this.updateGridBindGroup);
             computePass.dispatchWorkgroupsIndirect(this.indirectArgsBufs[curInd], 0);
 
             if (isLast && duckCount > 0) {
+                if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'ducks');
                 computePass.setPipeline(this.ducksPipeline);
                 computePass.setBindGroup(0, this.ducksBindGroup);
                 computePass.dispatchWorkgroups(duckCount);
             }
 
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'g2p_sub0' : (isLast && runG2PHist ? 'g2p_sub1_hist' : 'g2p_sub1'));
             if (isFreshSorted) {
                 computePass.setPipeline(this.g2pSub0Pipeline);
                 computePass.setBindGroup(0, this.g2pSub0BindGroups[bi]);
@@ -1234,7 +1415,8 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         }
 
         if (onBeforeEndComputePass) {
-            onBeforeEndComputePass(computePass, this.numParticles, bi);
+            const ret = onBeforeEndComputePass(computePass, this.numParticles, bi, commandEncoder, profiler);
+            if (ret) computePass = ret;
         }
 
         computePass.end();

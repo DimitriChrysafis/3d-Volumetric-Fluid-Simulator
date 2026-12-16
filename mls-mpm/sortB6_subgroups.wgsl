@@ -20,7 +20,7 @@ struct EmitParams {
     max_recycle: u32,
     flume_cos: f32,
     flume_sin: f32,
-    _p2: u32,
+    emit_mode: u32,
 }
 
 const FLUME_MID_Y: f32 = 120.0;
@@ -78,6 +78,27 @@ fn writeRiverParticleFused(idx: u32, r: vec3f) -> vec3f {
     return vec3f(x, wy, wz);
 }
 
+fn writeCannonParticleFused(idx: u32, r: vec3f) -> vec3f {
+    let x = 36.0 + r.x * 156.0;
+    let qz = -124.0 + r.z * 80.0;
+    let c = emit_params.flume_cos;
+    let s = emit_params.flume_sin;
+    let qy_cap = min(62.0, max(24.0, (116.0 + qz * s) / max(c, 0.5)));
+    let qy_lo = max(12.0, qy_cap - 24.0);
+    let qy = qy_lo + r.y * (qy_cap - qy_lo);
+    let wy = FLUME_MID_Y + qy * c - qz * s;
+    let wz = FLUME_MID_Z + qy * s + qz * c;
+    let vx = (r.x - 0.5) * 0.45;
+    let v_qy = -2.20;
+    let v_qz = 3.40;
+    let vy = v_qy * c - v_qz * s;
+    let vz = v_qy * s + v_qz * c;
+    let v_len = sqrt(vx * vx + vy * vy + vz * vz);
+    pos_out[idx] = vec4f(x, wy, wz, v_len);
+    vel_cmat_out[idx] = vec4<u32>(pack2x16float(vec2f(vx, vy)), pack2x16float(vec2f(vz, 0.0)), 0u, 0u);
+    return vec3f(x, wy, wz);
+}
+
 fn binIdOf(pos: vec3f) -> u32 {
     let ix = u32(clamp(pos.x, 0.0, f32(max_x)));
     let iy = u32(clamp(pos.y, 0.0, f32(max_y)));
@@ -115,7 +136,11 @@ fn emit_histogram(
     if (in_range) {
         if (pid >= emit_params.old_count) {
             let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-            pos = writeRiverParticleFused(pid, rand3(seed));
+            if (emit_params.emit_mode == 1u) {
+                pos = writeCannonParticleFused(pid, rand3(seed));
+            } else {
+                pos = writeRiverParticleFused(pid, rand3(seed));
+            }
         } else {
             pos = pos_out[pid].xyz;
             if (emit_params.max_recycle > 0u && block_eligible) {
@@ -495,7 +520,7 @@ fn recycle_fixup(
 ) {
     let idx = wg.x;
     let lid = lid_v.x;
-    let valid_wg = idx < recycle_bins.wg_x;
+    let valid_wg = idx < recycle_bins.wg_x && idx < arrayLength(&recycle_bins.bins);
     var start = 0u;
     var end = 0u;
     if (valid_wg) {

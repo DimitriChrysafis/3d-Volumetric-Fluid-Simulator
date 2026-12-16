@@ -2,8 +2,6 @@
 // - Dispatched via b6IndirectBuffer right after clearGrid and before p2g_1
 // - Claims every 8x8x8 brick touched by each active bin's +/-1 B-spline footprint
 
-const POOL_CAP: u32 = 10240u;
-
 override box_x: i32 = 228;
 override box_y: i32 = 246;
 override box_z: i32 = 318;
@@ -12,7 +10,7 @@ override blocks_z: u32 = 40u;
 
 struct BrickMassAtomic {
     map: array<atomic<i32>, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<atomic<u32>, 4>,
     cells: array<atomic<i32>>,
 }
@@ -30,13 +28,14 @@ struct BrickVelMapAtomic {
 @group(0) @binding(6) var<storage, read_write> brick_vel_f16: BrickVelMapAtomic;
 
 fn claimBrick(bx: u32, by: u32, bz: u32) {
+    let pool_cap = min(arrayLength(&brick_mass.cells) >> 9u, 24576u);
     let bi = (bx * blocks_y + by) * blocks_z + bz;
     var cur = atomicLoad(&brick_mass.map[bi]);
     while (cur == 0) {
         let r = atomicCompareExchangeWeak(&brick_mass.map[bi], 0, -1);
         if (r.exchanged) {
             let slot = atomicAdd(&brick_mass.hdr[0], 1u);
-            if (slot < POOL_CAP) {
+            if (slot < pool_cap) {
                 let val = slot + 1u;
                 atomicStore(&brick_mass.map[bi], i32(val));
                 atomicStore(&brick_vel.map[bi], val);

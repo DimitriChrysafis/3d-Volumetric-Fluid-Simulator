@@ -47,7 +47,7 @@ struct HiZParams {
     off_coarse: u32,
     off_super: u32,
     off_mega: u32,
-    off_coarse_fmin: u32,
+    _pad: u32,
     off_fmin2: u32,
     fmin2_w: u32,
 }
@@ -76,9 +76,9 @@ fn bake_static_cover(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let hw = textureLoad(cached_depth_tex, vec2i(i32(px), i32(hiz_params.h - 1u - py)), 0);
     var key = 0u;
-    if (hw < 0.999999) {
+    if (hw > 1e-6) {
         let d_max = uniforms.projection_matrix[3][2] / (hw + uniforms.projection_matrix[2][2]);
-        let d_safe = max(0.01, d_max + 0.08 + d_max * d_max * 1.5e-6);
+        let d_safe = max(0.01, d_max * 1.0001 + 0.08);
         key = depth_key(d_safe);
     }
     static_cover[idx] = key;
@@ -87,7 +87,7 @@ fn bake_static_cover(@builtin(global_invocation_id) id: vec3<u32>) {
 // --- 2. 1-Thread Camera Water Submergence Probe from Live MLS-MPM brick_mass ---
 struct BrickMass {
     map: array<i32, 35964>,
-    bricks: array<u32, 10240>,
+    bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
     cells: array<i32>,
 }
@@ -174,7 +174,6 @@ fn build_coarse(
     let m_fine = min(min(f00, f10), min(f01, f11));
 
     let cidx = cy * cw + cx;
-    hiz[hiz_params.off_coarse_fmin + cidx] = m_fine;
 
     let sx = cx >> 2u;
     let sy = cy >> 2u;

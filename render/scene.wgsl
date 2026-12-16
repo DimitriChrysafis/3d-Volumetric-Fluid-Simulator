@@ -508,7 +508,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
 
     let light_a = input.light_a;
     if (!hit_scene && !hit_floor) {
-        return SceneOut(vec4f(studioSky(rd, light_a), 1.0), 1.0);
+        return SceneOut(vec4f(studioSky(rd, light_a), 1.0), 0.0);
     }
 
     let p = ro + rd * best_t;
@@ -579,7 +579,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     }
 
     let hit_world = p + vec3f(0.0, 0.0, z_off);
-    let vz = (uniforms.view_matrix * vec4f(hit_world, 1.0)).z;
+    let vz = min((uniforms.view_matrix * vec4f(hit_world, 1.0)).z, -0.5);
     let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
 
     return SceneOut(vec4f(color, 1.0), frag_depth);

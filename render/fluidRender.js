@@ -7,7 +7,7 @@
 // 4. Fluid Mode: Merged 4-MRT BG+Ducks+FluidDepth pass (TRANSIENT depth) -> GPU-Driven strided Thickness w/ half-res Early-Z ->
 //                4-Pass (or 2-Pass fastSmooth) Narrow-Range Filter -> Physically-Based Above-Water & Underwater (Snell's Window) Composite
 
-import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261214l';
+import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216a';
 
 export class FluidRenderer {
     constructor(
@@ -69,7 +69,7 @@ export class FluidRenderer {
     }
 
     async initialize() {
-        const v = '20261214l';
+        const v = '20261216a';
         const [sceneSdf, sceneWgsl, duckWgsl, sphere, spherePrepare, hiZBuild, ssfrWgsl, binCull] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/scene.wgsl?v=${v}`).then(r => r.text()),
@@ -91,7 +91,7 @@ export class FluidRenderer {
         if (!this.cellMassBuffer) {
             this.cellMassBuffer = this.device.createBuffer({
                 label: 'dummy cell mass buffer',
-                size: 184836,
+                size: 242180,
                 usage: GPUBufferUsage.STORAGE,
             });
         }
@@ -389,7 +389,7 @@ export class FluidRenderer {
                     },
                     fragment: { module: mod, entryPoint: 'fs', targets: [{ format: this.presentationFormat }] },
                     primitive: { topology: 'triangle-strip' },
-                    depthStencil: { depthWriteEnabled: true, depthCompare: 'less', format: 'depth32float' },
+                    depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
                 });
                 const err = await this.device.popErrorScope();
                 if (!err) {
@@ -416,6 +416,11 @@ export class FluidRenderer {
         const thickStrideBytes = isHighCapacity ? 64 : 32;
         const thickStrideShift = isHighCapacity ? 2 : 1;
         const thickStrideMult = isHighCapacity ? 2.0 : 1.0;
+
+        this._hiZBuildModule = hiZBuildModule;
+        this._ssfrModule = ssfrModule;
+        this._ssfrUniformPipelineLayout = ssfrUniformPipelineLayout;
+        this._isHighCapacity = isHighCapacity;
 
         [
             this.probeCamWaterPipeline,
@@ -533,7 +538,7 @@ export class FluidRenderer {
                     targets: [{ format: this.presentationFormat }],
                 },
                 primitive: { topology: 'triangle-list', cullMode: 'front' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'less', format: 'depth32float' },
+                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
             }),
             this.device.createRenderPipelineAsync({
                 label: 'merged 4-MRT rubber ducks pipeline',
@@ -545,7 +550,7 @@ export class FluidRenderer {
                     targets: bgFluidTargets,
                 },
                 primitive: { topology: 'triangle-list', cullMode: 'front' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'less', format: 'depth32float' },
+                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
             }),
             spherePipe ? Promise.resolve(spherePipe) : this.device.createRenderPipelineAsync({
                 label: 'sphere pipeline',
@@ -561,7 +566,7 @@ export class FluidRenderer {
                     targets: [{ format: this.presentationFormat }],
                 },
                 primitive: { topology: 'triangle-strip' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'less', format: 'depth32float' },
+                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
             }),
             this.device.createRenderPipelineAsync({
                 label: 'merged 4-MRT ssfr fluid depth+speed pipeline',
@@ -582,7 +587,7 @@ export class FluidRenderer {
                     ],
                 },
                 primitive: { topology: 'triangle-strip' },
-                depthStencil: { depthWriteEnabled: true, depthCompare: 'less', format: 'depth32float' },
+                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
             }),
             this.device.createRenderPipelineAsync({
                 label: 'ssfr downsample static depth pipeline',
@@ -623,7 +628,7 @@ export class FluidRenderer {
                     }],
                 },
                 primitive: { topology: 'triangle-strip' },
-                depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less' },
+                depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater' },
             }),
             makeSmoothPipelineAsync('fs_smooth_h2'),
             makeSmoothPipelineAsync('fs_smooth_v2'),
@@ -718,25 +723,25 @@ export class FluidRenderer {
         // Hoisted reusable pass descriptors (zero per-frame JS allocations)
         this._cachePassDesc = {
             colorAttachments: [{ view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' }],
-            depthStencilAttachment: { view: null, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
         };
         this._downsampleStaticDepthPassDesc = {
             colorAttachments: [],
-            depthStencilAttachment: { view: null, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
         };
         this._mainPassDesc = {
             colorAttachments: [{ view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' }],
-            depthStencilAttachment: { view: null, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
         };
         // Merged 4-MRT BG + Ducks + Fluid Depth/Speed pass sharing TRANSIENT fluidZTex (13 B/px <= 32 B)
         this._bgFluidDepthPassDesc = {
             colorAttachments: [
                 { view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' },
-                { view: null, clearValue: { r: 1.0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+                { view: null, clearValue: { r: 0.0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
                 { view: null, clearValue: { r: 1e5, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
                 { view: null, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
             ],
-            depthStencilAttachment: { view: null, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+            depthStencilAttachment: { view: null, depthClearValue: 0.0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
         };
         this._fluidThickPassDesc = {
             colorAttachments: [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
@@ -799,6 +804,113 @@ export class FluidRenderer {
     setDuckBuffer(newDuckBuffer) {
         this.duckBuffer = newDuckBuffer;
         this._rebuildDuckBindGroup();
+    }
+
+    setParticleBuffers(posBufs, cellMassBuffer, bins, particleCapacity) {
+        const oldSurviving = this.survivingBuffer;
+        const oldRect = this.ownsRectBuffer ? this.rectBuffer : null;
+
+        this.posBufs = posBufs;
+        if (cellMassBuffer) this.cellMassBuffer = cellMassBuffer;
+        this.activeBinsBuffer = bins.activeBinsBuffer;
+        this.renderBinBoundsBuffer = bins.renderBinBoundsBuffer;
+        this.b6IndirectBuffer = bins.b6IndirectBuffer;
+        this.maxActiveBins = bins.maxActiveBins;
+        this.groupPermBuffer = bins.groupPermBuffer || null;
+        this.particleCapacity = particleCapacity || Math.floor(posBufs[0].size / 16);
+
+        this.survivingBuffer = this.device.createBuffer({
+            label: 'surviving bin sub-chunks buffer',
+            size: 8 * (1 + Math.floor(this.particleCapacity / 256) + this.maxActiveBins),
+            usage: GPUBufferUsage.STORAGE,
+        });
+
+        if (this.groupPermBuffer && (this.groupPermBuffer.usage & GPUBufferUsage.VERTEX) && (this.groupPermBuffer.usage & GPUBufferUsage.STORAGE) && this.groupPermBuffer.size >= 4 * this.particleCapacity) {
+            this.rectBuffer = this.groupPermBuffer;
+            this.ownsRectBuffer = false;
+        } else {
+            this.rectBuffer = this.device.createBuffer({
+                label: 'visible splat quad rect buffer',
+                size: 4 * this.particleCapacity,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
+            });
+            this.ownsRectBuffer = true;
+        }
+
+        this.probeCamWaterBindGroup = this.device.createBindGroup({
+            layout: this.probeCamWaterPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.renderUniformBuffer } },
+                { binding: 10, resource: { buffer: this.cellMassBuffer } },
+                { binding: 11, resource: { buffer: this.camWaterBuffer } },
+            ],
+        });
+        this.finalizeSurviveBindGroup = this.device.createBindGroup({
+            layout: this.finalizeSurvivePipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 12, resource: { buffer: this.survCountBuffer } },
+                { binding: 13, resource: { buffer: this.survivingBuffer } },
+                { binding: 14, resource: { buffer: this.survArgsBuffer } },
+            ],
+        });
+        if (this.hiZPyramidBuffer) {
+            this._rebuildHiZBindGroups();
+        }
+
+        if (this.particleCapacity >= 6000000 && !this._isHighCapacity) {
+            this.finalizeThickPipeline = this.device.createComputePipeline({
+                label: 'finalize thickness args pipeline',
+                layout: 'auto',
+                compute: { module: this._hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: 2 } },
+            });
+            this.fluidThickPipeline = this.device.createRenderPipeline({
+                label: 'ssfr half-res additive thickness pipeline',
+                layout: this._ssfrUniformPipelineLayout,
+                vertex: {
+                    module: this._ssfrModule,
+                    entryPoint: 'vs_thick',
+                    constants: { thick_stride_mult: 2.0 },
+                    buffers: [{
+                        arrayStride: 64,
+                        stepMode: 'instance',
+                        attributes: [
+                            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                        ],
+                    }],
+                },
+                fragment: {
+                    module: this._ssfrModule,
+                    entryPoint: 'fs_thick',
+                    targets: [{
+                        format: 'r16float',
+                        blend: {
+                            color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+                            alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+                        },
+                    }],
+                },
+                primitive: { topology: 'triangle-strip' },
+                depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater' },
+            });
+            this.finalizeThickBindGroup = this.device.createBindGroup({
+                layout: this.finalizeThickPipeline.getBindGroupLayout(0),
+                entries: [
+                    { binding: 15, resource: { buffer: this.drawArgsBuffer } },
+                    { binding: 16, resource: { buffer: this.camWaterBuffer } },
+                    { binding: 17, resource: { buffer: this.thickArgsBuffer } },
+                ],
+            });
+            this._isHighCapacity = true;
+        }
+
+        this.lastCullPosIdx = 0;
+        this.invalidateCull();
+        if (oldSurviving || oldRect) {
+            this.device.queue.onSubmittedWorkDone().then(() => {
+                oldSurviving?.destroy();
+                oldRect?.destroy();
+            }).catch(() => {});
+        }
     }
 
     invalidateSceneCache() {
@@ -1037,8 +1149,7 @@ export class FluidRenderer {
         const superCount = superW * superH;
         const offMega = offSuper + superCount;
         const megaCount = megaW * megaH;
-        const offCoarseFmin = offMega + megaCount;
-        const offFmin2 = offCoarseFmin + coarseCount;
+        const offFmin2 = offMega + megaCount;
         const totalWords = offFmin2 + fmin2W * fmin2H;
         const totalBytes = totalWords * 4;
         const coverBytes = coverCount * 4;
@@ -1064,7 +1175,7 @@ export class FluidRenderer {
         p[10] = offCoarse;
         p[11] = offSuper;
         p[12] = offMega;
-        p[13] = offCoarseFmin;
+        p[13] = 0;
         p[14] = offFmin2;
         p[15] = fmin2W;
         this.device.queue.writeBuffer(this.hiZParamsBuffer, 0, p);
@@ -1226,27 +1337,31 @@ export class FluidRenderer {
     }
 
     // Appended directly into the simulator's single mega compute pass (fromSim: bin bounds were just written by g2p_sub1)
-    appendCull(computePass, numParticles, posIdx = 0, skipCamProbe = false, fromSim = false) {
-        if (numParticles <= 0) return;
+    appendCull(computePass, numParticles, posIdx = 0, skipCamProbe = false, fromSim = false, commandEncoder = null, profiler = null) {
+        if (numParticles <= 0) return computePass;
         if (fromSim) this.binsValid = true;
         const markGroups = Math.ceil(numParticles / 256);
         if (!skipCamProbe) {
             this.appendCamWaterProbe(computePass);
         }
+        if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_mark');
         computePass.setPipeline(this.markPipeline);
         computePass.setBindGroup(0, this.markBindGroups[posIdx]);
         computePass.dispatchWorkgroups(Math.min(markGroups, 32768), Math.ceil(markGroups / 32768), 1);
+        if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_hiz');
         computePass.setPipeline(this.buildCoarsePipeline);
         computePass.setBindGroup(0, this.buildCoarseBindGroup);
         computePass.dispatchWorkgroups(this.hiZMegaW, this.hiZMegaH, 1);
         // Without trusted bin bounds (only right after a reset) the visible list stays empty this frame
         if (this.binsValid) {
+            if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_bin');
             computePass.setPipeline(this.binCullPipeline);
             computePass.setBindGroup(0, this.binCullBindGroup);
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
             computePass.setPipeline(this.finalizeSurvivePipeline);
             computePass.setBindGroup(0, this.finalizeSurviveBindGroup);
             computePass.dispatchWorkgroups(1);
+            if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare');
             computePass.setPipeline(this.preparePipeline);
             computePass.setBindGroup(0, this.prepareBindGroups[posIdx]);
             computePass.dispatchWorkgroupsIndirect(this.survArgsBuffer, 0);
@@ -1258,6 +1373,7 @@ export class FluidRenderer {
         }
         this.lastCullPosIdx = posIdx;
         this.cullValid = true;
+        return computePass;
     }
 
     // Standalone cull pass used only when paused and camera/canvas changed
@@ -1269,7 +1385,7 @@ export class FluidRenderer {
         pass.end();
     }
 
-    executeRender(context, commandEncoder, numParticles, duckCount = 0, sceneDirty = true) {
+    executeRender(context, commandEncoder, numParticles, duckCount = 0, sceneDirty = true, profiler = null) {
         if (this.canvas.width !== this.texW || this.canvas.height !== this.texH) {
             this.allocateTargets(this.canvas.width, this.canvas.height);
         }
@@ -1290,7 +1406,9 @@ export class FluidRenderer {
             const visBuf = this.posBufs[this.lastCullPosIdx ^ 1];
 
             // 1. Merged 4-MRT BG + Ducks + Fluid Surface Depth/Speed Pass (shared TRANSIENT fluidZTex!)
-            const depthPass = commandEncoder.beginRenderPass(this._bgFluidDepthPassDesc);
+            const depthPass = commandEncoder.beginRenderPass(
+                profiler ? profiler.withRenderTimestamps(this._bgFluidDepthPassDesc, 'render_fluidDepth') : this._bgFluidDepthPassDesc
+            );
             depthPass.setPipeline(this.blitFluidPipeline);
             depthPass.setBindGroup(0, this.blitBindGroup);
             depthPass.draw(3);
@@ -1307,7 +1425,9 @@ export class FluidRenderer {
             depthPass.end();
 
             // 2. Half-Res Additive Thickness Splat w/ conservative static Early-Z (strided records, 0 underwater)
-            const thickPass = commandEncoder.beginRenderPass(this._fluidThickPassDesc);
+            const thickPass = commandEncoder.beginRenderPass(
+                profiler ? profiler.withRenderTimestamps(this._fluidThickPassDesc, 'render_thick') : this._fluidThickPassDesc
+            );
             thickPass.setPipeline(this.fluidThickPipeline);
             thickPass.setBindGroup(0, this.ssfrUniformBindGroup);
             thickPass.setVertexBuffer(0, visBuf);
@@ -1315,26 +1435,34 @@ export class FluidRenderer {
             thickPass.end();
 
             // 3. Specialized Narrow-Range Filter (H2 -> V2 -> depth-only H1 -> depth-only V1; or H2 -> V2 if fastSmooth)
-            let sPass = commandEncoder.beginRenderPass(this._smoothToBPassDesc);
+            let sPass = commandEncoder.beginRenderPass(
+                profiler ? profiler.withRenderTimestamps(this._smoothToBPassDesc, 'render_smooth_h2') : this._smoothToBPassDesc
+            );
             sPass.setPipeline(this.fluidSmoothH2);
             sPass.setBindGroup(0, this.ssfrSmoothAtoB);
             sPass.draw(3);
             sPass.end();
 
-            sPass = commandEncoder.beginRenderPass(this._smoothToAPassDesc);
+            sPass = commandEncoder.beginRenderPass(
+                profiler ? profiler.withRenderTimestamps(this._smoothToAPassDesc, 'render_smooth_v2') : this._smoothToAPassDesc
+            );
             sPass.setPipeline(this.fluidSmoothV2);
             sPass.setBindGroup(0, this.ssfrSmoothBtoA);
             sPass.draw(3);
             sPass.end();
 
             if (!this.fastSmooth) {
-                sPass = commandEncoder.beginRenderPass(this._smoothDepthToBPassDesc);
+                sPass = commandEncoder.beginRenderPass(
+                    profiler ? profiler.withRenderTimestamps(this._smoothDepthToBPassDesc, 'render_smooth_h1') : this._smoothDepthToBPassDesc
+                );
                 sPass.setPipeline(this.fluidSmoothH1);
                 sPass.setBindGroup(0, this.ssfrSmoothDepthAtoB);
                 sPass.draw(3);
                 sPass.end();
 
-                sPass = commandEncoder.beginRenderPass(this._smoothDepthToAPassDesc);
+                sPass = commandEncoder.beginRenderPass(
+                    profiler ? profiler.withRenderTimestamps(this._smoothDepthToAPassDesc, 'render_smooth_v1') : this._smoothDepthToAPassDesc
+                );
                 sPass.setPipeline(this.fluidSmoothV1);
                 sPass.setBindGroup(0, this.ssfrSmoothDepthBtoA);
                 sPass.draw(3);
@@ -1344,7 +1472,9 @@ export class FluidRenderer {
             // 4. Late swapchain acquisition + Final Photorealistic Water Composite
             const swapView = context.getCurrentTexture().createView();
             this._compositePassDesc.colorAttachments[0].view = swapView;
-            const compPass = commandEncoder.beginRenderPass(this._compositePassDesc);
+            const compPass = commandEncoder.beginRenderPass(
+                profiler ? profiler.withRenderTimestamps(this._compositePassDesc, 'render_composite') : this._compositePassDesc
+            );
             compPass.setPipeline(this.fluidCompositePipeline);
             compPass.setBindGroup(0, this.ssfrCompositeBindGroup);
             compPass.draw(3);
@@ -1355,7 +1485,9 @@ export class FluidRenderer {
         // --- Fast Single-Pass Particles Render Mode ---
         const swapView = context.getCurrentTexture().createView();
         this._mainPassDesc.colorAttachments[0].view = swapView;
-        const pass = commandEncoder.beginRenderPass(this._mainPassDesc);
+        const pass = commandEncoder.beginRenderPass(
+            profiler ? profiler.withRenderTimestamps(this._mainPassDesc, 'render_particles') : this._mainPassDesc
+        );
 
         pass.setPipeline(this.blitPipeline);
         pass.setBindGroup(0, this.blitBindGroup);
