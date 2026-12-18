@@ -306,15 +306,42 @@ fn capillary_ripple_grad(wp: vec3f, t: f32) -> vec3f {
     return vec3f(gx, gy * 0.28, gy);
 }
 
+// Zero-SFU C1 cos(2 pi c) for 4 phases in cycles: even cubic in x^2 = (2 fract(c) - 1)^2, zero slope at the wrap,
+// max error 0.0026 (vs 0.02 for the smoothstep curve in capillary_ripple_grad, same ALU cost)
+fn cos_cycles4(c: vec4f) -> vec4f {
+    let x = fract(c) * 2.0 - 1.0;
+    let y = x * x;
+    return -0.99745266 + y * (4.8631235 + y * (-3.7415361 + y * 0.87331622));
+}
+
+override fast_caustics: bool = true;
+
 // Crisp animated sunlit underwater caustic network projected onto riverbed, planks, and submerged ducks
 fn water_caustics(bg_wp: vec3f, t: f32) -> f32 {
     let p = vec2f(bg_wp.x, bg_wp.z - bg_wp.y * 0.35 - t * 5.2);
     let p1 = p * 0.26;
-    let w1 = sin(p1.x * 1.35 + sin(p1.y * 1.15 + t * 1.7))
-           * cos(p1.y * 1.25 + cos(p1.x * 0.95 - t * 1.3));
     let p2 = vec2f(p.x * 0.72 - p.y * 0.69, p.x * 0.69 + p.y * 0.72) * 0.41 + vec2f(t * 0.38, -t * 1.55);
-    let w2 = sin(p2.x * 1.42 + cos(p2.y * 1.32 - t * 1.9))
+    var w1: f32;
+    var w2: f32;
+    if (fast_caustics) {
+        // Same 2-octave domain warp, sin(x) = cos(x - pi/2) as a -0.25 cycle shift; outer lanes = w1 (sin, cos), w2 (sin, cos)
+        let inv_tau = 0.15915494;
+        let inner = cos_cycles4(
+            (vec4f(p1.y, p1.x, p2.y, p2.x) * vec4f(1.15, 0.95, 1.32, 1.22) + t * vec4f(1.7, -1.3, -1.9, 1.5)) * inv_tau
+            + vec4f(-0.25, 0.0, 0.0, -0.25),
+        );
+        let outer = cos_cycles4(
+            (vec4f(p1.x, p1.y, p2.x, p2.y) * vec4f(1.35, 1.25, 1.42, 1.18) + inner) * inv_tau
+            + vec4f(-0.25, 0.0, -0.25, 0.0),
+        );
+        w1 = outer.x * outer.y;
+        w2 = outer.z * outer.w;
+    } else {
+        w1 = sin(p1.x * 1.35 + sin(p1.y * 1.15 + t * 1.7))
+           * cos(p1.y * 1.25 + cos(p1.x * 0.95 - t * 1.3));
+        w2 = sin(p2.x * 1.42 + cos(p2.y * 1.32 - t * 1.9))
            * cos(p2.y * 1.18 + sin(p2.x * 1.22 + t * 1.5));
+    }
     let r = clamp(1.0 - abs(w1 + w2) * 0.60, 0.0, 1.0);
     // Minimax polynomial for pow(r, 4.6) on [0, 1] (max err 0.010 LSB!)
     let r2 = r * r;

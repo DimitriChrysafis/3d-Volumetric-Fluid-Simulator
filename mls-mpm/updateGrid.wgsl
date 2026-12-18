@@ -4,14 +4,14 @@
 // - 1 KB WG duck cache + 6.96 cull radius
 // Prepended with sceneSdf.wgsl at pipeline creation.
 
-struct CellVel {
-    vx: i32,
-    vy: i32,
-    vz: i32,
+struct BrickVelBlock {
+    vx: array<i32, 512>,
+    vy: array<i32, 512>,
+    vz: array<i32, 512>,
 }
 
 struct BrickVel {
-    cells: array<CellVel>,
+    bricks: array<BrickVelBlock>,
 }
 
 struct BrickVelF16 {
@@ -119,10 +119,11 @@ fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd
     let ts = blocks.time_scale;
     let sim_dt = dt * ts;
     let inv_mass = 1.0 / f32(mass);
-    let cv = brick_vel.cells[ci];
-    let vx = f32(cv.vx) * inv_mass;
-    let vy = f32(cv.vy) * inv_mass - 0.34 * sim_dt;
-    let vz = f32(cv.vz) * inv_mass;
+    let bslot = ci >> 9u;
+    let bloc = ci & 511u;
+    let vx = f32(brick_vel.bricks[bslot].vx[bloc]) * inv_mass;
+    let vy = f32(brick_vel.bricks[bslot].vy[bloc]) * inv_mass - 0.34 * sim_dt;
+    let vz = f32(brick_vel.bricks[bslot].vz[bloc]) * inv_mass;
     var v = vec3f(vx, vy, vz);
 
     if ((sdf_flags & 0x5FFu) != 0u || nd > 0u) {
@@ -220,7 +221,9 @@ fn updateGrid(
         let m0 = brick_mass.cells[i0];
         if (m0 > 0) {
             brick_vel_f16.cells[i0] = processCell(i0, m0, x, y0, z, sdf_flags, nd);
-            brick_vel.cells[i0] = CellVel(0, 0, 0);
+            brick_vel.bricks[slot].vx[loc0] = 0;
+            brick_vel.bricks[slot].vy[loc0] = 0;
+            brick_vel.bricks[slot].vz[loc0] = 0;
         } else {
             brick_vel_f16.cells[i0] = vec2<u32>(0u);
         }
@@ -231,7 +234,10 @@ fn updateGrid(
         let m1 = brick_mass.cells[i1];
         if (m1 > 0) {
             brick_vel_f16.cells[i1] = processCell(i1, m1, x, y1, z, sdf_flags, nd);
-            brick_vel.cells[i1] = CellVel(0, 0, 0);
+            let loc1 = loc0 + 32u;
+            brick_vel.bricks[slot].vx[loc1] = 0;
+            brick_vel.bricks[slot].vy[loc1] = 0;
+            brick_vel.bricks[slot].vz[loc1] = 0;
         } else {
             brick_vel_f16.cells[i1] = vec2<u32>(0u);
         }

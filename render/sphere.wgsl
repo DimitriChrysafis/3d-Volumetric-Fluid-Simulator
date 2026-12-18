@@ -63,6 +63,7 @@ struct HiZParams {
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read_write> hiz: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<uniform> cam_water: vec4f;
 @group(0) @binding(8) var<storage, read> brick_mass: BrickMass;
 @group(0) @binding(9) var<uniform> hiz_params: HiZParams;
@@ -106,6 +107,17 @@ fn is_submerged_interior(pos_sim: vec3f) -> bool {
         && load_mass(gc.x - 1, gc.y, gc.z) >= thr;
 }
 
+// Camera-aware F2B traversal over B6-sorted particles (X > Y > Z priority)
+fn f2b_reversed() -> bool {
+    let v02 = uniforms.view_matrix[0][2];
+    let v12 = uniforms.view_matrix[1][2];
+    return select(
+        select(uniforms.view_matrix[2][2] > 0.0, v12 > 0.0, abs(v12) >= 0.15),
+        v02 > 0.0,
+        abs(v02) >= 0.15,
+    );
+}
+
 @compute @workgroup_size(256)
 fn mark(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -113,7 +125,34 @@ fn mark(
 ) {
     let idx_lin = (wg.x + wg.y * 32768u) * 256u + lid_v.x;
     let count = cull_params.particle_count;
-    var alive = idx_lin < count;
+    let alive = idx_lin < count;
+    let pid = select(idx_lin, count - 1u - idx_lin, f2b_reversed());
+    mark_particle(pid, alive);
+}
+
+// Same Hi-Z mark, only over the surviving sub-chunks from bin_pre_cull (2D indirect grid, one workgroup per sub-chunk)
+@compute @workgroup_size(256)
+fn mark_bins(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let lid = lid_v.x;
+    let n_chunks = surviving[0].x;
+    let chunk_lin = wg.x + wg.y * 32768u;
+    let rev = f2b_reversed();
+    var pid = 0u;
+    var alive = false;
+    if (chunk_lin < n_chunks) {
+        let span = surviving[1u + select(chunk_lin, n_chunks - 1u - chunk_lin, rev)];
+        let cnt = span.y - span.x;
+        pid = select(span.x + lid, span.y - 1u - lid, rev);
+        alive = lid < cnt && pid < cull_params.particle_count;
+    }
+    mark_particle(pid, alive);
+}
+
+fn mark_particle(pid: u32, alive_in: bool) {
+    var alive = alive_in;
 
     var d = 0.0;
     var radius = 0.0;
@@ -135,16 +174,6 @@ fn mark(
     let c_off = hiz_params.off_coarse;
 
     if (alive) {
-        // Camera-aware F2B traversal over B6-sorted particles (X > Y > Z priority)
-        let v02 = uniforms.view_matrix[0][2];
-        let v12 = uniforms.view_matrix[1][2];
-        let rev = select(
-            select(uniforms.view_matrix[2][2] > 0.0, v12 > 0.0, abs(v12) >= 0.15),
-            v02 > 0.0,
-            abs(v02) >= 0.15,
-        );
-        let pid = select(idx_lin, count - 1u - idx_lin, rev);
-
         let base_r = uniforms.half_size;
         let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
         radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);

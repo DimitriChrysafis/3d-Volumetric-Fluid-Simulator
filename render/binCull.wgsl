@@ -5,6 +5,15 @@
 //   planes) for the row's min depth and NDC x span, then tested against coarse_fmin (pure 4x4 min of the cover)
 // - A bin is culled only when every particle in it would fail prepare's fine-tile test, so the visible set is unchanged
 // - Survivors are split into <= 256-particle sub-chunks appended to `surviving` for the indirect prepare dispatch
+// bin_pre_cull (before mark, same grid): whole-bin frustum cull in both modes plus, in Fluid mode above water,
+// a buried-interior cull when both 1-cell shells around the bin are dense water; writes bin_keep and the
+// survivor sub-chunks that mark_bins walks. bin_cull_kept is bin_cull gated by bin_keep.
+
+override box_x: i32 = 228;
+override box_y: i32 = 246;
+override box_z: i32 = 318;
+override blocks_y: u32 = 31u;
+override blocks_z: u32 = 40u;
 
 struct RenderUniforms {
     texel_size: vec2f,
@@ -43,6 +52,20 @@ struct HiZParams {
     fmin2_w: u32,
 }
 
+struct BrickMass {
+    map: array<i32, 35964>,
+    bricks: array<u32, 24576>,
+    hdr: array<u32, 4>,
+    cells: array<i32>,
+}
+
+struct CullParams {
+    particle_count: u32,
+    shell_mass_thresh: i32,
+    shell_cull_enable: u32,
+    pad0: u32,
+}
+
 const MAX_SUB_CHUNKS: u32 = 64u;
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
@@ -54,6 +77,9 @@ const MAX_SUB_CHUNKS: u32 = 64u;
 @group(0) @binding(6) var<storage, read_write> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> survive_count: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
+@group(0) @binding(9) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(10) var<storage, read_write> bin_keep: array<u32>;
+@group(0) @binding(11) var<uniform> cull_params: CullParams;
 
 // Box corner i = (x: bit 0, y: bit 1, z: bit 2); edges along x, then y, then z
 const EDGES = array<vec2<u32>, 12>(
@@ -68,6 +94,7 @@ var<workgroup> w_rows: vec4<i32>;       // cy0, cy1, cx0, cx1
 var<workgroup> w_pad: f32;
 var<workgroup> w_keep: atomic<u32>;
 var<workgroup> w_slot: u32;
+var<workgroup> w_open: atomic<u32>;
 
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
@@ -75,6 +102,34 @@ fn depth_key(dist: f32) -> u32 {
 
 fn non_finite(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+fn splat_radius() -> f32 {
+    let fluid_r = select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
+    return select(uniforms.half_size, fluid_r, uniforms.fluid_style != 0u);
+}
+
+fn load_mass(c: vec3<i32>) -> i32 {
+    let u = vec3<u32>(c);
+    let bi = ((u.x >> 3u) * blocks_y + (u.y >> 3u)) * blocks_z + (u.z >> 3u);
+    let s1 = brick_mass.map[bi];
+    if (s1 <= 0) { return 0; }
+    let ci = ((u32(s1) - 1u) << 9u) | ((u.x & 7u) << 6u) | ((u.y & 7u) << 3u) | (u.z & 7u);
+    return brick_mass.cells[ci];
+}
+
+// Survivors: split [ab.y, ab.z) into 256-particle sub-chunks (<= 8 for <= 2048-particle bins)
+fn emit_survivors(keep: bool, ab: vec4<u32>, lid: u32) {
+    let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
+    if (keep && lid == 0u) {
+        w_slot = atomicAdd(&survive_count[0], n_sub);
+    }
+    workgroupBarrier();
+    let slot = 1u + w_slot + lid;
+    if (keep && lid < n_sub && slot < arrayLength(&surviving)) {
+        let s0 = ab.y + (lid << 8u);
+        surviving[slot] = vec2<u32>(s0, min(s0 + 256u, ab.z));
+    }
 }
 
 // acc = (min depth, min NDC x, max NDC x) over the clipped polytope's vertices
@@ -134,12 +189,7 @@ fn row_open(cy: i32, cx_lo: i32, cx_hi: i32, pad: f32, fx: f32, fy: f32) -> bool
     return false;
 }
 
-@compute @workgroup_size(64)
-fn bin_cull(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let e = wg.x + wg.y * 32768u;
+fn bin_cull_body(e: u32, lid: u32) {
     if (e >= bin_args.w) { return; }
     let ab = active_bins[e];
     if (ab.z <= ab.y) { return; }
@@ -147,8 +197,7 @@ fn bin_cull(
 
     // Synced with prepare: splat radius and near-plane cull distance
     let fluid = uniforms.fluid_style != 0u;
-    let fluid_r = select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    let r = select(uniforms.half_size, fluid_r, fluid);
+    let r = splat_radius();
     let fx = uniforms.projection_matrix[0][0];
     let fy = uniforms.projection_matrix[1][1];
 
@@ -290,15 +339,153 @@ fn bin_cull(
         workgroupBarrier();
     }
     let keep = mode == 1u || (mode == 2u && atomicLoad(&w_keep) != 0u);
+    emit_survivors(keep, ab, lid);
+}
 
-    // Survivors: split [ab.y, ab.z) into 256-particle sub-chunks (<= 8 for <= 2048-particle bins)
-    let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
-    if (keep && lid == 0u) {
-        w_slot = atomicAdd(&survive_count[0], n_sub);
+@compute @workgroup_size(64)
+fn bin_cull(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    bin_cull_body(wg.x + wg.y * 32768u, lid);
+}
+
+// Same as bin_cull, skipping bins that bin_pre_cull rejected this frame
+@compute @workgroup_size(64)
+fn bin_cull_kept(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let e = wg.x + wg.y * 32768u;
+    if (e >= bin_args.w) { return; }
+    if (lid == 0u) {
+        w_mode = bin_keep[e];
+    }
+    if (workgroupUniformLoad(&w_mode) == 0u) { return; }
+    bin_cull_body(e, lid);
+}
+
+@compute @workgroup_size(64)
+fn bin_pre_cull(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let e = wg.x + wg.y * 32768u;
+    if (e >= bin_args.w) { return; }
+    let ab = active_bins[e];
+    if (ab.z <= ab.y) {
+        if (lid == 0u) { bin_keep[e] = 0u; }
+        return;
+    }
+    let bb = bin_bounds[e];
+
+    let fluid = uniforms.fluid_style != 0u;
+    let r = splat_radius();
+    let fx = uniforms.projection_matrix[0][0];
+    let fy = uniforms.projection_matrix[1][1];
+
+    let lo_i = vec3<i32>(vec3<u32>((bb.x >> 20u) & 1023u, (bb.x >> 10u) & 1023u, bb.x & 1023u));
+    let hi_i = vec3<i32>(vec3<u32>((bb.y >> 20u) & 1023u, (bb.y >> 10u) & 1023u, bb.y & 1023u));
+    let lo = vec3f(lo_i);
+    let hi = vec3f(hi_i) + 1.0;
+
+    if (lid < 8u) {
+        let s = vec3<bool>((lid & 1u) != 0u, (lid & 2u) != 0u, (lid & 4u) != 0u);
+        let p = select(lo - (r + 1e-3), hi + (r + 1e-3), s) + vec3f(0.0, 0.0, uniforms.render_z_offset);
+        wc[lid] = (uniforms.view_matrix * vec4f(p, 1.0)).xyz;
+    }
+    if (lid == 0u) {
+        atomicStore(&w_open, 0u);
     }
     workgroupBarrier();
-    if (keep && lid < n_sub) {
-        let s0 = ab.y + (lid << 8u);
-        surviving[1u + w_slot + lid] = vec2<u32>(s0, min(s0 + 256u, ab.z));
+
+    // mode: 0 cull, 1 keep, 2 run the buried-interior shell test
+    if (lid == 0u) {
+        var bad = bb.x == 0x3FFFFFFFu || (bb.x == 0u && bb.y == 0u)
+            || any(lo_i > hi_i)
+            || !(fx > 0.0) || !(fy > 0.0)
+            || non_finite(fx) || non_finite(fy) || non_finite(r) || non_finite(cam_water.x);
+        var zmin = 1e30;
+        var zmax = -1e30;
+        var out_l = true;
+        var out_r = true;
+        var out_b = true;
+        var out_t = true;
+        for (var i = 0u; i < 8u; i++) {
+            let v = wc[i];
+            bad = bad || non_finite(v.x) || non_finite(v.y) || non_finite(v.z);
+            let d = -v.z;
+            zmin = min(zmin, d);
+            zmax = max(zmax, d);
+            out_l = out_l && (fx * v.x < -d - 1e-3);
+            out_r = out_r && (fx * v.x > d + 1e-3);
+            out_b = out_b && (fy * v.y < -d - 1e-3);
+            out_t = out_t && (fy * v.y > d + 1e-3);
+        }
+        let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), fluid);
+        let near_cull = mix(0.5, 2.8, submerge);
+
+        var mode = 1u;
+        if (bad) {
+            mode = 1u;
+        } else if (out_l || out_r || out_b || out_t || zmax < near_cull - 1e-3) {
+            mode = 0u;
+        } else if (cull_params.shell_cull_enable != 0u && cull_params.shell_mass_thresh > 0
+            && fluid && cam_water.x < 0.05 && r <= 2.0) {
+            // Interior candidate: away from the box walls, <= 12 cells wide (shells <= 16), camera and near plane far away
+            let cam_sim = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
+            let lim = vec3<i32>(box_x - 4, box_y - 4, box_z - 4);
+            if (all(lo_i >= vec3<i32>(3)) && all(hi_i <= lim) && all((hi_i - lo_i) <= vec3<i32>(11))
+                && (any(cam_sim < lo - 18.0) || any(cam_sim > hi + 18.0))
+                && zmin > max(near_cull, r + 2.0) + 18.0) {
+                mode = 2u;
+            }
+        }
+        w_mode = mode;
     }
+    let mode = workgroupUniformLoad(&w_mode);
+
+    if (mode == 2u) {
+        // Every cell on the 6 faces of [lo - k, hi + k] for k = 1, 2 must be dense water (empty / solid cells have 0 mass)
+        let thr = cull_params.shell_mass_thresh;
+        var open = false;
+        for (var k = 1; k <= 2; k++) {
+            let a0 = lo_i - vec3<i32>(k);
+            let a1 = hi_i + vec3<i32>(k);
+            let dim = a1 - a0 + vec3<i32>(1);
+            for (var f = 0u; f < 6u; f++) {
+                if (open) { break; }
+                let axis = f >> 1u;
+                let fc = select(a0, a1, (f & 1u) != 0u);
+                // In-plane axes: x face (y, z), y face (x, z), z face (x, y); u on a 16-wide grid
+                let du = select(dim.x, dim.y, axis == 0u);
+                let dv = select(dim.z, dim.y, axis == 2u);
+                let n = u32(dv) << 4u;
+                for (var i = lid; i < n; i += 64u) {
+                    let u = i32(i & 15u);
+                    if (u >= du) { continue; }
+                    let v = i32(i >> 4u);
+                    var c = vec3<i32>(fc.x, a0.y + u, a0.z + v);
+                    if (axis == 1u) {
+                        c = vec3<i32>(a0.x + u, fc.y, a0.z + v);
+                    } else if (axis == 2u) {
+                        c = vec3<i32>(a0.x + u, a0.y + v, fc.z);
+                    }
+                    if (load_mass(c) < thr) {
+                        open = true;
+                        atomicStore(&w_open, 1u);
+                        break;
+                    }
+                }
+                // Another lane already found an open cell
+                if (atomicLoad(&w_open) != 0u) { open = true; }
+            }
+        }
+        workgroupBarrier();
+    }
+    let keep = mode == 1u || (mode == 2u && atomicLoad(&w_open) != 0u);
+    if (lid == 0u) {
+        bin_keep[e] = select(0u, 1u, keep);
+    }
+    emit_survivors(keep, ab, lid);
 }

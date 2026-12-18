@@ -381,10 +381,12 @@ async function main() {
 
     const paramMaxChunk = parseInt(urlParams.get('maxChunk') || '', 10);
     const paramP2G2Wg = parseInt(urlParams.get('p2g2Wg') || '', 10);
+    const paramP2G2Run = parseInt(urlParams.get('p2g2Run') || '', 10);
     const simOpts = {
       maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048) ? paramMaxChunk : undefined,
       p2g2Quad: urlParams.has('p2g2Quad') ? (urlParams.get('p2g2Quad') !== '0') : undefined,
       p2g2Wg: (paramP2G2Wg === 128 || paramP2G2Wg === 256) ? paramP2G2Wg : undefined,
+      p2g2Run: [0, 8, 16, 32].includes(paramP2G2Run) ? paramP2G2Run : undefined,
       packedPositions,
     };
     const simulator = new MLSMPMSimulator(

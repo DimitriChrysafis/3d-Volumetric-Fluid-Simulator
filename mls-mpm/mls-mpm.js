@@ -40,9 +40,10 @@ export class MLSMPMSimulator {
         this.maxChunkParticles = (reqMaxChunk === 1024 || reqMaxChunk === 2048)
             ? reqMaxChunk
             : (this.particleCapacity >= 4000000 ? 2048 : 1024);
+        this.p2g2Run = [0, 8, 16, 32].includes(opts?.p2g2Run) ? opts.p2g2Run : 0;
         this.p2g2QuadScatter = (typeof opts?.p2g2Quad === 'boolean')
             ? opts.p2g2Quad
-            : (2000000 / this.particleCapacity <= 0.67);
+            : true;
         const reqP2G2Wg = opts?.p2g2Wg;
         this.p2g2Wg = (reqP2G2Wg === 128 || reqP2G2Wg === 256) ? reqP2G2Wg : 128;
         this.maxActiveBins = this.numB6 + Math.ceil(this.particleCapacity / this.maxChunkParticles) + 1024;
@@ -137,7 +138,7 @@ export class MLSMPMSimulator {
     }
 
     async initialize() {
-        const v = '20261216b';
+        const v = '20261216c';
         const useSortSubgroups = !!(this.gpuCaps.subgroups && this.gpuCaps.subgroupsScan256);
         const useMaskSubgroups = !!this.gpuCaps.subgroups;
         const [sceneSdf, emitSrc, sortB6, sortB6Sg, clearGrid, allocBricksSrc, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
@@ -242,7 +243,8 @@ fn loadCD(p: u32) -> PosCD {
     let pos = pos_buf[p].xyz;
     let cell = floor(pos);
     return PosCD(vec3i(cell), pos - (cell + 0.5));
-}`,
+}
+fn loadRunD(p: u32, c05: vec3f) -> vec3f { return pos_buf[p].xyz - c05; }`,
             },
             p2g2: {
                 POS_DECL: '@group(0) @binding(0) var<storage, read> pos_buf: array<vec4f>;',
@@ -251,7 +253,16 @@ fn loadPos(p: u32) -> vec3f { return pos_buf[p].xyz; }
 fn loadPosPid(p: u32) -> PosPid {
     let pv = pos_buf[p];
     return PosPid(pv.xyz, u32(pv.w));
-}`,
+}
+fn loadCellFrac(p: u32) -> CellFrac {
+    let pos = pos_buf[p].xyz;
+    let cell = floor(pos);
+    return CellFrac(vec3i(cell), P2V3(pos - cell));
+}
+fn loadFrac(p: u32, cf: CellFrac) -> P2V3 {
+    return P2V3(pos_buf[p].xyz - vec3f(cf.cell));
+}
+fn loadSub0Pid(p: u32) -> u32 { return u32(pos_buf[p].w); }`,
             },
             g2p: {
                 POS_DECL: '@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec4f>;',
@@ -337,8 +348,8 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
             blocks_x: this.blocksX,
             blocks_y: this.blocksY,
             blocks_z: this.blocksZ,
-            p2g2_quad_scatter: this.p2g2QuadScatter ? 1 : 0,
         };
+        if (!this.p2g2Run) p2g2Constants.p2g2_quad_scatter = this.p2g2QuadScatter ? 1 : 0;
         const g2pSub1Constants = {
             box_x: this.boxWidth,
             box_y: this.boxHeight,
@@ -426,11 +437,28 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
             }
         }
 
-        const useMagicF2I = (4 * 0.422 * fp * particleMass) < 3800000;
-        const p2g1Pos = posBlocks(p2g_1, 'p2g1');
-        const p2g1Base = useMagicF2I
-            ? p2g1Pos.replace(blockRe('P2G1_F2I'), 'fn f2i(x: f32) -> i32 { return bitcast<i32>(x + 12582912.0) - 0x4B400000; }')
-            : p2g1Pos;
+        const selectP2G = src => src.replace(blockRe(this.p2g2Run ? 'QUAD' : 'RUN'), '');
+        let p2g1Base = posBlocks(selectP2G(p2g_1), 'p2g1');
+        const clearCellCounts = src => src
+            .replace(blockRe('P2G1_SUB0_CLEAR'), '216u')
+            .replace(blockRe('P2G1_SUB1_CLEAR'), '512u');
+        if (this.p2g2Run) {
+            p2g1Base = clearCellCounts(p2g1Base).replace(blockRe('RUN_SHIFT'), Math.log2(this.p2g2Run) + 'u');
+        }
+        const f2iFactor = (this.p2g2Run || (this.p2g2QuadScatter ? 4 : 2)) * 0.422 * fp * particleMass;
+        const convert = f2iFactor < 8380000
+            ? 'bitcast<i32>(x + 8388608.0) - 0x4B000000'
+            : 'i32(round(x))';
+        p2g1Base = p2g1Base.replace(blockRe('P2G1_F2I'), `fn f2i(x: f32) -> i32 { return ${convert}; }`);
+        const runSgScan = `
+fn scanRuns(sg_id: u32, num_sg: u32, sg_lid: u32, sg_size: u32, value: u32) -> vec2u {
+    let local = subgroupExclusiveAdd(value);
+    if (sg_lid == sg_size - 1u) { s_sg[sg_id] = local + value; }
+    workgroupBarrier();
+    let total = select(0u, s_sg[min(sg_lid, 15u)], sg_lid < num_sg);
+    let base = subgroupAdd(select(0u, total, sg_lid < sg_id));
+    return vec2u(base + local, subgroupAdd(total));
+}`;
         const p2g1SgScanSub0 = `
     var c = 0u;
     if (lid < 216u) {
@@ -488,14 +516,14 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
         this.usingP2G1Subgroups = false;
         const p2g1Variants = [];
         if (this.gpuCaps.subgroupsScan256) {
-            const p2g1SgScanCode = 'enable subgroups;\nrequires subgroup_id;\n' + p2g1Base
+            const p2g1SgScanCode = 'enable subgroups;\nrequires subgroup_id;\n' + clearCellCounts(p2g1Base)
                 .replace(blockRe('P2G1_SG_DECL'), 'var<workgroup> s_sg: array<u32, 16>;')
                 .replace(blockRe('P2G1_LID_PARAMS'), '@builtin(subgroup_id) sg_id: u32, @builtin(num_subgroups) num_sg: u32, @builtin(subgroup_invocation_id) sg_lid: u32, @builtin(subgroup_size) sg_size: u32,')
                 .replace(blockRe('P2G1_LID_INIT'), 'let lid = sg_id * sg_size + sg_lid;')
+                .replace(blockRe('RUN_SCAN'), runSgScan)
+                .replace(blockRe('RUN_ARGS'), 'sg_id, num_sg, sg_lid, sg_size')
                 .replace(blockRe('P2G1_SUB0_SCAN'), p2g1SgScanSub0)
-                .replace(blockRe('P2G1_SUB0_CLEAR'), '216u')
-                .replace(blockRe('P2G1_SUB1_SCAN'), p2g1SgScanSub1)
-                .replace(blockRe('P2G1_SUB1_CLEAR'), '512u');
+                .replace(blockRe('P2G1_SUB1_SCAN'), p2g1SgScanSub1);
             p2g1Variants.push([p2g1SgScanCode, 'p2g_1_sg']);
         }
         for (const [code, lbl] of p2g1Variants) {
@@ -523,20 +551,23 @@ fn storeMass${n}(si: u32, gi: u32, inv_fp: f32) {
 fn zeroMass${n}(si: u32) { s_mass${n}[si] = 0.0h; }
 fn loadMass${n}(si: u32) -> f32 { return f32(s_mass${n}[si]); }`;
         const buildP2G2Code = (half) => {
-            let src = posBlocks(p2g_2, 'p2g2')
+            let src = posBlocks(selectP2G(p2g_2), 'p2g2')
                 .replace(blockRe('P2G2_SUB0_WG'), String(this.p2g2Wg))
                 .replace(blockRe('P2G2_SUB1_WG'), String(this.p2g2Wg));
             if (half) {
                 src = src
                     .replace(blockRe('P2G2_MASS_T'), 'f16')
                     .replace(blockRe('P2G2_HELPERS'), massH(8) + massH(10));
+                if (!this.p2g2Run) {
+                    src = src.replace(blockRe('P2G2_T'), 'f16');
+                }
             }
             return (half ? 'enable f16;\n' : '') + src;
         };
 
         let p2g2Pipes = null;
         this.usingP2G2F16 = false;
-        this.usingP2G2Quad = this.p2g2QuadScatter;
+        this.usingP2G2Quad = !this.p2g2Run && this.p2g2QuadScatter;
         if (this.gpuCaps.f16) {
             this.device.pushErrorScope('validation');
             try {
@@ -953,7 +984,7 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
         this.p2g1Sub0BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub0Pipeline, idx));
         this.p2g1Sub1BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub1Pipeline, idx));
 
-        const makeP2G2BG = (pipeline, idx, withPid) => this.device.createBindGroup({
+        const makeP2G2BG = (pipeline, idx, withPid, withBounds) => this.device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.posBufs[idx] } },
@@ -961,14 +992,15 @@ fn loadTile10(si: u32) -> TileVec { return s_v10[si].xyz; }`;
                 { binding: 2, resource: { buffer: this.cellVelBuffer } },
                 { binding: 3, resource: { buffer: this.cellMassBuffer } },
                 { binding: 4, resource: { buffer: this.activeBinsBuffer } },
+                ...(withBounds ? [{ binding: 5, resource: { buffer: this.renderBinBoundsBuffer } }] : []),
                 { binding: 6, resource: { buffer: this.simUniformsBuffer } },
                 { binding: 8, resource: { buffer: this.groupPermBuffer } },
                 { binding: 9, resource: { buffer: this.b6IndirectBuffer } },
                 ...(withPid ? [{ binding: 7, resource: { buffer: this.cellVelF16Buffer } }] : []),
             ],
         });
-        this.p2g2Sub0BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub0Pipeline, idx, this.packedPositions));
-        this.p2g2Sub1BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub1Pipeline, idx, false));
+        this.p2g2Sub0BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub0Pipeline, idx, this.packedPositions, false));
+        this.p2g2Sub1BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub1Pipeline, idx, false, true));
 
         this._rebuildDuckBoundGroups();
     }

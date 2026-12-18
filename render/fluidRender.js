@@ -9,6 +9,11 @@
 
 import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216b';
 
+// brick_mass cells are scaled by fp * particleMass in p2g_1, so rest-density water is REST_DENSITY * fp per cell
+// at every particle count (mirrors mls-mpm.js restDensity)
+const REST_DENSITY = 4.0;
+const SHELL_DENSITY_FRAC = 0.85;
+
 export class FluidRenderer {
     constructor(
         device, canvas, presentationFormat,
@@ -52,6 +57,10 @@ export class FluidRenderer {
         this.fastSmooth = false;
         this.depthCopy = !!opts?.depthCopy;
         this.packedPositions = opts?.packedPositions !== false;
+        this.shellCull = opts?.shellCull !== false;
+        this.fastCaustics = opts?.fastCaustics !== false;
+        this.thickStrideOpt = [2, 4, 8].includes(opts?.thickStride) ? opts.thickStride : 0;
+        this.densityScale = opts?.densityScale ?? 1.0;
         this.usingPrepareSubgroups = false;
         this.usingSphereF16 = false;
         this.usingCompositeF16 = false;
@@ -144,6 +153,12 @@ export class FluidRenderer {
             size: 4,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
+        this.preSurvCountBuffer = this.device.createBuffer({
+            label: 'pre-cull surviving sub-chunk counter',
+            size: 4,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.binKeepBuffer = this._createBinKeepBuffer();
         this.survArgsBuffer = this.device.createBuffer({
             label: 'prepare 2D dispatch args',
             size: 16,
@@ -447,6 +462,8 @@ export class FluidRenderer {
             },
         ];
 
+        const compositeConstants = { fast_caustics: this.fastCaustics ? 1 : 0 };
+
         // Optional feature-gated f16 sphere & SSFR composite pipelines
         let spherePipe = null;
         let compositePipe = null;
@@ -515,6 +532,7 @@ export class FluidRenderer {
                     fragment: {
                         module: mod,
                         entryPoint: 'fs_composite',
+                        constants: compositeConstants,
                         targets: [{ format: this.presentationFormat }],
                     },
                     primitive: { topology: 'triangle-list' },
@@ -535,22 +553,23 @@ export class FluidRenderer {
         const prepareModule = (prepareFluidPipe && prepareParticlesPipe) ? null : this.device.createShaderModule({ label: 'spherePrepare', code: spherePrepareCode });
 
         const isHighCapacity = this.particleCapacity >= 6000000;
-        const visStrideBytes = this.packedPositions ? 8 : 16;
-        const thickStrideBytes = visStrideBytes * (isHighCapacity ? 4 : 2);
-        const thickStrideShift = isHighCapacity ? 2 : 1;
-        const thickStrideMult = isHighCapacity ? 2.0 : 1.0;
+        const thick = this._thickConfig(isHighCapacity);
 
         this._hiZBuildModule = hiZBuildModule;
         this._ssfrModule = ssfrModule;
         this._ssfrSplatPipelineLayout = ssfrSplatPipelineLayout;
         this._isHighCapacity = isHighCapacity;
+        this._thickStride = thick.stride;
 
         [
             this.probeCamWaterPipeline,
             this.markPipeline,
+            this.markBinsPipeline,
             this.bakeStaticCoverPipeline,
             this.buildCoarsePipeline,
             this.binCullPipeline,
+            this.binCullKeptPipeline,
+            this.binPreCullPipeline,
             this.finalizeSurvivePipeline,
             this.finalizeThickPipeline,
             this.prepareFluidPipeline,
@@ -581,6 +600,11 @@ export class FluidRenderer {
                 compute: { module: sphereModule, entryPoint: 'mark', constants: submergeConstants },
             }),
             this.device.createComputePipelineAsync({
+                label: 'sphere mark surviving bins pipeline',
+                layout: 'auto',
+                compute: { module: sphereModule, entryPoint: 'mark_bins', constants: submergeConstants },
+            }),
+            this.device.createComputePipelineAsync({
                 label: 'bake static cover pipeline',
                 layout: 'auto',
                 compute: { module: hiZBuildModule, entryPoint: 'bake_static_cover' },
@@ -596,6 +620,16 @@ export class FluidRenderer {
                 compute: { module: binCullModule, entryPoint: 'bin_cull' },
             }),
             this.device.createComputePipelineAsync({
+                label: 'row-slab bin cull (pre-culled) pipeline',
+                layout: 'auto',
+                compute: { module: binCullModule, entryPoint: 'bin_cull_kept' },
+            }),
+            this.device.createComputePipelineAsync({
+                label: 'frustum + buried-interior bin pre-cull pipeline',
+                layout: 'auto',
+                compute: { module: binCullModule, entryPoint: 'bin_pre_cull', constants: boxConstants },
+            }),
+            this.device.createComputePipelineAsync({
                 label: 'finalize surviving args pipeline',
                 layout: 'auto',
                 compute: { module: hiZBuildModule, entryPoint: 'finalize_survive_args' },
@@ -603,7 +637,7 @@ export class FluidRenderer {
             this.device.createComputePipelineAsync({
                 label: 'finalize thickness args pipeline',
                 layout: 'auto',
-                compute: { module: hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: thickStrideShift } },
+                compute: { module: hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: thick.shift } },
             }),
             prepareFluidPipe ? Promise.resolve(prepareFluidPipe) : this.device.createComputePipelineAsync({
                 label: 'sphere prepare fluid pipeline',
@@ -706,9 +740,9 @@ export class FluidRenderer {
                 vertex: {
                     module: ssfrModule,
                     entryPoint: 'vs_thick',
-                    constants: { thick_stride_mult: thickStrideMult },
+                    constants: { thick_stride_mult: thick.mult },
                     buffers: [{
-                        arrayStride: thickStrideBytes,
+                        arrayStride: thick.bytes,
                         stepMode: 'instance',
                         attributes: [
                             { shaderLocation: 0, offset: 0, format: this.packedPositions ? 'uint32' : 'float32x3' },
@@ -761,6 +795,7 @@ export class FluidRenderer {
                 fragment: {
                     module: ssfrModule,
                     entryPoint: 'fs_composite',
+                    constants: compositeConstants,
                     targets: [{ format: this.presentationFormat }],
                 },
                 primitive: { topology: 'triangle-list' },
@@ -802,14 +837,6 @@ export class FluidRenderer {
                 { binding: 11, resource: { buffer: this.camWaterBuffer } },
             ],
         });
-        this.finalizeSurviveBindGroup = this.device.createBindGroup({
-            layout: this.finalizeSurvivePipeline.getBindGroupLayout(0),
-            entries: [
-                { binding: 12, resource: { buffer: this.survCountBuffer } },
-                { binding: 13, resource: { buffer: this.survivingBuffer } },
-                { binding: 14, resource: { buffer: this.survArgsBuffer } },
-            ],
-        });
         this.finalizeThickBindGroup = this.device.createBindGroup({
             layout: this.finalizeThickPipeline.getBindGroupLayout(0),
             entries: [
@@ -818,6 +845,7 @@ export class FluidRenderer {
                 { binding: 17, resource: { buffer: this.thickArgsBuffer } },
             ],
         });
+        this._rebuildFinalizeSurviveBindGroups();
         this.smoothFinalizeBG = this.device.createBindGroup({
             layout: this.smoothFinalizePipeline.getBindGroupLayout(0),
             entries: [
@@ -885,6 +913,48 @@ export class FluidRenderer {
         this.fastSmooth = !!on;
     }
 
+    setShellCull(on) {
+        this.shellCull = !!on;
+    }
+
+    // Informational: cell mass is normalized by particleMass, so the shell threshold does not scale with density
+    setDensityScale(scale) {
+        if (Number.isFinite(scale) && scale > 0) this.densityScale = scale;
+    }
+
+    get shellMassThreshold() {
+        return Math.round(SHELL_DENSITY_FRAC * REST_DENSITY * FIXED_POINT_MULTIPLIER);
+    }
+
+    // Thickness splats every stride-th visible record; thickness per splat scales by stride / 2 to keep absorption
+    _thickConfig(isHighCapacity) {
+        const stride = this.thickStrideOpt || (isHighCapacity ? 4 : 2);
+        const visStrideBytes = this.packedPositions ? 8 : 16;
+        return { stride, shift: Math.log2(stride), mult: stride / 2, bytes: visStrideBytes * stride };
+    }
+
+    _createBinKeepBuffer() {
+        this.binKeepCapacity = this.maxActiveBins;
+        return this.device.createBuffer({
+            label: 'bin pre-cull keep flags',
+            size: 4 * Math.max(1, this.maxActiveBins),
+            usage: GPUBufferUsage.STORAGE,
+        });
+    }
+
+    _rebuildFinalizeSurviveBindGroups() {
+        const make = (countBuffer) => this.device.createBindGroup({
+            layout: this.finalizeSurvivePipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 12, resource: { buffer: countBuffer } },
+                { binding: 13, resource: { buffer: this.survivingBuffer } },
+                { binding: 14, resource: { buffer: this.survArgsBuffer } },
+            ],
+        });
+        this.finalizeSurviveBindGroup = make(this.survCountBuffer);
+        this.finalizePreSurviveBindGroup = make(this.preSurvCountBuffer);
+    }
+
     _rebuildDuckBindGroup() {
         if (!this.cachedDepthView) return;
         this.duckBindGroup = this.device.createBindGroup({
@@ -936,6 +1006,7 @@ export class FluidRenderer {
     setParticleBuffers(posBufs, cellMassBuffer, bins, particleCapacity) {
         const oldSurviving = this.survivingBuffer;
         const oldRect = this.ownsRectBuffer ? this.rectBuffer : null;
+        let oldBinKeep = null;
 
         this.posBufs = posBufs;
         if (cellMassBuffer) this.cellMassBuffer = cellMassBuffer;
@@ -952,6 +1023,10 @@ export class FluidRenderer {
             size: 8 * (1 + Math.floor(this.particleCapacity / 256) + this.maxActiveBins),
             usage: GPUBufferUsage.STORAGE,
         });
+        if (this.maxActiveBins > this.binKeepCapacity) {
+            oldBinKeep = this.binKeepBuffer;
+            this.binKeepBuffer = this._createBinKeepBuffer();
+        }
 
         if (this.groupPermBuffer && (this.groupPermBuffer.usage & GPUBufferUsage.VERTEX) && (this.groupPermBuffer.usage & GPUBufferUsage.STORAGE) && this.groupPermBuffer.size >= 4 * this.particleCapacity) {
             this.rectBuffer = this.groupPermBuffer;
@@ -973,28 +1048,19 @@ export class FluidRenderer {
                 { binding: 11, resource: { buffer: this.camWaterBuffer } },
             ],
         });
-        this.finalizeSurviveBindGroup = this.device.createBindGroup({
-            layout: this.finalizeSurvivePipeline.getBindGroupLayout(0),
-            entries: [
-                { binding: 12, resource: { buffer: this.survCountBuffer } },
-                { binding: 13, resource: { buffer: this.survivingBuffer } },
-                { binding: 14, resource: { buffer: this.survArgsBuffer } },
-            ],
-        });
+        this._rebuildFinalizeSurviveBindGroups();
         this._rebuildParticleRenderBindGroups();
         if (this.hiZPyramidBuffer) {
             this._rebuildHiZBindGroups();
         }
 
         const isHighCapacity = this.particleCapacity >= 6000000;
-        if (isHighCapacity !== this._isHighCapacity) {
-            const thickStrideShift = isHighCapacity ? 2 : 1;
-            const thickStrideMult = isHighCapacity ? 2.0 : 1.0;
-            const thickStrideBytes = posStride * (isHighCapacity ? 4 : 2);
+        const thick = this._thickConfig(isHighCapacity);
+        if (thick.stride !== this._thickStride) {
             this.finalizeThickPipeline = this.device.createComputePipeline({
                 label: 'finalize thickness args pipeline',
                 layout: 'auto',
-                compute: { module: this._hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: thickStrideShift } },
+                compute: { module: this._hiZBuildModule, entryPoint: 'finalize_thick_args', constants: { thick_stride_shift: thick.shift } },
             });
             this.fluidThickPipeline = this.device.createRenderPipeline({
                 label: 'ssfr half-res additive thickness pipeline',
@@ -1002,9 +1068,9 @@ export class FluidRenderer {
                 vertex: {
                     module: this._ssfrModule,
                     entryPoint: 'vs_thick',
-                    constants: { thick_stride_mult: thickStrideMult },
+                    constants: { thick_stride_mult: thick.mult },
                     buffers: [{
-                        arrayStride: thickStrideBytes,
+                        arrayStride: thick.bytes,
                         stepMode: 'instance',
                         attributes: [
                             { shaderLocation: 0, offset: 0, format: this.packedPositions ? 'uint32' : 'float32x3' },
@@ -1033,15 +1099,17 @@ export class FluidRenderer {
                     { binding: 17, resource: { buffer: this.thickArgsBuffer } },
                 ],
             });
-            this._isHighCapacity = isHighCapacity;
+            this._thickStride = thick.stride;
         }
+        this._isHighCapacity = isHighCapacity;
 
         this.lastCullPosIdx = 0;
         this.invalidateCull();
-        if (oldSurviving || oldRect) {
+        if (oldSurviving || oldRect || oldBinKeep) {
             this.device.queue.onSubmittedWorkDone().then(() => {
                 oldSurviving?.destroy();
                 oldRect?.destroy();
+                oldBinKeep?.destroy();
             }).catch(() => {});
         }
     }
@@ -1283,6 +1351,19 @@ export class FluidRenderer {
                 { binding: 9, resource: { buffer: this.hiZParamsBuffer } },
             ],
         }));
+        this.markBinsBindGroups = [0, 1].map((idx) => this.device.createBindGroup({
+            layout: this.markBinsPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.posBufs[idx] } },
+                { binding: 1, resource: { buffer: this.renderUniformBuffer } },
+                { binding: 2, resource: { buffer: this.cullParamsBuffer } },
+                { binding: 3, resource: { buffer: this.hiZPyramidBuffer } },
+                { binding: 4, resource: { buffer: this.survivingBuffer } },
+                { binding: 7, resource: { buffer: this.camWaterBuffer } },
+                { binding: 8, resource: { buffer: this.cellMassBuffer } },
+                { binding: 9, resource: { buffer: this.hiZParamsBuffer } },
+            ],
+        }));
         this.buildCoarseBindGroup = this.device.createBindGroup({
             layout: this.buildCoarsePipeline.getBindGroupLayout(0),
             entries: [
@@ -1303,6 +1384,36 @@ export class FluidRenderer {
                 { binding: 6, resource: { buffer: this.survivingBuffer } },
                 { binding: 7, resource: { buffer: this.survCountBuffer } },
                 { binding: 8, resource: { buffer: this.hiZParamsBuffer } },
+            ],
+        });
+        this.binCullKeptBindGroup = this.device.createBindGroup({
+            layout: this.binCullKeptPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.renderUniformBuffer } },
+                { binding: 1, resource: { buffer: this.camWaterBuffer } },
+                { binding: 2, resource: { buffer: this.activeBinsBuffer } },
+                { binding: 3, resource: { buffer: this.renderBinBoundsBuffer } },
+                { binding: 4, resource: { buffer: this.hiZPyramidBuffer } },
+                { binding: 5, resource: { buffer: this.b6IndirectBuffer } },
+                { binding: 6, resource: { buffer: this.survivingBuffer } },
+                { binding: 7, resource: { buffer: this.survCountBuffer } },
+                { binding: 8, resource: { buffer: this.hiZParamsBuffer } },
+                { binding: 10, resource: { buffer: this.binKeepBuffer } },
+            ],
+        });
+        this.binPreCullBindGroup = this.device.createBindGroup({
+            layout: this.binPreCullPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.renderUniformBuffer } },
+                { binding: 1, resource: { buffer: this.camWaterBuffer } },
+                { binding: 2, resource: { buffer: this.activeBinsBuffer } },
+                { binding: 3, resource: { buffer: this.renderBinBoundsBuffer } },
+                { binding: 5, resource: { buffer: this.b6IndirectBuffer } },
+                { binding: 6, resource: { buffer: this.survivingBuffer } },
+                { binding: 7, resource: { buffer: this.preSurvCountBuffer } },
+                { binding: 9, resource: { buffer: this.cellMassBuffer } },
+                { binding: 10, resource: { buffer: this.binKeepBuffer } },
+                { binding: 11, resource: { buffer: this.cullParamsBuffer } },
             ],
         });
         // Zero-VRAM aliasing: write VisibleInstance into the stale ping-pong posBufs[idx ^ 1]
@@ -1503,9 +1614,14 @@ export class FluidRenderer {
 
     // Hoisted into the simulator's single pre-pass blit batch!
     prepareCull(commandEncoder, numParticles) {
-        if (numParticles !== this.lastParticleCount) {
-            this.cullParamsData[0] = numParticles;
-            this.device.queue.writeBuffer(this.cullParamsBuffer, 0, this.cullParamsData);
+        const d = this.cullParamsData;
+        const thr = this.shellMassThreshold;
+        const en = this.shellCull ? 1 : 0;
+        if (numParticles !== this.lastParticleCount || d[1] !== thr || d[2] !== en) {
+            d[0] = numParticles;
+            d[1] = thr;
+            d[2] = en;
+            this.device.queue.writeBuffer(this.cullParamsBuffer, 0, d);
             this.lastParticleCount = numParticles;
         }
         if (numParticles > 0) {
@@ -1521,6 +1637,7 @@ export class FluidRenderer {
                 commandEncoder.clearBuffer(this.staticCoverBuffer);
             }
             commandEncoder.clearBuffer(this.survCountBuffer, 0, 4);
+            commandEncoder.clearBuffer(this.preSurvCountBuffer, 0, 4);
             commandEncoder.clearBuffer(this.drawArgsBuffer, 4, 4);
         }
     }
@@ -1540,10 +1657,27 @@ export class FluidRenderer {
         if (!skipCamProbe) {
             this.appendCamWaterProbe(computePass);
         }
-        if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_mark');
-        computePass.setPipeline(this.markPipeline);
-        computePass.setBindGroup(0, this.markBindGroups[posIdx]);
-        computePass.dispatchWorkgroups(Math.min(markGroups, 32768), Math.ceil(markGroups / 32768), 1);
+        // Pre-cull (trusted bins only): frustum + buried-interior bins skip both mark and bin_cull.
+        // Its own counter (cleared in prepareCull) feeds surviving, then bin_cull reuses surviving with survCountBuffer.
+        const preCull = this.binsValid && this.shellCull;
+        if (preCull) {
+            if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_pre');
+            computePass.setPipeline(this.binPreCullPipeline);
+            computePass.setBindGroup(0, this.binPreCullBindGroup);
+            computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
+            computePass.setPipeline(this.finalizeSurvivePipeline);
+            computePass.setBindGroup(0, this.finalizePreSurviveBindGroup);
+            computePass.dispatchWorkgroups(1);
+            if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_mark');
+            computePass.setPipeline(this.markBinsPipeline);
+            computePass.setBindGroup(0, this.markBinsBindGroups[posIdx]);
+            computePass.dispatchWorkgroupsIndirect(this.survArgsBuffer, 0);
+        } else {
+            if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_mark');
+            computePass.setPipeline(this.markPipeline);
+            computePass.setBindGroup(0, this.markBindGroups[posIdx]);
+            computePass.dispatchWorkgroups(Math.min(markGroups, 32768), Math.ceil(markGroups / 32768), 1);
+        }
         if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_hiz');
         computePass.setPipeline(this.buildCoarsePipeline);
         computePass.setBindGroup(0, this.buildCoarseBindGroup);
@@ -1551,8 +1685,8 @@ export class FluidRenderer {
         // Without trusted bin bounds (only right after a reset) the visible list stays empty this frame
         if (this.binsValid) {
             if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_bin');
-            computePass.setPipeline(this.binCullPipeline);
-            computePass.setBindGroup(0, this.binCullBindGroup);
+            computePass.setPipeline(preCull ? this.binCullKeptPipeline : this.binCullPipeline);
+            computePass.setBindGroup(0, preCull ? this.binCullKeptBindGroup : this.binCullBindGroup);
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
             computePass.setPipeline(this.finalizeSurvivePipeline);
             computePass.setBindGroup(0, this.finalizeSurviveBindGroup);

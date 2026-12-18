@@ -153,16 +153,16 @@ fn smooth_h2(
     let tile_stride = entry >> 24u;
     let halo = i32(tile_stride * 4u);
     let span_x = 16u + tile_stride * 8u;
-    let total_stage = span_x * 16u;
 
     let base_x = i32(tx * 16u);
     let base_y = i32(ty * 16u);
     let max_x = i32(params.w) - 1;
     let max_y = i32(params.h) - 1;
 
-    for (var idx = lid; idx < total_stage; idx += 256u) {
-        let sy = idx / span_x;
-        let sx = idx - sy * span_x;
+    // Row ly of the 16-row stage, columns lx, lx + 16, ... (no runtime integer division)
+    let sy = ly;
+    for (var sx = lx; sx < span_x; sx += 16u) {
+        let idx = sy * span_x + sx;
         let gx = clamp(base_x + i32(sx) - halo, 0, max_x);
         let gy = clamp(base_y + i32(sy), 0, max_y);
         let p = vec2i(gx, gy);
@@ -393,7 +393,8 @@ fn smooth_hv1_fused(
     let max_y = i32(params.h) - 1;
 
     for (var idx = lid; idx < 484u; idx += 256u) {
-        let sy = idx / 22u;
+        // idx / 22 as (idx * 2979) >> 16, exact for idx < 484
+        let sy = (idx * 2979u) >> 16u;
         let sx = idx - sy * 22u;
         let gx = clamp(base_x + i32(sx) - 3, 0, max_x);
         let gy = clamp(base_y + i32(sy) - 3, 0, max_y);
