@@ -321,9 +321,9 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
         const updateGridModule = this.device.createShaderModule({ label: 'updateGrid', code: sceneSdf + '\n' + updateGrid });
         const ducksModule = this.device.createShaderModule({ label: 'ducks', code: sceneSdf + '\n' + ducksSrc });
 
-        const fp = FIXED_POINT_MULTIPLIER;
         const particleScale = this.particleCapacity / 2000000;
         const particleMass = 1.0 / particleScale;
+        const fp = particleMass > 1.0 ? Math.max(4096, Math.floor(FIXED_POINT_MULTIPLIER / particleMass)) : FIXED_POINT_MULTIPLIER;
         this.particleScale = particleScale;
         this.particleMass = particleMass;
         const constants = {
@@ -1163,8 +1163,9 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
                 { binding: 9, resource: { buffer: this.sortParamsBuffer } },
             ],
         });
+        const savedVis = this.visBitsBufs;
         this.scatterBindGroups = null;
-        this.visBitsBufs = null;
+        this.visBitsBufs = savedVis || null;
         this._rebuildScatterBindGroups();
         if (this.recycleFixupPipeline) {
             this.recycleFixupBindGroups = [0, 1].map((idx) => this.device.createBindGroup({

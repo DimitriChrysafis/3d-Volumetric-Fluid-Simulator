@@ -639,7 +639,7 @@ fn sceneObstacleVelocity(p: vec3f) -> vec3f {
     let blk = blocks.items[u32(si)];
     if (dot(blk.vel, blk.vel) > 1e-4) {
         let br = blk.half_x + blk.height + 3.0;
-        let c_off = p - (blk.pos + vec3f(0.0, blk.height * 0.5, 0.0));
+        let c_off = p - (blk.pos + vec3f(0.0, blk.height * 0.5 * blocks.flume_cos, blk.height * 0.5 * blocks.flume_sin));
         if (dot(c_off, c_off) < br * br) {
             return blk.vel;
         }

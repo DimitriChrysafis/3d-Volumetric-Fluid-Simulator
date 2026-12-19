@@ -117,7 +117,6 @@ async function init() {
     maxBufferSize: 268435456,
     maxStorageBufferBindingSize: 134217728,
     maxStorageBuffersPerShaderStage: 8,
-    maxBuffersPerBindGroup: 8,
     maxStorageTexturesPerShaderStage: 4,
     maxStorageTexturesPerBindGroup: 4,
     maxComputeWorkgroupStorageSize: 16384,
@@ -128,6 +127,9 @@ async function init() {
     if (typeof adapterVal === 'number' && adapterVal > defaultVal) {
       requiredLimits[key] = key === 'maxComputeWorkgroupStorageSize' ? Math.min(adapterVal, 32768) : adapterVal;
     }
+  }
+  if ((adapter.limits.maxStorageBuffersPerShaderStage ?? 8) < 9) {
+    throw new Error('WebGPU adapter requires at least 9 storage buffers per shader stage.');
   }
 
   const device = await adapter.requestDevice({
@@ -1033,6 +1035,8 @@ async function main() {
       slowWindows = 0;
       fastWindows = 0;
       frameMsEma = -1;
+      autoWarmupFrames = 0;
+      skipNextRawSample = true;
       lastAutoStepMs = nowMs;
     }
 

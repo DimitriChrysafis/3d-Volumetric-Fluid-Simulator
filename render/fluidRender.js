@@ -287,8 +287,8 @@ export class FluidRenderer {
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
         this.candArgsBuffer = this.device.createBuffer({
-            label: 'coarse survivor 2D dispatch args',
-            size: 16,
+            label: 'coarse survivor 2D dispatch args + fallback args',
+            size: 32,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
         });
         this.thickArgsBuffer = this.device.createBuffer({
@@ -1668,8 +1668,11 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             if (!this.fluidTargetsAllocated && this.texW > 0 && this.texH > 0) {
                 this.allocateFluidTargets(this.texW, this.texH);
             }
-        } else if (!this.depthTex && this.texW > 0 && this.texH > 0) {
-            this._allocateParticlesDepth(this.texW, this.texH);
+        } else {
+            this.destroyFluidTargets();
+            if (!this.depthTex && this.texW > 0 && this.texH > 0) {
+                this._allocateParticlesDepth(this.texW, this.texH);
+            }
         }
     }
 
@@ -1731,7 +1734,9 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 layout: this.finalizeCandPipeline.getBindGroupLayout(0),
                 entries: [
                     { binding: 12, resource: { buffer: this.candCountBuffer } },
+                    { binding: 13, resource: { buffer: this.rectBuffer } },
                     { binding: 14, resource: { buffer: this.candArgsBuffer } },
+                    { binding: 21, resource: { buffer: this.survSortedBuffer } },
                 ],
             });
         }
@@ -1949,6 +1954,8 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     // Called on river reset: bin bounds stay untrusted until the next live sim frame rewrites them
     invalidateBins() {
         this.binsValid = false;
+        this.bgCacheValid = false;
+        this.prevDuckCount = 0;
     }
 
     destroyFluidTargets() {
@@ -2462,10 +2469,8 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         if (this.renderMode === 'fluid') {
             this.allocateFluidTargets(w, h);
         } else {
+            this.destroyFluidTargets();
             this._allocateParticlesDepth(w, h);
-            if (this.fluidTargetsAllocated) {
-                this.allocateFluidTargets(w, h);
-            }
         }
     }
 
@@ -2617,6 +2622,9 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 computePass.setPipeline(this.prepareFineFluidPipeline);
                 computePass.setBindGroup(0, this.prepareFineFluidBGs[posIdx][this.visIdx ^ 1]);
                 computePass.dispatchWorkgroupsIndirect(this.candArgsBuffer, 0);
+                computePass.setPipeline(this.prepareFluidPipeline);
+                computePass.setBindGroup(0, this.prepareBindGroups[posIdx][this.visIdx ^ 1]);
+                computePass.dispatchWorkgroupsIndirect(this.candArgsBuffer, 16);
             } else {
                 if (profiler && commandEncoder) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare');
                 computePass.setPipeline(this.renderMode === 'fluid' ? this.prepareFluidPipeline : this.prepareParticlesPipeline);

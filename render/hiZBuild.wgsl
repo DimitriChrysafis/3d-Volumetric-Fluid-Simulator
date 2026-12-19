@@ -245,7 +245,7 @@ fn build_coarse(
 // --- 3b. surviving[0] header + 2D prepare dispatch args (after bin_cull) ---
 @group(0) @binding(12) var<storage, read> survive_count_in: array<u32>;
 @group(0) @binding(13) var<storage, read_write> surviving_out: array<vec2<u32>>;
-@group(0) @binding(14) var<storage, read_write> survive_args: array<u32, 3>;
+@group(0) @binding(14) var<storage, read_write> survive_args: array<u32>;
 
 @compute @workgroup_size(1)
 fn finalize_survive_args() {
@@ -259,10 +259,24 @@ fn finalize_survive_args() {
 @compute @workgroup_size(1)
 fn finalize_cand_args() {
     let n = survive_count_in[0];
-    let wg = (n + 127u) >> 7u;
-    survive_args[0] = min(wg, 32768u);
-    survive_args[1] = (wg + 32767u) >> 15u;
-    survive_args[2] = 1u;
+    let cap = arrayLength(&surviving_out) >> 1u;
+    if (n <= cap) {
+        let wg = (n + 127u) >> 7u;
+        survive_args[0] = min(wg, 32768u);
+        survive_args[1] = (wg + 32767u) >> 15u;
+        survive_args[2] = 1u;
+        survive_args[4] = 0u;
+        survive_args[5] = 1u;
+        survive_args[6] = 1u;
+    } else {
+        let sc = bs_surv_out[0].x;
+        survive_args[0] = 0u;
+        survive_args[1] = 1u;
+        survive_args[2] = 1u;
+        survive_args[4] = min(sc, 32768u);
+        survive_args[5] = (sc + 32767u) / 32768u;
+        survive_args[6] = 1u;
+    }
 }
 
 // --- 3c. Stride-32/64 thickness drawIndirect args (after prepare): strided records, none underwater ---
@@ -336,7 +350,9 @@ fn bucket_sort_bins(@builtin(local_invocation_index) lid: u32) {
         } else {
             let b = s.y >> 27u;
             let dst = atomicAdd(&wg_bs_chunk_cur[b], 1u);
-            bs_surv_out[1u + dst] = s;
+            if (dst < arrayLength(&bs_surv_out) - 1u) {
+                bs_surv_out[1u + dst] = s;
+            }
         }
     }
 }

@@ -242,6 +242,12 @@ fn updateGrid(
             brick_vel.bricks[slot].vz[loc0] = 0;
             brick_mass.cells[i0] = 0;
         } else {
+            if (m0 != 0) {
+                brick_vel.bricks[slot].vx[loc0] = 0;
+                brick_vel.bricks[slot].vy[loc0] = 0;
+                brick_vel.bricks[slot].vz[loc0] = 0;
+                brick_mass.cells[i0] = 0;
+            }
             brick_vel_f16.cells[i0] = vec2<u32>(0u);
         }
         if (m1 > 0) {
@@ -251,6 +257,12 @@ fn updateGrid(
             brick_vel.bricks[slot].vz[loc1] = 0;
             brick_mass.cells[i1] = 0;
         } else {
+            if (m1 != 0) {
+                brick_vel.bricks[slot].vx[loc1] = 0;
+                brick_vel.bricks[slot].vy[loc1] = 0;
+                brick_vel.bricks[slot].vz[loc1] = 0;
+                brick_mass.cells[i1] = 0;
+            }
             brick_vel_f16.cells[i1] = vec2<u32>(0u);
         }
         return;
@@ -270,6 +282,12 @@ fn updateGrid(
             brick_vel.bricks[slot].vz[loc0] = 0;
             brick_mass.cells[i0] = 0;
         } else {
+            if (m0 != 0) {
+                brick_vel.bricks[slot].vx[loc0] = 0;
+                brick_vel.bricks[slot].vy[loc0] = 0;
+                brick_vel.bricks[slot].vz[loc0] = 0;
+                brick_mass.cells[i0] = 0;
+            }
             brick_vel_f16.cells[i0] = vec2<u32>(0u);
         }
     }
@@ -283,6 +301,12 @@ fn updateGrid(
             brick_vel.bricks[slot].vz[loc1] = 0;
             brick_mass.cells[i1] = 0;
         } else {
+            if (m1 != 0) {
+                brick_vel.bricks[slot].vx[loc1] = 0;
+                brick_vel.bricks[slot].vy[loc1] = 0;
+                brick_vel.bricks[slot].vz[loc1] = 0;
+                brick_mass.cells[i1] = 0;
+            }
             brick_vel_f16.cells[i1] = vec2<u32>(0u);
         }
     }
