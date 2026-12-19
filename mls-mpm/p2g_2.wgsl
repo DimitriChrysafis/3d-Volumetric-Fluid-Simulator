@@ -43,33 +43,41 @@ const P2G2_SUB0_WG: u32 = /*P2G2_SUB0_WG*/128/*END_P2G2_SUB0_WG*/;
 const P2G2_SUB1_WG: u32 = /*P2G2_SUB1_WG*/128/*END_P2G2_SUB1_WG*/;
 
 /*POS_DECL*/
+/*SUB0*/
 struct SortPidScratch {
     map: array<u32, 35964>,
     pid: array<u32>,
 }
-@group(0) @binding(0) var<storage, read> pos_buf: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read> original_pid: SortPidScratch;
+/*END_SUB0*/
+@group(0) @binding(0) var<storage, read> pos_buf: array<vec2<u32>>;
 /*END_POS_DECL*/
 @group(0) @binding(1) var<storage, read> vel_cmat_buf: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> brick_vel: BrickVelAtomic;
 @group(0) @binding(3) var<storage, read> brick_mass: BrickMass;
 @group(0) @binding(4) var<storage, read> active_bins: array<vec4<u32>>;
+/*SUB1*/
 @group(0) @binding(5) var<storage, read> bin_bounds: array<vec2<u32>>;
+/*END_SUB1*/
 @group(0) @binding(6) var<uniform> sim_state: SimUniforms;
 @group(0) @binding(8) var<storage, read> group_perm: array<u32>;
 @group(0) @binding(9) var<uniform> b6_indirect: vec4<u32>;
 
+/*SUB0*/
 var<workgroup> s_mass8: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 568>;
 var<workgroup> s_vx8: array<atomic<i32>, 568>;
 var<workgroup> s_vy8: array<atomic<i32>, 568>;
 var<workgroup> s_vz8: array<atomic<i32>, 568>;
 var<workgroup> s_bbase8: array<i32, 8>;
+/*END_SUB0*/
 
+/*SUB1*/
 var<workgroup> s_mass10: array</*P2G2_MASS_T*/f32/*END_P2G2_MASS_T*/, 1009>;
 var<workgroup> s_vx10: array<atomic<i32>, 1009>;
 var<workgroup> s_vy10: array<atomic<i32>, 1009>;
 var<workgroup> s_vz10: array<atomic<i32>, 1009>;
 var<workgroup> s_bbase27: array<i32, 27>;
+/*END_SUB1*/
 
 alias P2T = /*P2G2_T*/f32/*END_P2G2_T*/;
 alias P2V2 = vec2<P2T>;
@@ -84,24 +92,33 @@ struct CellFrac { cell: vec3i, frac: P2V3, }
 
 /*POS_FNS*/
 fn loadPos(p: u32) -> vec3f { return unpackPos(pos_buf[p]); }
+/*SUB0*/
 fn loadPosPid(p: u32) -> PosPid { return PosPid(unpackPos(pos_buf[p]), original_pid.pid[p]); }
+/*END_SUB0*/
 fn loadCellFrac(p: u32) -> CellFrac {
     let q = unpackQ(pos_buf[p]);
     return CellFrac(vec3i(q >> vec3<u32>(10u)), P2V3(vec3f(q & vec3<u32>(1023u)) * (1.0 / 1024.0)));
 }
 fn loadFrac(p: u32, cf: CellFrac) -> P2V3 {
-    let q = unpackQ(pos_buf[p]);
-    return P2V3(vec3f(q & vec3<u32>(1023u)) * (1.0 / 1024.0));
+    let r = pos_buf[p];
+    let f = vec3<u32>(r.x, r.x >> 18u, r.y >> 4u) & vec3<u32>(1023u);
+    return P2V3(vec3f(f) * (1.0 / 1024.0));
 }
+/*SUB0*/
 fn loadSub0Pid(p: u32) -> u32 { return original_pid.pid[p]; }
+/*END_SUB0*/
 /*END_POS_FNS*/
 /*P2G2_HELPERS*/
+/*SUB0*/
 fn storeMass8(si: u32, gi: u32, inv_fp: f32) { s_mass8[si] = f32(brick_mass.cells[gi]) * inv_fp; }
 fn zeroMass8(si: u32) { s_mass8[si] = 0.0; }
-fn loadMass8(si: u32) -> f32 { return f32(s_mass8[si]); }
+fn isMassPos8(si: u32) -> bool { return s_mass8[si] > 0.0; }
+/*END_SUB0*/
+/*SUB1*/
 fn storeMass10(si: u32, gi: u32, inv_fp: f32) { s_mass10[si] = f32(brick_mass.cells[gi]) * inv_fp; }
 fn zeroMass10(si: u32) { s_mass10[si] = 0.0; }
-fn loadMass10(si: u32) -> f32 { return f32(s_mass10[si]); }
+fn isMassPos10(si: u32) -> bool { return s_mass10[si] > 0.0; }
+/*END_SUB1*/
 /*END_P2G2_HELPERS*/
 
 fn unpackVelC(raw: vec4<u32>) -> VelCData {
@@ -164,19 +181,20 @@ fn particleAffine(data: VelCData, frac: P2V3, raw_density: P2T, inv_rest: P2T, f
 
     let alpha = min(volume * four_dt_visc, P2T(0.45));
     let p_diag = (volume * pressure_x) * four_dt_stiff;
-    let a2 = P2T(2.0) * alpha;
+    let om_a2 = fma(P2T(-2.0), alpha, P2T(1.0));
     let a01 = alpha * (c3 + c1);
     let a02 = alpha * (c6 + c2);
     let a12 = alpha * (c7 + c5);
 
-    let t0 = P2V3(c0 - a2 * c0 + p_diag, c1 - a01, c2 - a02);
-    let t1 = P2V3(c3 - a01, c4 - a2 * c4 + p_diag, c5 - a12);
-    let t2 = P2V3(c6 - a02, c7 - a12, c8 - a2 * c8 + p_diag);
+    let t0 = P2V3(fma(om_a2, c0, p_diag), c1 - a01, c2 - a02);
+    let t1 = P2V3(c3 - a01, fma(om_a2, c4, p_diag), c5 - a12);
+    let t2 = P2V3(c6 - a02, c7 - a12, fma(om_a2, c8, p_diag));
     let d = frac - P2V3(P2T(0.5));
     let vc = fma(-P2V3(d.z), t2, fma(-P2V3(d.y), t1, fma(-P2V3(d.x), t0, vel)));
     return Affine(vc, t0, t1, t2);
 }
 
+/*SUB0*/
 fn massRow8(r: u32, wz: P2V3) -> P2T {
     return P2T(s_mass8[r]) * wz.x + P2T(s_mass8[r + 1u]) * wz.y + P2T(s_mass8[r + 2u]) * wz.z;
 }
@@ -257,6 +275,8 @@ fn densityQuad8(lbase: u32, wa: AxisW, wb: AxisW, wc: AxisW, wd: AxisW) -> P2V4 
 }
 
 /*END_QUAD*/
+/*END_SUB0*/
+/*SUB1*/
 fn massRow10(r: u32, wz: P2V3) -> P2T {
     return P2T(s_mass10[r]) * wz.x + P2T(s_mass10[r + 1u]) * wz.y + P2T(s_mass10[r + 2u]) * wz.z;
 }
@@ -337,6 +357,8 @@ fn densityQuad10(lbase: u32, wa: AxisW, wb: AxisW, wc: AxisW, wd: AxisW) -> P2V4
 }
 
 /*END_QUAD*/
+/*END_SUB1*/
+/*SUB0*/
 fn scatterSharedRow8(
     row: u32, wxy: P2T, txy: P2V3, t2: P2V3,
     wz0: P2T, wz1: P2T, wz2: P2T,
@@ -357,6 +379,8 @@ fn scatterSharedRow8(
     atomicAdd(&s_vz8[row + 2u], i32(m2.z));
 }
 
+/*END_SUB0*/
+/*SUB1*/
 fn scatterSharedRow10(
     row: u32, wxy: P2T, txy: P2V3, t2: P2V3,
     wz0: P2T, wz1: P2T, wz2: P2T,
@@ -377,7 +401,9 @@ fn scatterSharedRow10(
     atomicAdd(&s_vz10[row + 2u], i32(m2.z));
 }
 
+/*END_SUB1*/
 /*QUAD*/
+/*SUB0*/
 fn scatterPairRow8(
     row: u32,
     wxya: P2T, txya: P2V3, t2a: P2V3, wza: P2V3,
@@ -399,6 +425,8 @@ fn scatterPairRow8(
     atomicAdd(&s_vz8[row + 2u], i32(m2.z));
 }
 
+/*END_SUB0*/
+/*SUB1*/
 fn scatterPairRow10(
     row: u32,
     wxya: P2T, txya: P2V3, t2a: P2V3, wza: P2V3,
@@ -420,7 +448,9 @@ fn scatterPairRow10(
     atomicAdd(&s_vz10[row + 2u], i32(m2.z));
 }
 
+/*END_SUB1*/
 /*END_QUAD*/
+/*SUB0*/
 fn scatter8(lbase: u32, w: AxisW, a: Affine) {
     let wz = w.z;
     let tx0 = a.vc - a.t0;
@@ -462,6 +492,8 @@ fn scatterPair8(lbase: u32, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
 }
 
 /*END_QUAD*/
+/*END_SUB0*/
+/*SUB1*/
 fn scatter10(lbase: u32, w: AxisW, a: Affine) {
     let wz = w.z;
     let tx0 = a.vc - a.t0;
@@ -481,7 +513,9 @@ fn scatter10(lbase: u32, w: AxisW, a: Affine) {
     scatterSharedRow10(bx2 + 20u, w.x.z * w.y.z, tx2 + a.t1, a.t2, wz.x, wz.y, wz.z);
 }
 
+/*END_SUB1*/
 /*QUAD*/
+/*SUB1*/
 fn scatterPair10(lbase: u32, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
     let ta0 = a.vc - a.t0;
     let tb0 = b.vc - b.t0;
@@ -502,6 +536,10 @@ fn scatterPair10(lbase: u32, wa: AxisW, a: Affine, wb: AxisW, b: Affine) {
     scatterPairRow10(bx2 + 20u, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z);
 }
 
+/*END_SUB1*/
+/*END_QUAD*/
+/*QUAD*/
+/*SUB0*/
 fn scatterQuadRow8(
     row: u32,
     wxya: P2T, txya: P2V3, t2a: P2V3, wza: P2V3,
@@ -509,53 +547,63 @@ fn scatterQuadRow8(
     wxyc: P2T, txyc: P2V3, t2c: P2V3, wzc: P2V3,
     wxyd: P2T, txyd: P2V3, t2d: P2V3, wzd: P2V3,
 ) {
-    let m0 = vec3f((txya - t2a) * (wxya * wza.x) + (txyb - t2b) * (wxyb * wzb.x)
-           + (txyc - t2c) * (wxyc * wzc.x) + (txyd - t2d) * (wxyd * wzd.x)) * fp_momentum;
-    atomicAdd(&s_vx8[row], i32(m0.x));
-    atomicAdd(&s_vy8[row], i32(m0.y));
-    atomicAdd(&s_vz8[row], i32(m0.z));
+    var m0 = (txya - t2a) * (wxya * wza.x);
+    m0 = fma(txyb - t2b, P2V3(wxyb * wzb.x), m0);
+    m0 = fma(txyc - t2c, P2V3(wxyc * wzc.x), m0);
+    m0 = fma(txyd - t2d, P2V3(wxyd * wzd.x), m0);
+    let s0 = vec3f(m0) * fp_momentum;
+    atomicAdd(&s_vx8[row], i32(s0.x));
+    atomicAdd(&s_vy8[row], i32(s0.y));
+    atomicAdd(&s_vz8[row], i32(s0.z));
 
-    let m1 = vec3f(txya * (wxya * wza.y) + txyb * (wxyb * wzb.y)
-           + txyc * (wxyc * wzc.y) + txyd * (wxyd * wzd.y)) * fp_momentum;
-    atomicAdd(&s_vx8[row + 1u], i32(m1.x));
-    atomicAdd(&s_vy8[row + 1u], i32(m1.y));
-    atomicAdd(&s_vz8[row + 1u], i32(m1.z));
+    var m1 = txya * (wxya * wza.y);
+    m1 = fma(txyb, P2V3(wxyb * wzb.y), m1);
+    m1 = fma(txyc, P2V3(wxyc * wzc.y), m1);
+    m1 = fma(txyd, P2V3(wxyd * wzd.y), m1);
+    let s1 = vec3f(m1) * fp_momentum;
+    atomicAdd(&s_vx8[row + 1u], i32(s1.x));
+    atomicAdd(&s_vy8[row + 1u], i32(s1.y));
+    atomicAdd(&s_vz8[row + 1u], i32(s1.z));
 
-    let m2 = vec3f((txya + t2a) * (wxya * wza.z) + (txyb + t2b) * (wxyb * wzb.z)
-           + (txyc + t2c) * (wxyc * wzc.z) + (txyd + t2d) * (wxyd * wzd.z)) * fp_momentum;
-    atomicAdd(&s_vx8[row + 2u], i32(m2.x));
-    atomicAdd(&s_vy8[row + 2u], i32(m2.y));
-    atomicAdd(&s_vz8[row + 2u], i32(m2.z));
+    var m2 = (txya + t2a) * (wxya * wza.z);
+    m2 = fma(txyb + t2b, P2V3(wxyb * wzb.z), m2);
+    m2 = fma(txyc + t2c, P2V3(wxyc * wzc.z), m2);
+    m2 = fma(txyd + t2d, P2V3(wxyd * wzd.z), m2);
+    let s2 = vec3f(m2) * fp_momentum;
+    atomicAdd(&s_vx8[row + 2u], i32(s2.x));
+    atomicAdd(&s_vy8[row + 2u], i32(s2.y));
+    atomicAdd(&s_vz8[row + 2u], i32(s2.z));
 }
 
 fn scatterQuad8(
     lbase: u32,
-    wa: AxisW, a: Affine, wb: AxisW, b: Affine,
-    wc: AxisW, c: Affine, wd: AxisW, d: Affine,
+    fa: P2V3, a: Affine, fb: P2V3, b: Affine,
+    fc: P2V3, c: Affine, fd: P2V3, d: Affine,
 ) {
-    let ta0 = a.vc - a.t0;
-    let tb0 = b.vc - b.t0;
-    let tc0 = c.vc - c.t0;
-    let td0 = d.vc - d.t0;
-    scatterQuadRow8(lbase,       wa.x.x * wa.y.x, ta0 - a.t1, a.t2, wa.z, wb.x.x * wb.y.x, tb0 - b.t1, b.t2, wb.z, wc.x.x * wc.y.x, tc0 - c.t1, c.t2, wc.z, wd.x.x * wd.y.x, td0 - d.t1, d.t2, wd.z);
-    scatterQuadRow8(lbase + 9u,  wa.x.x * wa.y.y, ta0,        a.t2, wa.z, wb.x.x * wb.y.y, tb0,        b.t2, wb.z, wc.x.x * wc.y.y, tc0,        c.t2, wc.z, wd.x.x * wd.y.y, td0,        d.t2, wd.z);
-    scatterQuadRow8(lbase + 18u, wa.x.x * wa.y.z, ta0 + a.t1, a.t2, wa.z, wb.x.x * wb.y.z, tb0 + b.t1, b.t2, wb.z, wc.x.x * wc.y.z, tc0 + c.t1, c.t2, wc.z, wd.x.x * wd.y.z, td0 + d.t1, d.t2, wd.z);
-
-    let bx1 = lbase + 71u;
-    scatterQuadRow8(bx1,       wa.x.y * wa.y.x, a.vc - a.t1, a.t2, wa.z, wb.x.y * wb.y.x, b.vc - b.t1, b.t2, wb.z, wc.x.y * wc.y.x, c.vc - c.t1, c.t2, wc.z, wd.x.y * wd.y.x, d.vc - d.t1, d.t2, wd.z);
-    scatterQuadRow8(bx1 + 9u,  wa.x.y * wa.y.y, a.vc,        a.t2, wa.z, wb.x.y * wb.y.y, b.vc,        b.t2, wb.z, wc.x.y * wc.y.y, c.vc,        c.t2, wc.z, wd.x.y * wd.y.y, d.vc,        d.t2, wd.z);
-    scatterQuadRow8(bx1 + 18u, wa.x.y * wa.y.z, a.vc + a.t1, a.t2, wa.z, wb.x.y * wb.y.z, b.vc + b.t1, b.t2, wb.z, wc.x.y * wc.y.z, c.vc + c.t1, c.t2, wc.z, wd.x.y * wd.y.z, d.vc + d.t1, d.t2, wd.z);
-
-    let bx2 = lbase + 142u;
-    let ta2 = a.vc + a.t0;
-    let tb2 = b.vc + b.t0;
-    let tc2 = c.vc + c.t0;
-    let td2 = d.vc + d.t0;
-    scatterQuadRow8(bx2,       wa.x.z * wa.y.x, ta2 - a.t1, a.t2, wa.z, wb.x.z * wb.y.x, tb2 - b.t1, b.t2, wb.z, wc.x.z * wc.y.x, tc2 - c.t1, c.t2, wc.z, wd.x.z * wd.y.x, td2 - d.t1, d.t2, wd.z);
-    scatterQuadRow8(bx2 + 9u,  wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z, wc.x.z * wc.y.y, tc2,        c.t2, wc.z, wd.x.z * wd.y.y, td2,        d.t2, wd.z);
-    scatterQuadRow8(bx2 + 18u, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z, wc.x.z * wc.y.z, tc2 + c.t1, c.t2, wc.z, wd.x.z * wd.y.z, td2 + d.t1, d.t2, wd.z);
+    let wa = axisWeights(fa);
+    let wb = axisWeights(fb);
+    let wc = axisWeights(fc);
+    let wd = axisWeights(fd);
+    for (var dx = 0u; dx < 3u; dx++) {
+        let bx = lbase + dx * 71u;
+        let sx = P2T(f32(dx) - 1.0);
+        let wxa = wa.x[dx]; let txa = fma(P2V3(sx), a.t0, a.vc);
+        let wxb = wb.x[dx]; let txb = fma(P2V3(sx), b.t0, b.vc);
+        let wxc = wc.x[dx]; let txc = fma(P2V3(sx), c.t0, c.vc);
+        let wxd = wd.x[dx]; let txd = fma(P2V3(sx), d.t0, d.vc);
+        for (var dy = 0u; dy < 3u; dy++) {
+            let sy = P2T(f32(dy) - 1.0);
+            scatterQuadRow8(bx + dy * 9u,
+                wxa * wa.y[dy], fma(P2V3(sy), a.t1, txa), a.t2, wa.z,
+                wxb * wb.y[dy], fma(P2V3(sy), b.t1, txb), b.t2, wb.z,
+                wxc * wc.y[dy], fma(P2V3(sy), c.t1, txc), c.t2, wc.z,
+                wxd * wd.y[dy], fma(P2V3(sy), d.t1, txd), d.t2, wd.z);
+        }
+    }
 }
 
+/*END_SUB0*/
+/*SUB1*/
 fn scatterQuadRow10(
     row: u32,
     wxya: P2T, txya: P2V3, t2a: P2V3, wza: P2V3,
@@ -563,55 +611,65 @@ fn scatterQuadRow10(
     wxyc: P2T, txyc: P2V3, t2c: P2V3, wzc: P2V3,
     wxyd: P2T, txyd: P2V3, t2d: P2V3, wzd: P2V3,
 ) {
-    let m0 = vec3f((txya - t2a) * (wxya * wza.x) + (txyb - t2b) * (wxyb * wzb.x)
-           + (txyc - t2c) * (wxyc * wzc.x) + (txyd - t2d) * (wxyd * wzd.x)) * fp_momentum;
-    atomicAdd(&s_vx10[row], i32(m0.x));
-    atomicAdd(&s_vy10[row], i32(m0.y));
-    atomicAdd(&s_vz10[row], i32(m0.z));
+    var m0 = (txya - t2a) * (wxya * wza.x);
+    m0 = fma(txyb - t2b, P2V3(wxyb * wzb.x), m0);
+    m0 = fma(txyc - t2c, P2V3(wxyc * wzc.x), m0);
+    m0 = fma(txyd - t2d, P2V3(wxyd * wzd.x), m0);
+    let s0 = vec3f(m0) * fp_momentum;
+    atomicAdd(&s_vx10[row], i32(s0.x));
+    atomicAdd(&s_vy10[row], i32(s0.y));
+    atomicAdd(&s_vz10[row], i32(s0.z));
 
-    let m1 = vec3f(txya * (wxya * wza.y) + txyb * (wxyb * wzb.y)
-           + txyc * (wxyc * wzc.y) + txyd * (wxyd * wzd.y)) * fp_momentum;
-    atomicAdd(&s_vx10[row + 1u], i32(m1.x));
-    atomicAdd(&s_vy10[row + 1u], i32(m1.y));
-    atomicAdd(&s_vz10[row + 1u], i32(m1.z));
+    var m1 = txya * (wxya * wza.y);
+    m1 = fma(txyb, P2V3(wxyb * wzb.y), m1);
+    m1 = fma(txyc, P2V3(wxyc * wzc.y), m1);
+    m1 = fma(txyd, P2V3(wxyd * wzd.y), m1);
+    let s1 = vec3f(m1) * fp_momentum;
+    atomicAdd(&s_vx10[row + 1u], i32(s1.x));
+    atomicAdd(&s_vy10[row + 1u], i32(s1.y));
+    atomicAdd(&s_vz10[row + 1u], i32(s1.z));
 
-    let m2 = vec3f((txya + t2a) * (wxya * wza.z) + (txyb + t2b) * (wxyb * wzb.z)
-           + (txyc + t2c) * (wxyc * wzc.z) + (txyd + t2d) * (wxyd * wzd.z)) * fp_momentum;
-    atomicAdd(&s_vx10[row + 2u], i32(m2.x));
-    atomicAdd(&s_vy10[row + 2u], i32(m2.y));
-    atomicAdd(&s_vz10[row + 2u], i32(m2.z));
+    var m2 = (txya + t2a) * (wxya * wza.z);
+    m2 = fma(txyb + t2b, P2V3(wxyb * wzb.z), m2);
+    m2 = fma(txyc + t2c, P2V3(wxyc * wzc.z), m2);
+    m2 = fma(txyd + t2d, P2V3(wxyd * wzd.z), m2);
+    let s2 = vec3f(m2) * fp_momentum;
+    atomicAdd(&s_vx10[row + 2u], i32(s2.x));
+    atomicAdd(&s_vy10[row + 2u], i32(s2.y));
+    atomicAdd(&s_vz10[row + 2u], i32(s2.z));
 }
 
 fn scatterQuad10(
     lbase: u32,
-    wa: AxisW, a: Affine, wb: AxisW, b: Affine,
-    wc: AxisW, c: Affine, wd: AxisW, d: Affine,
+    fa: P2V3, a: Affine, fb: P2V3, b: Affine,
+    fc: P2V3, c: Affine, fd: P2V3, d: Affine,
 ) {
-    let ta0 = a.vc - a.t0;
-    let tb0 = b.vc - b.t0;
-    let tc0 = c.vc - c.t0;
-    let td0 = d.vc - d.t0;
-    scatterQuadRow10(lbase,       wa.x.x * wa.y.x, ta0 - a.t1, a.t2, wa.z, wb.x.x * wb.y.x, tb0 - b.t1, b.t2, wb.z, wc.x.x * wc.y.x, tc0 - c.t1, c.t2, wc.z, wd.x.x * wd.y.x, td0 - d.t1, d.t2, wd.z);
-    scatterQuadRow10(lbase + 10u, wa.x.x * wa.y.y, ta0,        a.t2, wa.z, wb.x.x * wb.y.y, tb0,        b.t2, wb.z, wc.x.x * wc.y.y, tc0,        c.t2, wc.z, wd.x.x * wd.y.y, td0,        d.t2, wd.z);
-    scatterQuadRow10(lbase + 20u, wa.x.x * wa.y.z, ta0 + a.t1, a.t2, wa.z, wb.x.x * wb.y.z, tb0 + b.t1, b.t2, wb.z, wc.x.x * wc.y.z, tc0 + c.t1, c.t2, wc.z, wd.x.x * wd.y.z, td0 + d.t1, d.t2, wd.z);
-
-    let bx1 = lbase + 101u;
-    scatterQuadRow10(bx1,       wa.x.y * wa.y.x, a.vc - a.t1, a.t2, wa.z, wb.x.y * wb.y.x, b.vc - b.t1, b.t2, wb.z, wc.x.y * wc.y.x, c.vc - c.t1, c.t2, wc.z, wd.x.y * wd.y.x, d.vc - d.t1, d.t2, wd.z);
-    scatterQuadRow10(bx1 + 10u, wa.x.y * wa.y.y, a.vc,        a.t2, wa.z, wb.x.y * wb.y.y, b.vc,        b.t2, wb.z, wc.x.y * wc.y.y, c.vc,        c.t2, wc.z, wd.x.y * wd.y.y, d.vc,        d.t2, wd.z);
-    scatterQuadRow10(bx1 + 20u, wa.x.y * wa.y.z, a.vc + a.t1, a.t2, wa.z, wb.x.y * wb.y.z, b.vc + b.t1, b.t2, wb.z, wc.x.y * wc.y.z, c.vc + c.t1, c.t2, wc.z, wd.x.y * wd.y.z, d.vc + d.t1, d.t2, wd.z);
-
-    let bx2 = lbase + 202u;
-    let ta2 = a.vc + a.t0;
-    let tb2 = b.vc + b.t0;
-    let tc2 = c.vc + c.t0;
-    let td2 = d.vc + d.t0;
-    scatterQuadRow10(bx2,       wa.x.z * wa.y.x, ta2 - a.t1, a.t2, wa.z, wb.x.z * wb.y.x, tb2 - b.t1, b.t2, wb.z, wc.x.z * wc.y.x, tc2 - c.t1, c.t2, wc.z, wd.x.z * wd.y.x, td2 - d.t1, d.t2, wd.z);
-    scatterQuadRow10(bx2 + 10u, wa.x.z * wa.y.y, ta2,        a.t2, wa.z, wb.x.z * wb.y.y, tb2,        b.t2, wb.z, wc.x.z * wc.y.y, tc2,        c.t2, wc.z, wd.x.z * wd.y.y, td2,        d.t2, wd.z);
-    scatterQuadRow10(bx2 + 20u, wa.x.z * wa.y.z, ta2 + a.t1, a.t2, wa.z, wb.x.z * wb.y.z, tb2 + b.t1, b.t2, wb.z, wc.x.z * wc.y.z, tc2 + c.t1, c.t2, wc.z, wd.x.z * wd.y.z, td2 + d.t1, d.t2, wd.z);
+    let wa = axisWeights(fa);
+    let wb = axisWeights(fb);
+    let wc = axisWeights(fc);
+    let wd = axisWeights(fd);
+    for (var dx = 0u; dx < 3u; dx++) {
+        let bx = lbase + dx * 101u;
+        let sx = P2T(f32(dx) - 1.0);
+        let wxa = wa.x[dx]; let txa = fma(P2V3(sx), a.t0, a.vc);
+        let wxb = wb.x[dx]; let txb = fma(P2V3(sx), b.t0, b.vc);
+        let wxc = wc.x[dx]; let txc = fma(P2V3(sx), c.t0, c.vc);
+        let wxd = wd.x[dx]; let txd = fma(P2V3(sx), d.t0, d.vc);
+        for (var dy = 0u; dy < 3u; dy++) {
+            let sy = P2T(f32(dy) - 1.0);
+            scatterQuadRow10(bx + dy * 10u,
+                wxa * wa.y[dy], fma(P2V3(sy), a.t1, txa), a.t2, wa.z,
+                wxb * wb.y[dy], fma(P2V3(sy), b.t1, txb), b.t2, wb.z,
+                wxc * wc.y[dy], fma(P2V3(sy), c.t1, txc), c.t2, wc.z,
+                wxd * wd.y[dy], fma(P2V3(sy), d.t1, txd), d.t2, wd.z);
+        }
+    }
 }
 
+/*END_SUB1*/
 /*END_QUAD*/
 /*RUN*/
+/*SUB0*/
 fn flushRun8(i: u32, a: P2V3) {
     let s = vec3f(a) * fp_momentum;
     atomicAdd(&s_vx8[i], i32(s.x));
@@ -726,9 +784,11 @@ fn scatterRun8(start: u32, r_start: u32, r_len: u32, o: vec3i, inv_rest: P2T, fo
     flushRun8(lbase + 151u, a210); flushRun8(lbase + 152u, a211); flushRun8(lbase + 153u, a212);
     flushRun8(lbase + 160u, a220); flushRun8(lbase + 161u, a221); flushRun8(lbase + 162u, a222);
 }
+/*END_SUB0*/
 /*END_RUN*/
 
 /*RUN*/
+/*SUB1*/
 fn flushRun10(i: u32, a: P2V3) {
     let s = vec3f(a) * fp_momentum;
     atomicAdd(&s_vx10[i], i32(s.x));
@@ -842,8 +902,11 @@ fn scatterRun10(start: u32, r_start: u32, r_len: u32, o: vec3i, inv_rest: P2T, f
     flushRun10(lbase + 212u, a210); flushRun10(lbase + 213u, a211); flushRun10(lbase + 214u, a212);
     flushRun10(lbase + 222u, a220); flushRun10(lbase + 223u, a221); flushRun10(lbase + 224u, a222);
 }
+
+/*END_SUB1*/
 /*END_RUN*/
 
+/*SUB1*/
 fn p2gGlobal(pos: vec3f, data: VelCData, inv_fp: f32, inv_rest: P2T, four_dt_visc: P2T, four_dt_stiff: P2T) {
     let cell_idx = floor(pos);
     let cx = i32(cell_idx.x);
@@ -918,6 +981,8 @@ fn p2gGlobal(pos: vec3f, data: VelCData, inv_fp: f32, inv_rest: P2T, four_dt_vis
     }
 }
 
+/*END_SUB1*/
+/*SUB0*/
 @compute @workgroup_size(/*P2G2_SUB0_WG*/128/*END_P2G2_SUB0_WG*/)
 fn p2g_2_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -1041,20 +1106,12 @@ fn p2g_2_sub0(
             let fd = loadFrac(pd, cfa);
             let l = vec3u(cfa.cell - o);
             let lbase = l.x * 71u + l.y * 9u + l.z;
-            let wa = axisWeights(fa);
-            let wb = axisWeights(fb);
-            let wc = axisWeights(fc);
-            let wd = axisWeights(fd);
-            let dens = densityQuad8(lbase, wa, wb, wc, wd);
-            let raw_a = vel_cmat_buf[loadSub0Pid(pa)];
-            let raw_b = vel_cmat_buf[loadSub0Pid(pb)];
-            let raw_c = vel_cmat_buf[loadSub0Pid(pc)];
-            let raw_d = vel_cmat_buf[loadSub0Pid(pd)];
-            let aff_a = particleAffine(unpackVelC(raw_a), fa, dens.x, inv_rest, four_dt_visc, four_dt_stiff);
-            let aff_b = particleAffine(unpackVelC(raw_b), fb, dens.y, inv_rest, four_dt_visc, four_dt_stiff);
-            let aff_c = particleAffine(unpackVelC(raw_c), fc, dens.z, inv_rest, four_dt_visc, four_dt_stiff);
-            let aff_d = particleAffine(unpackVelC(raw_d), fd, dens.w, inv_rest, four_dt_visc, four_dt_stiff);
-            scatterQuad8(lbase, wa, aff_a, wb, aff_b, wc, aff_c, wd, aff_d);
+            let dens = densityQuad8(lbase, axisWeights(fa), axisWeights(fb), axisWeights(fc), axisWeights(fd));
+            let aff_a = particleAffine(loadVelC(loadSub0Pid(pa)), fa, dens.x, inv_rest, four_dt_visc, four_dt_stiff);
+            let aff_b = particleAffine(loadVelC(loadSub0Pid(pb)), fb, dens.y, inv_rest, four_dt_visc, four_dt_stiff);
+            let aff_c = particleAffine(loadVelC(loadSub0Pid(pc)), fc, dens.z, inv_rest, four_dt_visc, four_dt_stiff);
+            let aff_d = particleAffine(loadVelC(loadSub0Pid(pd)), fd, dens.w, inv_rest, four_dt_visc, four_dt_stiff);
+            scatterQuad8(lbase, fa, aff_a, fb, aff_b, fc, aff_c, fd, aff_d);
         }
         let p_base_w = start + 2u * nq;
         for (var pi = lid; pi < np; pi += P2G2_SUB0_WG) {
@@ -1131,7 +1188,7 @@ fn p2g_2_sub0(
         let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
         for (var tx = tx_init; tx < 8u; tx += tx_step) {
             let si = tx * 71u + base_si;
-            if (loadMass8(si) > 0.0) {
+            if (isMassPos8(si)) {
                 let vx = atomicLoad(&s_vx8[si]);
                 let vy = atomicLoad(&s_vy8[si]);
                 let vz = atomicLoad(&s_vz8[si]);
@@ -1154,6 +1211,8 @@ fn p2g_2_sub0(
     }
 }
 
+/*END_SUB0*/
+/*SUB1*/
 @compute @workgroup_size(/*P2G2_SUB1_WG*/128/*END_P2G2_SUB1_WG*/)
 fn p2g_2_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -1304,20 +1363,12 @@ fn p2g_2_sub1(
             let fd = loadFrac(pd, cfa);
             let l = vec3u(cfa.cell - o + 1);
             let lbase = l.x * 101u + l.y * 10u + l.z;
-            let wa = axisWeights(fa);
-            let wb = axisWeights(fb);
-            let wc = axisWeights(fc);
-            let wd = axisWeights(fd);
-            let dens = densityQuad10(lbase, wa, wb, wc, wd);
-            let raw_a = vel_cmat_buf[pa];
-            let raw_b = vel_cmat_buf[pb];
-            let raw_c = vel_cmat_buf[pc];
-            let raw_d = vel_cmat_buf[pd];
-            let aff_a = particleAffine(unpackVelC(raw_a), fa, dens.x, inv_rest, four_dt_visc, four_dt_stiff);
-            let aff_b = particleAffine(unpackVelC(raw_b), fb, dens.y, inv_rest, four_dt_visc, four_dt_stiff);
-            let aff_c = particleAffine(unpackVelC(raw_c), fc, dens.z, inv_rest, four_dt_visc, four_dt_stiff);
-            let aff_d = particleAffine(unpackVelC(raw_d), fd, dens.w, inv_rest, four_dt_visc, four_dt_stiff);
-            scatterQuad10(lbase, wa, aff_a, wb, aff_b, wc, aff_c, wd, aff_d);
+            let dens = densityQuad10(lbase, axisWeights(fa), axisWeights(fb), axisWeights(fc), axisWeights(fd));
+            let aff_a = particleAffine(loadVelC(pa), fa, dens.x, inv_rest, four_dt_visc, four_dt_stiff);
+            let aff_b = particleAffine(loadVelC(pb), fb, dens.y, inv_rest, four_dt_visc, four_dt_stiff);
+            let aff_c = particleAffine(loadVelC(pc), fc, dens.z, inv_rest, four_dt_visc, four_dt_stiff);
+            let aff_d = particleAffine(loadVelC(pd), fd, dens.w, inv_rest, four_dt_visc, four_dt_stiff);
+            scatterQuad10(lbase, fa, aff_a, fb, aff_b, fc, aff_c, fd, aff_d);
         }
         let p_base_w = start + 2u * nq;
         for (var pi = lid; pi < np; pi += P2G2_SUB1_WG) {
@@ -1421,7 +1472,7 @@ fn p2g_2_sub1(
                 let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
                 var si = (tx0 + dx_lo) * 101u + (ty0 + dy) * 10u + (tz0 + dz);
                 for (var dx = dx_lo; dx < dx_hi; dx++) {
-                    if (loadMass10(si) > 0.0) {
+                    if (isMassPos10(si)) {
                         let vx = atomicLoad(&s_vx10[si]);
                         let vy = atomicLoad(&s_vy10[si]);
                         let vz = atomicLoad(&s_vz10[si]);
@@ -1446,3 +1497,4 @@ fn p2g_2_sub1(
         }
     }
 }
+/*END_SUB1*/

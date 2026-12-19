@@ -28,8 +28,8 @@ const FLUME_MID_Z: f32 = 169.0;
 override heavy_bin_threshold: u32 = 512u;
 override max_chunk_particles: u32 = 1024u;
 
-override b6_y: u32 = 41u;
-override b6_z: u32 = 53u;
+override b6_y: u32 = 11u;
+override b6_z: u32 = 14u;
 override max_x: i32 = 227;
 override max_y: i32 = 245;
 override max_z: i32 = 317;
@@ -38,10 +38,12 @@ override max_z: i32 = 317;
 
 /*POS_FNS*/
 alias PosRaw = vec2<u32>;
-fn rawBinId(raw: PosRaw) -> u32 {
+fn rawBinCoord(raw: PosRaw) -> vec3<u32> {
     let c = min(unpackQ(raw) >> vec3<u32>(10u), vec3<u32>(u32(max_x), u32(max_y), u32(max_z)));
-    let b = (c * 10923u) >> vec3<u32>(16u);
-    return (b.x * b6_y + b.y) * b6_z + b.z;
+    return (c * 10923u) >> vec3<u32>(16u);
+}
+fn rawBinId(raw: PosRaw) -> u32 {
+    return binIdFromCoord(rawBinCoord(raw));
 }
 fn loadOutPos(p: u32) -> vec3f { return unpackPos(pos_out[p]); }
 fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) -> vec3f {
@@ -69,7 +71,7 @@ struct SortPidScratch {
 @group(0) @binding(5) var<storage, read_write> group_sums: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read_write> bin_starts: array<u32>;
 @group(0) @binding(7) var<storage, read_write> active_bins: array<vec4<u32>>;
-@group(0) @binding(8) var<storage, read_write> b6_indirect: array<atomic<u32>, 4>;
+@group(0) @binding(8) var<storage, read_write> b6_indirect: array<atomic<u32>, 8>;
 @group(0) @binding(9) var<uniform> params: SortParams;
 @group(0) @binding(10) var<storage, read_write> recycle_counter: array<atomic<u32>, 1>;
 @group(0) @binding(11) var<uniform> emit_params: EmitParams;
@@ -127,21 +129,34 @@ fn writeCannonParticleFused(idx: u32, r: vec3f) -> vec3f {
     return qpos;
 }
 
-fn binIdOf(pos: vec3f) -> u32 {
+fn binCoordOf(pos: vec3f) -> vec3<u32> {
     let ix = u32(clamp(pos.x, 0.0, f32(max_x)));
     let iy = u32(clamp(pos.y, 0.0, f32(max_y)));
     let iz = u32(clamp(pos.z, 0.0, f32(max_z)));
-    let bx = (ix * 10923u) >> 16u;
-    let by = (iy * 10923u) >> 16u;
-    let bz = (iz * 10923u) >> 16u;
-    return (bx * b6_y + by) * b6_z + bz;
+    return vec3<u32>((ix * 10923u) >> 16u, (iy * 10923u) >> 16u, (iz * 10923u) >> 16u);
+}
+
+fn binIdFromCoord(bc: vec3<u32>) -> u32 {
+    let sid = ((bc.x >> 2u) * b6_y + (bc.y >> 2u)) * b6_z + (bc.z >> 2u);
+    let lo = ((bc.x & 1u) << 2u) | ((bc.y & 1u) << 1u) | (bc.z & 1u);
+    let hi = ((bc.x & 2u) << 4u) | ((bc.y & 2u) << 3u) | ((bc.z & 2u) << 2u);
+    return (sid << 6u) | hi | lo;
+}
+
+fn binIdOf(pos: vec3f) -> u32 {
+    return binIdFromCoord(binCoordOf(pos));
 }
 
 fn packBinOrigin(b: u32) -> u32 {
-    let bz = b % b6_z;
-    let rem = b / b6_z;
-    let by = rem % b6_y;
-    let bx = rem / b6_y;
+    let sid = b >> 6u;
+    let sz = sid % b6_z;
+    let rem = sid / b6_z;
+    let sy = rem % b6_y;
+    let sx = rem / b6_y;
+    let m = b & 63u;
+    let bx = (sx << 2u) | ((m >> 2u) & 1u) | ((m >> 4u) & 2u);
+    let by = (sy << 2u) | ((m >> 1u) & 1u) | ((m >> 3u) & 2u);
+    let bz = (sz << 2u) | (m & 1u) | ((m >> 2u) & 2u);
     return ((bx * 6u) << 20u) | ((by * 6u) << 10u) | (bz * 6u);
 }
 
@@ -281,6 +296,9 @@ fn histogram(
 
 var<workgroup> sg_sums: array<u32, 16>;
 var<workgroup> sg_hl: array<u32, 16>;
+var<workgroup> sg_gs: array<vec3<u32>, 16>;
+var<workgroup> wg_gs: vec4<u32>;
+var<workgroup> wg_base: vec3<u32>;
 var<workgroup> wg_h_cnt: atomic<u32>;
 
 fn chunks(cnt: u32) -> u32 {
@@ -370,32 +388,64 @@ fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32) {
 @compute @workgroup_size(256)
 fn finalize_bins(
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
 ) {
-    let lid = lid_v.x;
+    let lid = sg_id * sg_size + sg_lid;
     let ng = params.num_groups;
     var acc = vec3<u32>(0u);
-    var p_base = 0u; var h_base = 0u; var l_pref = 0u;
-    var gs = vec4<u32>(0u);
-    for (var g = 0u; g < ng; g++) {
-        let group = group_sums[g];
-        if (g == wg.x) {
-            gs = group;
-            p_base = acc.x;
-            h_base = acc.y;
-            l_pref = acc.z;
+    for (var base = 0u; base < ng; base += 256u) {
+        let g = base + lid;
+        let v = select(vec4<u32>(0u), group_sums[min(g, ng - 1u)], g < ng);
+        let px = subgroupExclusiveAdd(v.x);
+        let py = subgroupExclusiveAdd(v.y);
+        let pz = subgroupExclusiveAdd(v.z);
+        let sx = subgroupAdd(v.x);
+        let sy = subgroupAdd(v.y);
+        let sz = subgroupAdd(v.z);
+        if (sg_lid == 0u) {
+            sg_gs[sg_id] = vec3<u32>(sx, sy, sz);
         }
-        acc += group.xyz;
+        workgroupBarrier();
+        let sv = select(vec3<u32>(0u), sg_gs[min(sg_lid, 15u)], sg_lid < num_sg);
+        let spx = subgroupExclusiveAdd(sv.x);
+        let spy = subgroupExclusiveAdd(sv.y);
+        let spz = subgroupExclusiveAdd(sv.z);
+        let tx = subgroupAdd(sv.x);
+        let ty = subgroupAdd(sv.y);
+        let tz = subgroupAdd(sv.z);
+        let my_sg_pref = vec3<u32>(
+            subgroupShuffle(spx, sg_id),
+            subgroupShuffle(spy, sg_id),
+            subgroupShuffle(spz, sg_id),
+        );
+        if (g == wg.x) {
+            wg_gs = v;
+            wg_base = acc + my_sg_pref + vec3<u32>(px, py, pz);
+        }
+        acc += vec3<u32>(tx, ty, tz);
+        workgroupBarrier();
     }
+    let gs = wg_gs;
+    let p_base = wg_base.x;
+    let h_base = wg_base.y;
+    let l_pref = wg_base.z;
     let local_total = gs.x;
     let l_base = acc.y + l_pref;
     if (wg.x == 0u && lid == 0u) {
         group_sums[ng] = vec4<u32>(acc, 0u);
         let n = acc.y + acc.z;
+        let n4 = (n + 3u) >> 2u;
         atomicStore(&b6_indirect[0], min(n, 32768u));
         atomicStore(&b6_indirect[1], (n + 32767u) / 32768u);
         atomicStore(&b6_indirect[2], 1u);
         atomicStore(&b6_indirect[3], n);
+        atomicStore(&b6_indirect[4], min(n4, 32768u));
+        atomicStore(&b6_indirect[5], (n4 + 32767u) >> 15u);
+        atomicStore(&b6_indirect[6], 1u);
+        atomicStore(&b6_indirect[7], 0u);
     }
     let base_idx = wg.x * 1024u + lid * 4u;
     var starts = vec4<u32>(0u);
@@ -449,67 +499,74 @@ fn finalize_bins(
     }
 }
 
+var<workgroup> wg_anchor: array<vec3<u32>, 4>;
+var<workgroup> wg_cnt: array<atomic<u32>, 108>;
+var<workgroup> wg_off: array<u32, 108>;
+
 @compute @workgroup_size(128)
 fn scatter(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
     let pid = id.x + (wg.y << 22u);
+    let lid = lid_v.x;
+    let warp = lid >> 5u;
     let in_range = pid < params.particle_count;
     var pv = PosRaw();
-    var my_bin = 0xFFFFFFFFu;
+    var bc = vec3<u32>(0u);
     if (in_range) {
         pv = pos_in[pid];
-        my_bin = rawBinId(pv);
+        bc = rawBinCoord(pv);
     }
-
-    let is_first = subgroupElect();
-    var dst = 0u;
-
-    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
-    let m0 = in_range && (my_bin == b0);
-    let f0 = select(0u, 1u, m0);
-    let r0 = subgroupExclusiveAdd(f0);
-    let cnt0 = subgroupAdd(f0);
-    var g0_raw = 0u;
-    if (is_first && b0 != 0xFFFFFFFFu) {
-        g0_raw = atomicAdd(&counts[b0], cnt0);
+    if ((lid & 31u) == 16u) {
+        wg_anchor[warp] = select(vec3<u32>(1u), bc, in_range);
     }
-    let g0 = subgroupBroadcastFirst(g0_raw);
-    if (m0) { dst = g0 + r0; }
+    workgroupBarrier();
 
-    let rem1 = in_range && !m0;
-    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
-    let m1 = rem1 && (my_bin == b1);
-    let f1 = select(0u, 1u, m1);
-    let r1 = subgroupExclusiveAdd(f1);
-    let cnt1 = subgroupAdd(f1);
-    var g1_raw = 0u;
-    if (is_first && b1 != 0xFFFFFFFFu) {
-        g1_raw = atomicAdd(&counts[b1], cnt1);
+    let anc = wg_anchor[warp];
+    let warp_off = warp * 27u;
+    var in_nb = false;
+    var wslot = 0u;
+    var sub_rank = 0u;
+    if (in_range) {
+        let dx = bc.x + 1u - anc.x;
+        let dy = bc.y + 1u - anc.y;
+        let dz = bc.z + 1u - anc.z;
+        if (dx < 3u && dy < 3u && dz < 3u) {
+            in_nb = true;
+            wslot = warp_off + (dx * 3u + dy) * 3u + dz;
+            sub_rank = atomicAdd(&wg_cnt[wslot], 1u);
+        } else {
+            sub_rank = atomicAdd(&counts[binIdFromCoord(bc)], 1u);
+        }
     }
-    let g1 = subgroupBroadcastFirst(g1_raw);
-    if (m1) { dst = g1 + r1; }
+    workgroupBarrier();
 
-    let rem2 = rem1 && !m1;
-    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
-    let m2 = rem2 && (my_bin == b2);
-    let f2 = select(0u, 1u, m2);
-    let r2 = subgroupExclusiveAdd(f2);
-    let cnt2 = subgroupAdd(f2);
-    var g2_raw = 0u;
-    if (is_first && b2 != 0xFFFFFFFFu) {
-        g2_raw = atomicAdd(&counts[b2], cnt2);
+    if (lid < 108u) {
+        let c = atomicLoad(&wg_cnt[lid]);
+        if (c > 0u) {
+            let w = lid / 27u;
+            let s = lid - w * 27u;
+            let dx = s / 9u;
+            let rem = s - dx * 9u;
+            let dy = rem / 3u;
+            let dz = rem - dy * 3u;
+            let aw = wg_anchor[w];
+            let bx = aw.x + dx - 1u;
+            let by = aw.y + dy - 1u;
+            let bz = aw.z + dz - 1u;
+            wg_off[lid] = atomicAdd(&counts[binIdFromCoord(vec3<u32>(bx, by, bz))], c);
+        }
     }
-    let g2 = subgroupBroadcastFirst(g2_raw);
-    if (m2) { dst = g2 + r2; }
-
-    if (rem2 && !m2) {
-        dst = atomicAdd(&counts[my_bin], 1u);
-    }
+    workgroupBarrier();
 
     if (in_range) {
+        let dst = select(sub_rank, wg_off[wslot] + sub_rank, in_nb);
         scatterWrite(dst, pid, pv);
+        if (params._pad != 0u && ((vis_in[pid >> 5u] >> (pid & 31u)) & 1u) != 0u) {
+            atomicOr(&vis_out[dst >> 5u], 1u << (dst & 31u));
+        }
     }
 }
 
@@ -522,6 +579,8 @@ struct RecycleBinsRead {
 }
 
 @group(0) @binding(12) var<storage, read> recycle_bins: RecycleBinsRead;
+@group(0) @binding(14) var<storage, read> vis_in: array<u32>;
+@group(0) @binding(15) var<storage, read_write> vis_out: array<atomic<u32>>;
 
 var<workgroup> rf_iters: u32;
 
@@ -614,7 +673,22 @@ fn recycle_fixup(
         if (orem1 && !om1) {
             atomicSub(&counts[old_bin], 1u);
         }
-        if (did_recycle) {
+        let nb0 = subgroupMin(select(0xFFFFFFFFu, new_bin, did_recycle));
+        let nm0 = did_recycle && (new_bin == nb0);
+        let ncnt0 = subgroupAdd(select(0u, 1u, nm0));
+        if (is_first && nb0 != 0xFFFFFFFFu) {
+            atomicAdd(&counts[nb0], ncnt0);
+        }
+
+        let nrem1 = did_recycle && !nm0;
+        let nb1 = subgroupMin(select(0xFFFFFFFFu, new_bin, nrem1));
+        let nm1 = nrem1 && (new_bin == nb1);
+        let ncnt1 = subgroupAdd(select(0u, 1u, nm1));
+        if (is_first && nb1 != 0xFFFFFFFFu) {
+            atomicAdd(&counts[nb1], ncnt1);
+        }
+
+        if (nrem1 && !nm1) {
             atomicAdd(&counts[new_bin], 1u);
         }
     }

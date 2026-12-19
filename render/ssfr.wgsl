@@ -80,14 +80,8 @@ fn linearize_depth(hw_depth: f32) -> f32 {
 
 struct DepthVsOut {
     @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) @interpolate(flat) view_z: f32,
-    @location(2) @interpolate(flat) speed_norm: f32,
-}
-
-struct DepthFsOut {
-    @location(0) speed_out: vec4f,
-    @builtin(frag_depth) frag_depth: f32,
+    @location(0) uv: /*DEPTH_UV_T*/vec2f/*END_DEPTH_UV_T*/,
+    @location(1) @interpolate(flat) speed_norm: /*DEPTH_SPD_T*/f32/*END_DEPTH_SPD_T*/,
 }
 
 // packed_rect_spd packs 4x6-bit open-tile quad rect (x0, x1, y0, y1) in bits 0..23 and 8-bit speed_norm in bits 24..31
@@ -99,38 +93,29 @@ fn vs_depth(
 ) -> DepthVsOut {
     /*PACKED_VS_DEPTH_POS*/let view_position = load_view_position(pid);/*END_PACKED_VS_DEPTH_POS*/
     if (!(view_position.z < -0.5)) {
-        return DepthVsOut(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(2.0, 2.0), 0.0, 0.0);
+        return DepthVsOut(vec4f(2.0, 2.0, 2.0, 1.0), /*DEPTH_UV_T*/vec2f/*END_DEPTH_UV_T*/(2.0, 2.0), /*DEPTH_SPD_T*/f32/*END_DEPTH_SPD_T*/(0.0));
     }
-    let k = QUAD_CORNERS[vertex_index];
-    let bx0 = f32(packed_rect_spd & 63u) * (2.0 / 63.0) - 1.0;
-    let bx1 = f32((packed_rect_spd >> 6u) & 63u) * (2.0 / 63.0) - 1.0;
-    let by0 = f32((packed_rect_spd >> 12u) & 63u) * (2.0 / 63.0) - 1.0;
-    let by1 = f32((packed_rect_spd >> 18u) & 63u) * (2.0 / 63.0) - 1.0;
+    let bx = select(packed_rect_spd & 63u, (packed_rect_spd >> 6u) & 63u, (vertex_index & 2u) == 0u);
+    let by = select((packed_rect_spd >> 12u) & 63u, (packed_rect_spd >> 18u) & 63u, (vertex_index & 1u) != 0u);
+    let c = vec2f(f32(bx), f32(by)) * (2.0 / 63.0) - 1.0;
     let speed_norm = f32(packed_rect_spd >> 24u) * (1.0 / 255.0);
-    let c = vec2f(select(bx0, bx1, k.x > 0.0), select(by0, by1, k.y > 0.0));
     let r = fluid_splat_radius();
     let p = uniforms.projection_matrix;
     let vx = view_position.x + c.x * r;
     let vy = view_position.y + c.y * r;
     let vz = view_position.z;
-    let out_pos = vec4f(p[0][0] * vx, p[1][1] * vy, p[2][2] * vz + p[3][2], -vz);
-    return DepthVsOut(out_pos, c, vz, speed_norm);
+    let z_front = min(vz + r, -0.501);
+    let out_pos = vec4f(p[0][0] * vx, p[1][1] * vy, (p[2][2] * z_front + p[3][2]) * (vz / z_front), -vz);
+    return DepthVsOut(out_pos, /*DEPTH_UV_T*/vec2f/*END_DEPTH_UV_T*/(c), /*DEPTH_SPD_T*/f32/*END_DEPTH_SPD_T*/(speed_norm));
 }
 
 @fragment
-fn fs_depth(input: DepthVsOut) -> DepthFsOut {
-    let r2 = dot(input.uv, input.uv);
+fn fs_depth(input: DepthVsOut) -> @location(0) vec4f {
+    /*DEPTH_FS_BODY*/let r2 = dot(input.uv, input.uv);
     if (!(r2 <= 1.0)) {
         discard;
     }
-    let nz = sqrt(1.0 - r2);
-    let r = fluid_splat_radius();
-    let vz = min(input.view_z + nz * r, -0.501);
-    let hw_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
-    return DepthFsOut(
-        vec4f(input.speed_norm, 0.0, 0.0, 1.0),
-        hw_depth,
-    );
+    return vec4f(input.speed_norm, 0.0, 0.0, 1.0);/*END_DEPTH_FS_BODY*/
 }
 
 // =========================================================================
@@ -214,7 +199,11 @@ fn vs_thick(
 
 @fragment
 fn fs_thick(input: ThickVsOut) -> @location(0) vec4f {
-    let f = max(0.0, 1.0 - dot(input.uv, input.uv));
+    let r2 = dot(input.uv, input.uv);
+    if (r2 >= 1.0) {
+        discard;
+    }
+    let f = 1.0 - r2;
     return vec4f(f * f * input.r_scale, 0.0, 0.0, 0.0);
 }
 
@@ -279,6 +268,50 @@ struct SmoothParams {
 @group(0) @binding(9) var<uniform> comp_cam_water: vec4f;
 @group(0) @binding(11) var<storage, read> smooth_speed_buf: array<u32>;
 @group(0) @binding(12) var<uniform> smooth_params: SmoothParams;
+@group(0) @binding(14) var<storage, read> smooth_active_tiles: array<u32>;
+
+@fragment
+fn fs_bg_copy(input: FullscreenVsOut) -> @location(0) vec4f {
+    return textureLoad(comp_bg_color_tex, vec2i(input.pos.xy), 0);
+}
+
+@vertex
+fn vs_composite_tile(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> CompositeVsOut {
+    let entry = smooth_active_tiles[iid];
+    let tx = entry & 0xFFFu;
+    let ty = (entry >> 12u) & 0xFFFu;
+    let x0 = f32(tx * 16u);
+    let y0 = f32(ty * 16u);
+    let fw = f32(smooth_params.w);
+    let fh = f32(smooth_params.h);
+    let px = select(x0, min(x0 + 16.0, fw), (vid & 2u) == 0u);
+    let py = select(y0, min(y0 + 16.0, fh), (vid & 1u) != 0u);
+    let uv = vec2f(px / fw, py / fh);
+    let p = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let ca = uniforms.fluid_params.z;
+    let sa = uniforms.fluid_params.w;
+    let sun_dir = vec3f(
+        BASE_SUN_DIR.x * ca - BASE_SUN_DIR.z * sa,
+        BASE_SUN_DIR.y,
+        BASE_SUN_DIR.x * sa + BASE_SUN_DIR.z * ca,
+    );
+    let fill_dir = vec3f(
+        BASE_FILL_DIR.x * ca - BASE_FILL_DIR.z * sa,
+        BASE_FILL_DIR.y,
+        BASE_FILL_DIR.x * sa + BASE_FILL_DIR.z * ca,
+    );
+    let ray_view_raw = vec3f(
+        p.x * uniforms.inv_projection_matrix[0][0],
+        p.y * uniforms.inv_projection_matrix[1][1],
+        -1.0,
+    );
+    let ray_world_raw = (uniforms.inv_view_matrix * vec4f(ray_view_raw, 0.0)).xyz;
+    let cam_sim = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
+    return CompositeVsOut(vec4f(p, 0.0, 1.0), uv, sun_dir, fill_dir, ray_world_raw, cam_sim);
+}
 
 fn load_fluid_depth(p: vec2i) -> f32 {
     let ti = (u32(p.y) >> 4u) * smooth_params.tiles_x + (u32(p.x) >> 4u);
@@ -286,9 +319,18 @@ fn load_fluid_depth(p: vec2i) -> f32 {
     return textureLoad(comp_depth_tex, p, 0).r;
 }
 
+fn load_fluid_depth_nb(p: vec2i, cur_tx: u32, cur_ty: u32) -> f32 {
+    let ntx = u32(p.x) >> 4u;
+    let nty = u32(p.y) >> 4u;
+    if (ntx != cur_tx || nty != cur_ty) {
+        if (smooth_tile_mask[nty * smooth_params.tiles_x + ntx] == 0u) { return 1e5; }
+    }
+    return textureLoad(comp_depth_tex, p, 0).r;
+}
+
 fn load_fluid_speed(p: vec2i) -> f32 {
-    let w = smooth_speed_buf[u32(p.y) * smooth_params.speed_row_words + (u32(p.x) >> 2u)];
-    return f32((w >> ((u32(p.x) & 3u) * 8u)) & 255u) * (1.0 / 255.0);
+    let w = smooth_speed_buf[(u32(p.y) >> 1u) * smooth_params.speed_row_words + (u32(p.x) >> 3u)];
+    return f32((w >> (((u32(p.x) >> 1u) & 3u) * 8u)) & 255u) * (1.0 / 255.0);
 }
 
 // Flow-aligned animated capillary micro-ripples (zero-SFU C1 smoothstep cosine, vectorized vec4f)
@@ -554,10 +596,27 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let sy = 2.0 * texel.y * inv_p11;
     let thr_n = r_world * 2.4 + 0.02 * d0;
 
-    let d_r = load_fluid_depth(min(pix + vec2i(1, 0), max_pix));
-    let d_l = load_fluid_depth(max(pix - vec2i(1, 0), vec2i(0)));
-    let d_d = load_fluid_depth(min(pix + vec2i(0, 1), max_pix));
-    let d_u = load_fluid_depth(max(pix - vec2i(0, 1), vec2i(0)));
+    let pr = min(pix + vec2i(1, 0), max_pix);
+    let pl = max(pix - vec2i(1, 0), vec2i(0));
+    let pd = min(pix + vec2i(0, 1), max_pix);
+    let pu = max(pix - vec2i(0, 1), vec2i(0));
+    var d_r: f32;
+    var d_l: f32;
+    var d_d: f32;
+    var d_u: f32;
+    if (((u32(pix.x) + 1u) & 15u) > 1u && ((u32(pix.y) + 1u) & 15u) > 1u) {
+        d_r = textureLoad(comp_depth_tex, pr, 0).r;
+        d_l = textureLoad(comp_depth_tex, pl, 0).r;
+        d_d = textureLoad(comp_depth_tex, pd, 0).r;
+        d_u = textureLoad(comp_depth_tex, pu, 0).r;
+    } else {
+        let cur_tx = u32(pix.x) >> 4u;
+        let cur_ty = u32(pix.y) >> 4u;
+        d_r = load_fluid_depth_nb(pr, cur_tx, cur_ty);
+        d_l = load_fluid_depth_nb(pl, cur_tx, cur_ty);
+        d_d = load_fluid_depth_nb(pd, cur_tx, cur_ty);
+        d_u = load_fluid_depth_nb(pu, cur_tx, cur_ty);
+    }
 
     let ok_r = abs(d_r - d0) < thr_n;
     let ok_l = abs(d_l - d0) < thr_n;
@@ -621,13 +680,13 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
     let eff_depth = min(geo_depth, max(thick_raw * 3.4, 0.25));
 
     // Reuse ±1 depth taps for convex breaking-wave crest & splash-peak detection (physical length 1.15)
-    var lap_sum = 0.0;
-    var lap_cnt = 0.0;
-    if (ok_r) { lap_sum += d_r - d0; lap_cnt += 1.0; }
-    if (ok_l) { lap_sum += d_l - d0; lap_cnt += 1.0; }
-    if (ok_d) { lap_sum += d_d - d0; lap_cnt += 1.0; }
-    if (ok_u) { lap_sum += d_u - d0; lap_cnt += 1.0; }
-    let curvature = select(0.0, max(0.0, (lap_sum / lap_cnt) / 1.15), lap_cnt > 1.5);
+    let lap_sum = select(0.0, d_r - d0, ok_r)
+                + select(0.0, d_l - d0, ok_l)
+                + select(0.0, d_d - d0, ok_d)
+                + select(0.0, d_u - d0, ok_u);
+    let lap_cnt = u32(ok_r) + u32(ok_l) + u32(ok_d) + u32(ok_u);
+    let curv_scale = select(0.0, select(select(0.43478261, 0.28985507, lap_cnt == 3u), 0.21739130, lap_cnt == 4u), lap_cnt >= 2u);
+    let curvature = max(0.0, lap_sum * curv_scale);
 
     var n_view_rip_xy = n_view.xy;
     if (eff_depth > 0.12) {
@@ -713,7 +772,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
 
         let e155 = e75 * e75 * e4 * e1;
         let thin_crest = e155 * (1.0 - exp2(-eff_depth * 1.6590993));
-        let bl = clamp(dot(-v_world, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+        let bl = clamp(dot(ray_world, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
         let bl2 = bl * bl;
         let back_light = bl2 * (0.5877735 + bl * (0.8236904 + bl * (-0.6241839 + bl * 0.2130976)));
         let crest_boost = clamp(curvature * 2.2 + speed_smooth * 0.42, 0.0, 1.3);
@@ -810,6 +869,290 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
             sun_dir, light_intensity, t,
         );
         final_col = mix(final_col, under_col, cf(sub_pix));
+    }
+    return vec4f(vec3f(final_col), 1.0);
+}
+
+@fragment
+fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
+    let pix = vec2i(input.pos.xy);
+    let d0 = textureLoad(comp_depth_tex, pix, 0).r;
+    if (d0 > 9e4) {
+        discard;
+    }
+
+    let bg_hw = textureLoad(comp_bg_depth_tex, pix, 0);
+    let d_bg = linearize_depth(bg_hw);
+    let light_intensity = cf(uniforms.fluid_params.x);
+    let t = uniforms.sim_time;
+    let sun_dir = input.sun_dir;
+    let fill_dir = input.fill_dir;
+
+    let ray_world = normalize(input.ray_world_raw);
+    let v_world = -ray_world;
+
+    let inv_p00 = uniforms.inv_projection_matrix[0][0];
+    let inv_p11 = uniforms.inv_projection_matrix[1][1];
+    let px = (input.uv.x * 2.0 - 1.0) * inv_p00;
+    let py = (1.0 - input.uv.y * 2.0) * inv_p11;
+
+    let dims = vec2i(i32(smooth_params.w), i32(smooth_params.h));
+    let max_pix = dims - vec2i(1);
+    let texel = uniforms.texel_size;
+    let r_world = fluid_splat_radius();
+
+    let sx = 2.0 * texel.x * inv_p00;
+    let sy = 2.0 * texel.y * inv_p11;
+    let thr_n = r_world * 2.4 + 0.02 * d0;
+
+    let pr = min(pix + vec2i(1, 0), max_pix);
+    let pl = max(pix - vec2i(1, 0), vec2i(0));
+    let pd = min(pix + vec2i(0, 1), max_pix);
+    let pu = max(pix - vec2i(0, 1), vec2i(0));
+    var d_r: f32;
+    var d_l: f32;
+    var d_d: f32;
+    var d_u: f32;
+    if (((u32(pix.x) + 1u) & 15u) > 1u && ((u32(pix.y) + 1u) & 15u) > 1u) {
+        d_r = textureLoad(comp_depth_tex, pr, 0).r;
+        d_l = textureLoad(comp_depth_tex, pl, 0).r;
+        d_d = textureLoad(comp_depth_tex, pd, 0).r;
+        d_u = textureLoad(comp_depth_tex, pu, 0).r;
+    } else {
+        let cur_tx = u32(pix.x) >> 4u;
+        let cur_ty = u32(pix.y) >> 4u;
+        d_r = load_fluid_depth_nb(pr, cur_tx, cur_ty);
+        d_l = load_fluid_depth_nb(pl, cur_tx, cur_ty);
+        d_d = load_fluid_depth_nb(pd, cur_tx, cur_ty);
+        d_u = load_fluid_depth_nb(pu, cur_tx, cur_ty);
+    }
+
+    let ok_r = abs(d_r - d0) < thr_n;
+    let ok_l = abs(d_l - d0) < thr_n;
+    let ok_d = abs(d_d - d0) < thr_n;
+    let ok_u = abs(d_u - d0) < thr_n;
+
+    var ddx: vec3f;
+    if (ok_r && ok_l) {
+        let dd = 0.5 * (d_r - d_l);
+        ddx = vec3f(px * dd + sx * 0.5 * (d_r + d_l), py * dd, -dd);
+    } else if (ok_r) {
+        let dd = d_r - d0;
+        ddx = vec3f(px * dd + sx * d_r, py * dd, -dd);
+    } else if (ok_l) {
+        let dd = d0 - d_l;
+        ddx = vec3f(px * dd + sx * d_l, py * dd, -dd);
+    } else {
+        ddx = vec3f(1.0, 0.0, 0.0);
+    }
+
+    var ddy: vec3f;
+    if (ok_d && ok_u) {
+        let dd = 0.5 * (d_u - d_d);
+        ddy = vec3f(px * dd, py * dd + sy * 0.5 * (d_u + d_d), -dd);
+    } else if (ok_u) {
+        let dd = d_u - d0;
+        ddy = vec3f(px * dd, py * dd + sy * d_u, -dd);
+    } else if (ok_d) {
+        let dd = d0 - d_d;
+        ddy = vec3f(px * dd, py * dd + sy * d_d, -dd);
+    } else {
+        ddy = vec3f(0.0, 1.0, 0.0);
+    }
+
+    var n_view = cross(ddx, ddy);
+    let n_len2 = dot(n_view, n_view);
+    if (n_len2 > 1e-12) {
+        n_view *= inverseSqrt(n_len2);
+    } else {
+        n_view = vec3f(0.0, 0.0, 1.0);
+    }
+    if (n_view.z < 0.0) {
+        n_view = -n_view;
+    }
+
+    let world_pos = input.cam_sim + input.ray_world_raw * d0;
+    var n_world = (uniforms.inv_view_matrix * vec4f(n_view, 0.0)).xyz;
+
+    let speed_smooth = load_fluid_speed(pix);
+    let geo_depth = max(0.0, d_bg - d0);
+    let thick_raw = min(max(textureSampleLevel(comp_thick_tex, linear_samp, input.uv, 0.0).r, 0.0), 1e4);
+    let eff_depth = min(geo_depth, max(thick_raw * 3.4, 0.25));
+
+    let lap_sum = select(0.0, d_r - d0, ok_r)
+                + select(0.0, d_l - d0, ok_l)
+                + select(0.0, d_d - d0, ok_d)
+                + select(0.0, d_u - d0, ok_u);
+    let lap_cnt = u32(ok_r) + u32(ok_l) + u32(ok_d) + u32(ok_u);
+    let curv_scale = select(0.0, select(select(0.43478261, 0.28985507, lap_cnt == 3u), 0.21739130, lap_cnt == 4u), lap_cnt >= 2u);
+    let curvature = max(0.0, lap_sum * curv_scale);
+
+    var n_view_rip_xy = n_view.xy;
+    if (eff_depth > 0.12) {
+        let ripple_amp = (0.026 + 0.052 * clamp(speed_smooth, 0.0, 1.0)) * smoothstep(0.12, 1.4, eff_depth);
+        let rgrad = capillary_ripple_grad(world_pos, t) * ripple_amp;
+        n_world = normalize(n_world + rgrad);
+        n_view_rip_xy = uniforms.view_matrix[0].xy * n_world.x
+                      + uniforms.view_matrix[1].xy * n_world.y
+                      + uniforms.view_matrix[2].xy * n_world.z;
+    }
+
+    let rim_glow = cf(uniforms.fluid_params.y);
+
+    let refr_amp = clamp(eff_depth * 0.0028, 0.0015, 0.028);
+    let refr_off = n_view_rip_xy * vec2f(-refr_amp, refr_amp);
+    var refr_uv = clamp(input.uv + refr_off, texel, vec2f(1.0) - texel);
+
+    let refr_pix = clamp(vec2i(refr_uv * vec2f(dims)), vec2i(0), max_pix);
+    var refr_bg_hw = bg_hw;
+    var refr_bg_d = d_bg;
+    if (refr_pix.x != pix.x || refr_pix.y != pix.y) {
+        refr_bg_hw = textureLoad(comp_bg_depth_tex, refr_pix, 0);
+        refr_bg_d = linearize_depth(refr_bg_hw);
+    }
+
+    var final_bg_d = d_bg;
+    var final_bg_hw = bg_hw;
+    var bg_col: c3;
+    var bg_unrefracted = c3(0.0);
+    var loaded_unrefr = false;
+    if (refr_bg_d < d0 - 0.5) {
+        refr_uv = input.uv;
+        bg_unrefracted = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
+        loaded_unrefr = true;
+        bg_col = bg_unrefracted;
+    } else {
+        final_bg_d = refr_bg_d;
+        final_bg_hw = refr_bg_hw;
+        let disp_thr = texel.x * 8.0;
+        if (dot(refr_off, refr_off) > disp_thr * disp_thr) {
+            let uv_r = clamp(input.uv + refr_off * 1.07, texel, vec2f(1.0) - texel);
+            let uv_b = clamp(input.uv + refr_off * 0.93, texel, vec2f(1.0) - texel);
+            let cr = textureSampleLevel(comp_bg_color_tex, linear_samp, uv_r, 0.0).r;
+            let cg = textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv, 0.0).g;
+            let cb = textureSampleLevel(comp_bg_color_tex, linear_samp, uv_b, 0.0).b;
+            bg_col = c3(cf(cr), cf(cg), cf(cb));
+        } else {
+            bg_col = c3(textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv, 0.0).rgb);
+        }
+    }
+
+    let refr_geo_depth = max(0.0, final_bg_d - d0);
+    if (final_bg_hw > 1e-6 && refr_geo_depth < 42.0 && refr_geo_depth > 0.12) {
+        let duv = refr_uv - input.uv;
+        let refr_ray = input.ray_world_raw
+                     + uniforms.inv_view_matrix[0].xyz * (duv.x * 2.0 * inv_p00)
+                     - uniforms.inv_view_matrix[1].xyz * (duv.y * 2.0 * inv_p11);
+        let bg_wp = input.cam_sim + refr_ray * final_bg_d;
+        let caust = water_caustics(bg_wp, t);
+        let depth_fade = smoothstep(0.12, 1.6, refr_geo_depth) * exp2(-refr_geo_depth * 0.06059319);
+        let sun_fac = clamp(n_world.y * 0.65 + 0.35, 0.0, 1.0);
+        let caust_dist = mix(0.95, 0.25, smoothstep(100.0, 320.0, d0));
+        bg_col += c3(0.82, 0.97, 1.00) * (cf(caust * depth_fade * sun_fac * caust_dist) * light_intensity);
+    }
+
+    let e1 = exp2(-eff_depth * 0.0016735262);
+    let e2 = e1 * e1;
+    let e4 = e2 * e2;
+    let e8 = e4 * e4;
+    let e16 = e8 * e8;
+    let e20 = e16 * e4;
+    let e32 = e16 * e16;
+    let e64 = e32 * e32;
+    let e75 = e64 * e8 * e2 * e1;
+    let trans = c3(cf(e75), cf(e20), cf(e8));
+
+    let ndl_sun = cf(max(dot(n_world, sun_dir), 0.0));
+    let ndl_fill = cf(max(dot(n_world, fill_dir), 0.0));
+    let scatter_col = c3(0.03, 0.34, 0.48) * ((cf(0.48) + cf(0.52) * ndl_sun + cf(0.20) * ndl_fill) * light_intensity);
+
+    let e155 = e75 * e75 * e4 * e1;
+    let thin_crest = e155 * (1.0 - exp2(-eff_depth * 1.6590993));
+    let bl = clamp(dot(ray_world, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+    let bl2 = bl * bl;
+    let back_light = bl2 * (0.5877735 + bl * (0.8236904 + bl * (-0.6241839 + bl * 0.2130976)));
+    let crest_boost = clamp(curvature * 2.2 + speed_smooth * 0.42, 0.0, 1.3);
+    let sss = c3(0.08, 0.70, 0.78)
+            * (cf(thin_crest * (0.34 + 0.66 * back_light) * (0.44 + 0.56 * crest_boost))
+               * (cf(0.55) + cf(0.70) * rim_glow)
+               * light_intensity);
+
+    let body_col = bg_col * trans + scatter_col * (c3(1.0) - trans) + sss;
+
+    let ndv = clamp(dot(n_world, v_world), 0.001, 1.0);
+    let om = cf(1.0 - ndv);
+    let om2 = om * om;
+    let fresnel = cf(0.02) + cf(0.98) * (om2 * om2 * om);
+    let refl_dir = reflect(-v_world, n_world);
+    let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.86) + cf(0.14) * light_intensity);
+
+    let half_sun = normalize(sun_dir + v_world);
+    let ndh = max(dot(n_world, half_sun), 0.0);
+    let n2 = ndh * ndh;
+    let n4 = n2 * n2;
+    let n8 = n4 * n4;
+    let n16 = n8 * n8;
+    let n32 = n16 * n16;
+    let n48 = n32 * n16;
+    let n52 = n48 * n4;
+    let n60 = n52 * n8;
+    let n120 = n60 * n60;
+    let n240 = n120 * n120;
+    let n480 = n240 * n240;
+    let spec_sharp = n480 * 4.8;
+    let spec_broad = n52 * 0.26;
+
+    let half_fill = normalize(fill_dir + v_world);
+    let ndh_fill = max(dot(n_world, half_fill), 0.0);
+    let f2 = ndh_fill * ndh_fill;
+    let f4 = f2 * f2;
+    let f8 = f4 * f4;
+    let f9 = f8 * ndh_fill;
+    let f18 = f9 * f9;
+    let f36 = f18 * f18;
+    let f72 = f36 * f36;
+    let spec_fill = cf(f72 * 0.16) * (cf(0.4) + cf(0.6) * rim_glow);
+
+    let spec_col = c3(1.0, 0.99, 0.96) * (cf(spec_sharp + spec_broad) * light_intensity)
+                 + c3(0.76, 0.90, 1.0) * (spec_fill * light_intensity);
+
+    var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.92), cf(0.02), cf(0.94))) + spec_col;
+
+    var foam_energy = 0.0;
+    if (curvature > 0.24 || speed_smooth > 0.62) {
+        let crest_cue = smoothstep(0.24, 0.72, curvature);
+        let cascade_cue = smoothstep(0.78, 1.00, speed_smooth) * smoothstep(0.08, 0.36, curvature + (1.0 - n_world.y) * 0.55);
+        let spray_cue = smoothstep(0.62, 0.98, speed_smooth) * (1.0 - smoothstep(0.35, 1.8, eff_depth));
+        foam_energy = clamp(crest_cue * 0.78 + cascade_cue * 0.68 + spray_cue * 0.52, 0.0, 1.0);
+    }
+
+    if (foam_energy > 0.08) {
+        let f_uv = vec2f(world_pos.x * 0.34, (world_pos.z - world_pos.y * 0.68 - t * 8.2) * 0.14);
+        let fw = textureSampleLevel(comp_foam_tex, repeat_samp, f_uv * (1.0 / 30.0), 0.0).rg;
+        let fq = f_uv + vec2f((fw.x - 0.5) * 1.4, (fw.y - 0.5) * 1.2);
+        let f_tex = cf(textureSampleLevel(comp_foam_tex, repeat_samp, fq * (1.0 / 20.0), 0.0).b);
+        let fe = cf(foam_energy);
+
+        let soft_froth = smoothstep(cf(0.62) - fe * cf(0.42), cf(0.86) - fe * cf(0.26), f_tex)
+                       * smoothstep(cf(0.08), cf(0.36), fe);
+        let white_core = smoothstep(cf(0.74) - fe * cf(0.36), cf(0.92) - fe * cf(0.20), f_tex)
+                       * smoothstep(cf(0.32), cf(0.82), fe);
+        let foam_lit_scale = (cf(0.64) + cf(0.32) * ndl_sun + cf(0.14) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
+        let aerated_tint = c3(0.80, 0.95, 0.99) * foam_lit_scale;
+        let crest_white = c3(0.98, 0.99, 1.00) * foam_lit_scale;
+        let foam_col = mix(aerated_tint, crest_white, white_core);
+        let foam_alpha = clamp(soft_froth * cf(0.42) + white_core * cf(0.40), cf(0.0), cf(0.76));
+        water_col = mix(water_col, foam_col, foam_alpha);
+    }
+
+    water_col = highlight_rolloff(water_col);
+
+    var final_col = water_col;
+    if (eff_depth < 0.20) {
+        if (!loaded_unrefr) {
+            bg_unrefracted = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
+        }
+        final_col = mix(bg_unrefracted, water_col, cf(smoothstep(0.0, 0.20, eff_depth)));
     }
     return vec4f(vec3f(final_col), 1.0);
 }

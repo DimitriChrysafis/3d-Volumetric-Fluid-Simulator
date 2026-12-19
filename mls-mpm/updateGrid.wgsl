@@ -27,6 +27,7 @@ struct BrickMass {
 }
 
 override dt: f32 = 0.20;
+override inv_fixed_point_multiplier: f32 = 9.5367431640625e-7;
 override box_x: i32 = 228;
 override box_y: i32 = 246;
 override box_z: i32 = 318;
@@ -53,7 +54,7 @@ struct DuckSimParams {
 }
 
 @group(0) @binding(0) var<storage, read_write> brick_vel: BrickVel;
-@group(0) @binding(1) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(1) var<storage, read_write> brick_mass: BrickMass;
 @group(0) @binding(2) var<storage, read_write> brick_vel_f16: BrickVelF16;
 @group(0) @binding(3) var<uniform> blocks: BlockUniforms;
 @group(0) @binding(4) var<storage, read> ducks: array<Duck>;
@@ -115,16 +116,30 @@ fn applyDuckFluidCoupling(p: vec3f, v_in: vec3f, nd: u32, ts: f32) -> vec3f {
     return v;
 }
 
-fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd: u32) -> vec2<u32> {
-    let ts = blocks.time_scale;
-    let sim_dt = dt * ts;
+fn processCellCore(ci: u32, mass: i32, grav: f32) -> vec3f {
     let inv_mass = 1.0 / f32(mass);
     let bslot = ci >> 9u;
     let bloc = ci & 511u;
     let vx = f32(brick_vel.bricks[bslot].vx[bloc]) * inv_mass;
-    let vy = f32(brick_vel.bricks[bslot].vy[bloc]) * inv_mass - 0.34 * sim_dt;
+    let vy = f32(brick_vel.bricks[bslot].vy[bloc]) * inv_mass - grav;
     let vz = f32(brick_vel.bricks[bslot].vz[bloc]) * inv_mass;
-    var v = vec3f(vx, vy, vz);
+    return vec3f(vx, vy, vz);
+}
+
+fn clampAndPack(v_in: vec3f, mass: i32) -> vec2<u32> {
+    var v = v_in;
+    let v2 = dot(v, v);
+    if (v2 > 36.0) {
+        v *= 6.0 * inverseSqrt(v2);
+    }
+    if (any(v != v)) {
+        v = vec3f(0.0);
+    }
+    return vec2<u32>(pack2x16float(v.xy), pack2x16float(vec2f(v.z, f32(mass) * inv_fixed_point_multiplier)));
+}
+
+fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd: u32, ts: f32, grav: f32) -> vec2<u32> {
+    var v = processCellCore(ci, mass, grav);
 
     if ((sdf_flags & 0x5FFu) != 0u || nd > 0u) {
         let p = vec3f(f32(ix), f32(iy), f32(iz));
@@ -152,15 +167,7 @@ fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd
     if (iy < 2 || iy > max_y) { v.y = 0.0; }
     if (iz < 2 || iz > max_z) { v.z = 0.0; }
 
-    let v2 = dot(v, v);
-    if (v2 > 36.0) {
-        v *= 6.0 * inverseSqrt(v2);
-    }
-    if (any(v != v)) {
-        v = vec3f(0.0);
-    }
-
-    return vec2<u32>(pack2x16float(v.xy), pack2x16float(vec2f(v.z, 0.0)));
+    return clampAndPack(v, mass);
 }
 
 @compute @workgroup_size(8, 4, 8)
@@ -208,36 +215,73 @@ fn updateGrid(
 
     let sdf_flags = wg_sdf_flags;
     let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
+    let ts = blocks.time_scale;
+    let grav = 0.34 * dt * ts;
 
-    let z = i32(bz * 8u + local_id.x);
-    let x = i32(bx * 8u + local_id.z);
-    let xz_in = x < box_x && z < box_z;
+    let bx_i = i32(bx * 8u);
+    let by_i = i32(by * 8u);
+    let bz_i = i32(bz * 8u);
+    let interior = (sdf_flags & 0x5FFu) == 0u && nd == 0u
+        && bx_i >= 2 && bx_i + 7 <= max_x
+        && by_i >= 2 && by_i + 7 <= max_y
+        && bz_i >= 2 && bz_i + 7 <= max_z;
 
     let base = slot << 9u;
     let loc0 = (local_id.z << 6u) | (local_id.y << 3u) | local_id.x;
-    let y0 = i32(by * 8u + local_id.y);
     let i0 = base | loc0;
-    if (xz_in && y0 < box_y) {
+    let loc1 = loc0 + 32u;
+    let i1 = i0 + 32u;
+
+    if (interior) {
         let m0 = brick_mass.cells[i0];
+        let m1 = brick_mass.cells[i1];
         if (m0 > 0) {
-            brick_vel_f16.cells[i0] = processCell(i0, m0, x, y0, z, sdf_flags, nd);
+            brick_vel_f16.cells[i0] = clampAndPack(processCellCore(i0, m0, grav), m0);
             brick_vel.bricks[slot].vx[loc0] = 0;
             brick_vel.bricks[slot].vy[loc0] = 0;
             brick_vel.bricks[slot].vz[loc0] = 0;
+            brick_mass.cells[i0] = 0;
+        } else {
+            brick_vel_f16.cells[i0] = vec2<u32>(0u);
+        }
+        if (m1 > 0) {
+            brick_vel_f16.cells[i1] = clampAndPack(processCellCore(i1, m1, grav), m1);
+            brick_vel.bricks[slot].vx[loc1] = 0;
+            brick_vel.bricks[slot].vy[loc1] = 0;
+            brick_vel.bricks[slot].vz[loc1] = 0;
+            brick_mass.cells[i1] = 0;
+        } else {
+            brick_vel_f16.cells[i1] = vec2<u32>(0u);
+        }
+        return;
+    }
+
+    let z = bz_i + i32(local_id.x);
+    let x = bx_i + i32(local_id.z);
+    let xz_in = x < box_x && z < box_z;
+
+    let y0 = by_i + i32(local_id.y);
+    if (xz_in && y0 < box_y) {
+        let m0 = brick_mass.cells[i0];
+        if (m0 > 0) {
+            brick_vel_f16.cells[i0] = processCell(i0, m0, x, y0, z, sdf_flags, nd, ts, grav);
+            brick_vel.bricks[slot].vx[loc0] = 0;
+            brick_vel.bricks[slot].vy[loc0] = 0;
+            brick_vel.bricks[slot].vz[loc0] = 0;
+            brick_mass.cells[i0] = 0;
         } else {
             brick_vel_f16.cells[i0] = vec2<u32>(0u);
         }
     }
     let y1 = y0 + 4;
-    let i1 = i0 + 32u;
     if (xz_in && y1 < box_y) {
         let m1 = brick_mass.cells[i1];
         if (m1 > 0) {
-            brick_vel_f16.cells[i1] = processCell(i1, m1, x, y1, z, sdf_flags, nd);
-            let loc1 = loc0 + 32u;
+            brick_vel_f16.cells[i1] = processCell(i1, m1, x, y1, z, sdf_flags, nd, ts, grav);
             brick_vel.bricks[slot].vx[loc1] = 0;
             brick_vel.bricks[slot].vy[loc1] = 0;
             brick_vel.bricks[slot].vz[loc1] = 0;
+            brick_mass.cells[i1] = 0;
         } else {
             brick_vel_f16.cells[i1] = vec2<u32>(0u);
         }

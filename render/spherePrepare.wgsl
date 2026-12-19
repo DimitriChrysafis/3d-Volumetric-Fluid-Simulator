@@ -10,15 +10,13 @@ override box_y: i32 = 246;
 override box_z: i32 = 318;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
-override submerge_thr: i32 = 943718;
-override submerge_center_thr: i32 = 1468006;
+override submerge_thr: u32 = 0x3B33u;
+override submerge_center_thr: u32 = 0x3D9Au;
 override is_fluid: bool = false;
 
-struct BrickMass {
-    map: array<i32, 35964>,
-    bricks: array<u32, 24576>,
-    hdr: array<u32, 4>,
-    cells: array<i32>,
+struct BrickVelF16 {
+    map: array<u32, 35964>,
+    cells: array<vec2<u32>>,
 }
 
 struct RenderUniforms {
@@ -87,7 +85,9 @@ const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(7) var<storage, read_write> rects: array<u32>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
 @group(0) @binding(9) var<uniform> cam_water: vec4f;
-@group(0) @binding(10) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(10) var<storage, read> brick_vel_f16: BrickVelF16;
+@group(0) @binding(11) var<storage, read_write> vis_bits: array<atomic<u32>>;
+@group(0) @binding(12) var<storage, read_write> bucket_args: array<atomic<u32>>;
 
 /*PACKED_UNPACK_FNS*/
 fn unpackQ(p: vec2<u32>) -> vec3<u32> {
@@ -109,12 +109,12 @@ fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
 }
 
-fn load_mass(gx: i32, gy: i32, gz: i32) -> i32 {
+fn load_mass(gx: i32, gy: i32, gz: i32) -> u32 {
     let bi = ((u32(gx) >> 3u) * blocks_y + (u32(gy) >> 3u)) * blocks_z + (u32(gz) >> 3u);
-    let s1 = brick_mass.map[bi];
-    if (s1 <= 0) { return 0; }
-    let ci = ((u32(s1) - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
-    return brick_mass.cells[ci];
+    let s1 = brick_vel_f16.map[bi];
+    if (s1 == 0u) { return 0u; }
+    let ci = ((s1 - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
+    return brick_vel_f16.cells[ci].y >> 16u;
 }
 
 fn is_submerged_interior(pos_sim: vec3f) -> bool {
@@ -163,8 +163,10 @@ fn value_to_color(value: f32) -> vec3<f32> {
 }
 
 /*WG_DECLS*/
-var<workgroup> wg_count: atomic<u32>;
 var<workgroup> wg_base: u32;
+var<workgroup> wg_vis: array<atomic<u32>, 9>;
+var<workgroup> wg_warp_cnt: array<atomic<u32>, 8>;
+var<workgroup> wg_warp_base: array<u32, 8>;
 /*END_WG_DECLS*/
 
 @compute @workgroup_size(256)
@@ -200,19 +202,28 @@ fn prepare(
     let gen_base = hiz_params.gen_base;
 
     var is_visible = false;
+    var vis_pid = 0u;
+    var vis_base_pid = 0u;
+    var vis_end_pid = 0u;
     /*PACKED_PREP_VARS*/
     var emit_pid = 0u;
     var speed9 = 0u;
     /*END_PACKED_PREP_VARS*/
     var emit_packed = 0u;
     var rect = select(0xFF00FF00u, 0x00FC0FC0u, is_fluid);
+    var bucket = 0u;
 
     if (chunk_lin < n_chunks) {
-        let span = surviving[1u + select(chunk_lin, n_chunks - 1u - chunk_lin, rev)];
-        let cnt = span.y - span.x;
-        let pid = select(span.x + lid, span.y - 1u - lid, rev);
+        let raw_span = surviving[1u + chunk_lin];
+        bucket = raw_span.y >> 27u;
+        let span_y = raw_span.y & 0x07FFFFFFu;
+        let cnt = span_y - raw_span.x;
+        let pid = raw_span.x + lid;
+        vis_base_pid = raw_span.x;
+        vis_end_pid = span_y;
         if (lid < cnt && pid < cull_params.particle_count) {
             is_visible = true;
+            vis_pid = pid;
             /*PACKED_PREP_LOAD*/
             emit_pid = pid;
             let raw = particles[pid];
@@ -258,111 +269,184 @@ fn prepare(
                         let cx1 = u32(px1) >> 2u;
                         let cy0 = u32(py0) >> 2u;
                         let cy1 = u32(py1) >> 2u;
+                        let sx0 = cx0 >> 2u;
+                        let sx1 = cx1 >> 2u;
+                        let sy0 = cy0 >> 2u;
+                        let sy1 = cy1 >> 2u;
 
-                        var coarse_occluded = true;
                         var higher_occluded = false;
-
-                        // Tier 3 (mega 64px) + Tier 2 (super 16px) for close-up wide spheres
-                        if ((cx1 - cx0) >= 4u || (cy1 - cy0) >= 4u) {
-                            let sx0 = cx0 >> 2u;
-                            let sx1 = cx1 >> 2u;
-                            let sy0 = cy0 >> 2u;
-                            let sy1 = cy1 >> 2u;
-                            if ((sx1 - sx0) >= 2u || (sy1 - sy0) >= 2u) {
-                                let mx0 = sx0 >> 2u;
-                                let mx1 = sx1 >> 2u;
-                                let my0 = sy0 >> 2u;
-                                let my1 = sy1 >> 2u;
-                                let m_off = hiz_params.off_mega;
-                                let mw = hiz_params.mega_w;
-                                higher_occluded = true;
-                                for (var my = my0; my <= my1; my++) {
-                                    let mrow = m_off + my * mw;
-                                    for (var mx = mx0; mx <= mx1; mx++) {
-                                        if (hiz[mrow + mx] <= front_key) {
-                                            higher_occluded = false;
-                                            break;
-                                        }
+                        if ((sx1 - sx0) >= 2u || (sy1 - sy0) >= 2u) {
+                            let mx0 = sx0 >> 2u;
+                            let mx1 = sx1 >> 2u;
+                            let my0 = sy0 >> 2u;
+                            let my1 = sy1 >> 2u;
+                            let m_off = hiz_params.off_mega;
+                            let mw = hiz_params.mega_w;
+                            higher_occluded = true;
+                            for (var my = my0; my <= my1; my++) {
+                                let mrow = m_off + my * mw;
+                                for (var mx = mx0; mx <= mx1; mx++) {
+                                    if (hiz[mrow + mx] <= front_key) {
+                                        higher_occluded = false;
+                                        break;
                                     }
-                                    if (!higher_occluded) { break; }
                                 }
-                            }
-                            if (!higher_occluded && (sx1 - sx0) <= 8u && (sy1 - sy0) <= 8u) {
-                                let s_off = hiz_params.off_super;
-                                let sw = hiz_params.super_w;
-                                higher_occluded = true;
-                                for (var sy = sy0; sy <= sy1; sy++) {
-                                    let srow = s_off + sy * sw;
-                                    for (var sx = sx0; sx <= sx1; sx++) {
-                                        if (hiz[srow + sx] <= front_key) {
-                                            higher_occluded = false;
-                                            break;
-                                        }
-                                    }
-                                    if (!higher_occluded) { break; }
-                                }
+                                if (!higher_occluded) { break; }
                             }
                         }
 
-                        if (!higher_occluded) {
-                            if ((cx1 - cx0) > 8u || (cy1 - cy0) > 8u) {
-                                coarse_occluded = false;
+                        if (!higher_occluded && (sx1 - sx0) <= 1u && (sy1 - sy0) <= 1u) {
+                            let s_off = hiz_params.off_super;
+                            let sw = hiz_params.super_w;
+                            let srow0 = s_off + sy0 * sw;
+                            if (sx0 == sx1 && sy0 == sy1) {
+                                higher_occluded = hiz[srow0 + sx0] > front_key;
                             } else {
-                                let c_off = hiz_params.off_coarse;
-                                let cw = hiz_params.coarse_w;
+                                let srow1 = srow0 + select(0u, sw, sy1 != sy0);
+                                let sd00 = hiz[srow0 + sx0] <= front_key;
+                                let sd10 = (sx1 != sx0) && hiz[srow0 + sx1] <= front_key;
+                                let sd01 = (sy1 != sy0) && hiz[srow1 + sx0] <= front_key;
+                                let sd11 = (sx1 != sx0 && sy1 != sy0) && hiz[srow1 + sx1] <= front_key;
+                                higher_occluded = !(sd00 || sd10 || sd01 || sd11);
+                            }
+                        } else if (!higher_occluded && (sx1 - sx0) <= 8u && (sy1 - sy0) <= 8u) {
+                            let s_off = hiz_params.off_super;
+                            let sw = hiz_params.super_w;
+                            higher_occluded = true;
+                            for (var sy = sy0; sy <= sy1; sy++) {
+                                let srow = s_off + sy * sw;
+                                for (var sx = sx0; sx <= sx1; sx++) {
+                                    if (hiz[srow + sx] <= front_key) {
+                                        higher_occluded = false;
+                                        break;
+                                    }
+                                }
+                                if (!higher_occluded) { break; }
+                            }
+                        }
+
+                        var coarse_occluded = higher_occluded;
+                        if (!higher_occluded) {
+                            let dx_c = cx1 - cx0;
+                            let dy_c = cy1 - cy0;
+                            let c_off = hiz_params.off_coarse;
+                            let cw = hiz_params.coarse_w;
+                            if (dx_c == 0u && dy_c == 0u) {
+                                coarse_occluded = hiz[c_off + cy0 * cw + cx0] > front_key;
+                            } else if (dx_c <= 1u && dy_c <= 1u) {
+                                let crow0 = c_off + cy0 * cw;
+                                let crow1 = crow0 + select(0u, cw, dy_c != 0u);
+                                let o00 = hiz[crow0 + cx0] <= front_key;
+                                let o10 = (dx_c != 0u) && hiz[crow0 + cx1] <= front_key;
+                                let o01 = (dy_c != 0u) && hiz[crow1 + cx0] <= front_key;
+                                let o11 = (dx_c != 0u && dy_c != 0u) && hiz[crow1 + cx1] <= front_key;
+                                if (!(o00 || o10 || o01 || o11)) {
+                                    coarse_occluded = true;
+                                } else {
+                                    let ocx0 = select(cx1, cx0, o00 || o01);
+                                    let ocx1 = select(cx0, cx1, o10 || o11);
+                                    let ocy0 = select(cy1, cy0, o00 || o10);
+                                    let ocy1 = select(cy0, cy1, o01 || o11);
+                                    px0 = max(px0, i32(ocx0 << 2u));
+                                    px1 = min(px1, i32((ocx1 << 2u) + 3u));
+                                    py0 = max(py0, i32(ocy0 << 2u));
+                                    py1 = min(py1, i32((ocy1 << 2u) + 3u));
+                                }
+                            } else if (dx_c <= 8u && dy_c <= 8u) {
+                                var ocx0 = cw;
+                                var ocx1 = 0u;
+                                var ocy0 = hiz_params.coarse_h;
+                                var ocy1 = 0u;
+                                var any_open = false;
                                 for (var cy_i = cy0; cy_i <= cy1; cy_i++) {
                                     let crow = c_off + cy_i * cw;
                                     for (var cx_i = cx0; cx_i <= cx1; cx_i++) {
                                         if (hiz[crow + cx_i] <= front_key) {
-                                            coarse_occluded = false;
-                                            break;
+                                            any_open = true;
+                                            ocx0 = min(ocx0, cx_i);
+                                            ocx1 = max(ocx1, cx_i);
+                                            ocy0 = min(ocy0, cy_i);
+                                            ocy1 = cy_i;
+                                            cx_i = ocx1;
                                         }
                                     }
-                                    if (!coarse_occluded) { break; }
+                                }
+                                if (!any_open) {
+                                    coarse_occluded = true;
+                                } else {
+                                    px0 = max(px0, i32(ocx0 << 2u));
+                                    px1 = min(px1, i32((ocx1 << 2u) + 3u));
+                                    py0 = max(py0, i32(ocy0 << 2u));
+                                    py1 = min(py1, i32((ocy1 << 2u) + 3u));
                                 }
                             }
                         }
 
-                        if (coarse_occluded) {
+                        if (coarse_occluded || px0 > px1 || py0 > py1) {
                             is_visible = false;
                         } else if ((px1 - px0) <= 24 && (py1 - py0) <= 24) {
+                            let inv_rx = 1.0 / max(rx_px, 1e-4);
+                            let inv_ry = 1.0 / max(ry_px, 1e-4);
                             var fmin2_open = true;
                             if ((px1 - px0) > 2 || (py1 - py0) > 2) {
-                                // fmin2 open-block bbox with interior fx2 skip
-                                var bx2_0 = i32(hiz_params.w);
-                                var bx2_1 = -1;
-                                var by2_0 = i32(hiz_params.h);
-                                var by2_1 = -1;
                                 let f2_off = hiz_params.off_fmin2;
                                 let f2w = hiz_params.fmin2_w;
-                                for (var fy2 = py0 >> 1u; fy2 <= (py1 >> 1u); fy2++) {
-                                    let brow = f2_off + u32(fy2) * f2w;
-                                    for (var fx2 = px0 >> 1u; fx2 <= (px1 >> 1u); fx2++) {
-                                        if (hiz[brow + u32(fx2)] <= front_key) {
-                                            bx2_0 = min(bx2_0, fx2);
-                                            bx2_1 = max(bx2_1, fx2);
-                                            by2_0 = min(by2_0, fy2);
-                                            by2_1 = fy2;
-                                            fx2 = bx2_1;
+                                let f2x0 = px0 >> 1u;
+                                let f2x1 = px1 >> 1u;
+                                let f2y0 = py0 >> 1u;
+                                let f2y1 = py1 >> 1u;
+                                if ((f2x1 - f2x0) <= 1 && (f2y1 - f2y0) <= 1) {
+                                    let br0 = f2_off + u32(f2y0) * f2w;
+                                    let br1 = br0 + select(0u, f2w, f2y1 != f2y0);
+                                    let m00 = hiz[br0 + u32(f2x0)] <= front_key;
+                                    let m10 = (f2x1 != f2x0) && hiz[br0 + u32(f2x1)] <= front_key;
+                                    let m01 = (f2y1 != f2y0) && hiz[br1 + u32(f2x0)] <= front_key;
+                                    let m11 = (f2x1 != f2x0 && f2y1 != f2y0) && hiz[br1 + u32(f2x1)] <= front_key;
+                                    if (!(m00 || m10 || m01 || m11)) {
+                                        fmin2_open = false;
+                                    } else {
+                                        px0 = max(px0, select(f2x1, f2x0, m00 || m01) << 1u);
+                                        px1 = min(px1, (select(f2x0, f2x1, m10 || m11) << 1u) + 1);
+                                        py0 = max(py0, select(f2y1, f2y0, m00 || m10) << 1u);
+                                        py1 = min(py1, (select(f2y0, f2y1, m01 || m11) << 1u) + 1);
+                                    }
+                                } else {
+                                    var bx2_0 = i32(hiz_params.w);
+                                    var bx2_1 = -1;
+                                    var by2_0 = i32(hiz_params.h);
+                                    var by2_1 = -1;
+                                    for (var fy2 = f2y0; fy2 <= f2y1; fy2++) {
+                                        let dy_f2 = max(0.0, abs(f32(fy2 << 1u) + 1.0 - cy) - 0.52) * inv_ry;
+                                        let dy2 = dy_f2 * dy_f2;
+                                        if (dy2 >= 1.0) { continue; }
+                                        let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + 0.025;
+                                        let rx2_0 = max(f2x0, i32(ceil((cx - x_span - 1.5) * 0.5)));
+                                        let rx2_1 = min(f2x1, i32(floor((cx + x_span - 0.5) * 0.5)));
+                                        let brow = f2_off + u32(fy2) * f2w;
+                                        for (var fx2 = rx2_0; fx2 <= rx2_1; fx2++) {
+                                            if (hiz[brow + u32(fx2)] <= front_key) {
+                                                bx2_0 = min(bx2_0, fx2);
+                                                bx2_1 = max(bx2_1, fx2);
+                                                by2_0 = min(by2_0, fy2);
+                                                by2_1 = fy2;
+                                                fx2 = bx2_1;
+                                            }
                                         }
                                     }
-                                }
-                                if (bx2_1 < 0) {
-                                    fmin2_open = false;
-                                } else {
-                                    px0 = max(px0, bx2_0 << 1u);
-                                    px1 = min(px1, (bx2_1 << 1u) + 1);
-                                    py0 = max(py0, by2_0 << 1u);
-                                    py1 = min(py1, (by2_1 << 1u) + 1);
+                                    if (bx2_1 < 0) {
+                                        fmin2_open = false;
+                                    } else {
+                                        px0 = max(px0, bx2_0 << 1u);
+                                        px1 = min(px1, (bx2_1 << 1u) + 1);
+                                        py0 = max(py0, by2_0 << 1u);
+                                        py1 = min(py1, (by2_1 << 1u) + 1);
+                                    }
                                 }
                             }
 
-                            if (!fmin2_open) {
+                            if (!fmin2_open || px0 > px1 || py0 > py1) {
                                 is_visible = false;
                             } else {
-                                // Pixel-center exact sqrt-free fine scan over open fmin2 bbox with tight 1x1 open rect
-                                let inv_rx = 1.0 / max(rx_px, 1e-4);
-                                let inv_ry = 1.0 / max(ry_px, 1e-4);
                                 let pw = hiz_params.pad_w;
                                 var ox0 = i32(hiz_params.w);
                                 var ox1 = -1;
@@ -372,7 +456,7 @@ fn prepare(
                                     let dy_near = max(0.0, abs(f32(py) + 0.5 - cy) - 0.02) * inv_ry;
                                     let dy2 = dy_near * dy_near;
                                     if (dy2 >= 1.0) { continue; }
-                                    let x_span = sqrt(1.0 - dy2) * rx_px + 0.025;
+                                    let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + 0.025;
                                     let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
                                     let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
                                     let row = u32(py) * pw;
@@ -420,16 +504,30 @@ fn prepare(
     }
 
     /*COMPACT_BODY*/
+    let warp_id = lid >> 5u;
+    let vis_w0 = vis_base_pid >> 5u;
     var local_slot = 0u;
     if (is_visible) {
-        local_slot = atomicAdd(&wg_count, 1u);
+        atomicOr(&wg_vis[(vis_pid >> 5u) - vis_w0], 1u << (vis_pid & 31u));
+        local_slot = atomicAdd(&wg_warp_cnt[warp_id], 1u);
     }
     workgroupBarrier();
 
+    if (lid < 9u) {
+        let m = atomicLoad(&wg_vis[lid]);
+        if (m != 0u) {
+            atomicOr(&vis_bits[vis_w0 + lid], m);
+        }
+    }
     if (lid == 0u) {
-        let n = atomicLoad(&wg_count);
+        var n = 0u;
+        for (var w = 0u; w < 8u; w++) {
+            wg_warp_base[w] = n;
+            n += atomicLoad(&wg_warp_cnt[w]);
+        }
         if (n > 0u) {
-            wg_base = atomicAdd(&draw_args[1], n);
+            wg_base = atomicAdd(&bucket_args[bucket * 4u + 1u], n) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
+            atomicAdd(&draw_args[1], n);
         }
     }
     workgroupBarrier();
@@ -445,7 +543,7 @@ fn prepare(
             emit_packed = pack4x8unorm(vec4f(color, speed * 0.35));
         }
         /*END_PACKED_PREP_PACK*/
-        let slot = wg_base + local_slot;
+        let slot = wg_base + wg_warp_base[warp_id] + local_slot;
         /*PACKED_PREP_EMIT*/
         visible[slot] = VisibleInstance(emit_pid, emit_packed);
         /*END_PACKED_PREP_EMIT*/

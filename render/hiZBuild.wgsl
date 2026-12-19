@@ -12,7 +12,7 @@ override box_y: i32 = 246;
 override box_z: i32 = 318;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
-override inv_rest_mass_fp: f32 = 2.384185791015625e-7;
+override inv_rest_mass_fp: f32 = 0.25;
 override thick_stride_shift: u32 = 1u;
 
 struct RenderUniforms {
@@ -91,14 +91,12 @@ fn bake_static_cover(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // --- 2. 1-Thread Camera Water Submergence Probe from Live MLS-MPM brick_mass ---
-struct BrickMass {
-    map: array<i32, 35964>,
-    bricks: array<u32, 24576>,
-    hdr: array<u32, 4>,
-    cells: array<i32>,
+struct BrickVelF16 {
+    map: array<u32, 35964>,
+    cells: array<vec2<u32>>,
 }
 
-@group(0) @binding(10) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(10) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(11) var<storage, read_write> cam_water_out: array<vec4f>;
 
 fn fetch_mass_norm(ix: i32, iy: i32, iz: i32) -> f32 {
@@ -106,10 +104,10 @@ fn fetch_mass_norm(ix: i32, iy: i32, iz: i32) -> f32 {
         return 0.0;
     }
     let bi = ((u32(ix) >> 3u) * blocks_y + (u32(iy) >> 3u)) * blocks_z + (u32(iz) >> 3u);
-    let s1 = brick_mass.map[bi];
-    if (s1 <= 0) { return 0.0; }
-    let ci = ((u32(s1) - 1u) << 9u) | ((u32(ix) & 7u) << 6u) | ((u32(iy) & 7u) << 3u) | (u32(iz) & 7u);
-    return f32(brick_mass.cells[ci]) * inv_rest_mass_fp;
+    let s1 = brick_vel_f16.map[bi];
+    if (s1 == 0u) { return 0.0; }
+    let ci = ((s1 - 1u) << 9u) | ((u32(ix) & 7u) << 6u) | ((u32(iy) & 7u) << 3u) | (u32(iz) & 7u);
+    return unpack2x16float(brick_vel_f16.cells[ci].y).y * inv_rest_mass_fp;
 }
 
 fn sample_mass_trilin(p: vec3f) -> f32 {
@@ -152,17 +150,19 @@ fn probe_cam_water() {
 @group(0) @binding(2) var<storage, read> static_fmin2: array<u32>;
 @group(0) @binding(3) var<storage, read_write> hiz: array<u32>;
 
+/*HIZ_WG_DECLS*/
 var<workgroup> wg_c: array<u32, 256>;
+var<workgroup> wg_s4: array<u32, 64>;
+/*END_HIZ_WG_DECLS*/
 var<workgroup> wg_s: array<u32, 16>;
+var<workgroup> wg_s_out: array<u32, 16>;
+var<workgroup> wg_mega: u32;
 
-@compute @workgroup_size(16, 16)
+@compute @workgroup_size(256)
 fn build_coarse(
-    @builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
     @builtin(workgroup_id) wg_id: vec3<u32>,
 ) {
-    let cx = id.x;
-    let cy = id.y;
     let pw = hiz_params.pad_w;
     let cw = hiz_params.coarse_w;
     let sw = hiz_params.super_w;
@@ -170,7 +170,27 @@ fn build_coarse(
     let f2w = hiz_params.fmin2_w;
     let gb = hiz_params.gen_base;
 
-    // 4x4 fine block: rows fy = cy*4 .. cy*4+3 (stride pw), cols fx = cx*4 .. cx*4+3
+    let midx = wg_id.y * mw + wg_id.x;
+    if (lid == 0u) {
+        wg_mega = max(hiz[hiz_params.off_mega + midx], gb);
+    }
+
+    let si = lid >> 4u;
+    let ci = lid & 15u;
+    let lx = ((si & 3u) << 2u) | (ci & 3u);
+    let ly = ((si >> 2u) << 2u) | (ci >> 2u);
+    let cx = (wg_id.x << 4u) + lx;
+    let cy = (wg_id.y << 4u) + ly;
+    let sidx = (cy >> 2u) * sw + (cx >> 2u);
+    if (ci == 0u) {
+        wg_s[si] = max(hiz[hiz_params.off_super + sidx], gb);
+    }
+    workgroupBarrier();
+
+    let mega_in = wg_mega;
+    let super_in = wg_s[si];
+    let top_push = max(super_in, mega_in);
+
     let r0 = (cy << 2u) * pw + (cx << 2u);
     let r1 = r0 + pw;
     let r2 = r1 + pw;
@@ -183,18 +203,7 @@ fn build_coarse(
     let f11 = max(min(min(hiz[r2 + 2u], hiz[r2 + 3u]), min(hiz[r3 + 2u], hiz[r3 + 3u])), gb | static_fmin2[s2_1 + 1u]);
     let m_fine = min(min(f00, f10), min(f01, f11));
 
-    let cidx = cy * cw + cx;
-
-    let sx = cx >> 2u;
-    let sy = cy >> 2u;
-    let midx = wg_id.y * mw + wg_id.x;
-    let sidx = sy * sw + sx;
-    let mega_in = max(hiz[hiz_params.off_mega + midx], gb);
-    let super_in = max(hiz[hiz_params.off_super + sidx], gb);
-    let top_push = max(super_in, mega_in);
-    storageBarrier();
-
-    let c_off = hiz_params.off_coarse + cidx;
+    let c_off = hiz_params.off_coarse + cy * cw + cx;
     let c_push = max(max(hiz[c_off], gb), top_push);
     let m = max(m_fine, c_push);
     hiz[c_off] = m;
@@ -205,33 +214,32 @@ fn build_coarse(
     hiz[b2 + f2w] = max(f01, c_push);
     hiz[b2 + f2w + 1u] = max(f11, c_push);
 
-    let li = (lid.y << 4u) + lid.x;
-    wg_c[li] = m;
+    /*HIZ_REDUCE_BODY*/
+    wg_c[lid] = m;
     workgroupBarrier();
 
-    // Reduce each 4x4 coarse quadrant inside the 16x16 workgroup -> 4x4 super writes
-    if ((lid.x & 3u) == 0u && (lid.y & 3u) == 0u) {
-        var sm = 0xffffffffu;
-        for (var dy = 0u; dy < 4u; dy++) {
-            let row = ((lid.y + dy) << 4u) + lid.x;
-            let a = min(wg_c[row], wg_c[row + 1u]);
-            let b = min(wg_c[row + 2u], wg_c[row + 3u]);
-            sm = min(sm, min(a, b));
-        }
-        sm = max(sm, top_push);
+    if (ci < 4u) {
+        let b = (si << 4u) + (ci << 2u);
+        wg_s4[(si << 2u) + ci] = min(min(wg_c[b], wg_c[b + 1u]), min(wg_c[b + 2u], wg_c[b + 3u]));
+    }
+    workgroupBarrier();
+
+    if (ci == 0u) {
+        let b = si << 2u;
+        let sm = max(min(min(wg_s4[b], wg_s4[b + 1u]), min(wg_s4[b + 2u], wg_s4[b + 3u])), top_push);
         hiz[hiz_params.off_super + sidx] = sm;
-        wg_s[((lid.y >> 2u) << 2u) + (lid.x >> 2u)] = sm;
+        wg_s_out[si] = sm;
     }
     workgroupBarrier();
 
-    // Reduce 4x4 super cells -> 1 mega cell
-    if (lid.x == 0u && lid.y == 0u) {
-        var mm = 0xffffffffu;
-        for (var i = 0u; i < 16u; i++) {
-            mm = min(mm, wg_s[i]);
-        }
-        hiz[hiz_params.off_mega + midx] = max(mm, mega_in);
+    if (lid == 0u) {
+        let m0 = min(min(wg_s_out[0], wg_s_out[1]), min(wg_s_out[2], wg_s_out[3]));
+        let m1 = min(min(wg_s_out[4], wg_s_out[5]), min(wg_s_out[6], wg_s_out[7]));
+        let m2 = min(min(wg_s_out[8], wg_s_out[9]), min(wg_s_out[10], wg_s_out[11]));
+        let m3 = min(min(wg_s_out[12], wg_s_out[13]), min(wg_s_out[14], wg_s_out[15]));
+        hiz[hiz_params.off_mega + midx] = max(min(min(m0, m1), min(m2, m3)), mega_in);
     }
+    /*END_HIZ_REDUCE_BODY*/
 }
 
 // --- 3b. surviving[0] header + 2D prepare dispatch args (after bin_cull) ---
@@ -248,20 +256,89 @@ fn finalize_survive_args() {
     survive_args[2] = 1u;
 }
 
+@compute @workgroup_size(1)
+fn finalize_cand_args() {
+    let n = survive_count_in[0];
+    let wg = (n + 127u) >> 7u;
+    survive_args[0] = min(wg, 32768u);
+    survive_args[1] = (wg + 32767u) >> 15u;
+    survive_args[2] = 1u;
+}
+
 // --- 3c. Stride-32/64 thickness drawIndirect args (after prepare): strided records, none underwater ---
-@group(0) @binding(15) var<storage, read> draw_args_in: array<u32, 4>;
+override depth_bucket_count: u32 = 16u;
 @group(0) @binding(16) var<uniform> cam_water_u: vec4f;
-@group(0) @binding(17) var<storage, read_write> thick_args: array<u32, 4>;
+@group(0) @binding(17) var<storage, read_write> thick_args: array<u32>;
+@group(0) @binding(18) var<storage, read_write> smooth_tile_indirect: array<u32, 4>;
+@group(0) @binding(19) var<storage, read> bucket_args_in: array<u32>;
 
 @compute @workgroup_size(1)
 fn finalize_thick_args() {
-    let n = draw_args_in[1];
-    thick_args[0] = 4u;
     let min_rho_pix = cam_water_u.x - length(cam_water_u.yzw) * 0.45;
+    let uw = min_rho_pix > 0.42;
     let step_mask = (1u << thick_stride_shift) - 1u;
-    thick_args[1] = select((n + step_mask) >> thick_stride_shift, 0u, min_rho_pix > 0.42);
-    thick_args[2] = 0u;
-    thick_args[3] = 0u;
+    for (var b = 0u; b < depth_bucket_count; b++) {
+        let n_b = bucket_args_in[b * 4u + 1u];
+        let first_b = bucket_args_in[b * 4u + 3u];
+        thick_args[b * 4u + 0u] = 4u;
+        thick_args[b * 4u + 1u] = select((n_b + step_mask) >> thick_stride_shift, 0u, uw);
+        thick_args[b * 4u + 2u] = 0u;
+        thick_args[b * 4u + 3u] = first_b >> thick_stride_shift;
+    }
+    smooth_tile_indirect[0] = 0u;
+}
+
+@group(0) @binding(20) var<storage, read> bs_cnts_in: array<u32>;
+@group(0) @binding(21) var<storage, read_write> bs_surv_out: array<vec2<u32>>;
+@group(0) @binding(22) var<storage, read_write> bs_bucket_args: array<u32>;
+@group(0) @binding(23) var<uniform> bs_cull_params: vec4<u32>;
+
+var<workgroup> wg_bs_chunk_cur: array<atomic<u32>, 16>;
+var<workgroup> wg_bs_collapse: u32;
+
+@compute @workgroup_size(256)
+fn bucket_sort_bins(@builtin(local_invocation_index) lid: u32) {
+    let nb = depth_bucket_count;
+    let n = min(survive_count_in[0], arrayLength(&bs_surv_out) - 1u);
+    if (lid == 0u) {
+        var ptotal = 0u;
+        for (var b = 0u; b < nb; b++) {
+            ptotal += (bs_cnts_in[nb + b] + 7u) & ~7u;
+        }
+        let collapse = select(0u, 1u, n == 0u || ptotal > bs_cull_params.x);
+        wg_bs_collapse = collapse;
+        var coff = 0u;
+        var poff = 0u;
+        for (var b = 0u; b < nb; b++) {
+            let cc = bs_cnts_in[b];
+            let pc = (bs_cnts_in[nb + b] + 7u) & ~7u;
+            atomicStore(&wg_bs_chunk_cur[b], coff);
+            coff += cc;
+            bs_bucket_args[b * 4u + 0u] = 4u;
+            bs_bucket_args[b * 4u + 1u] = 0u;
+            bs_bucket_args[b * 4u + 2u] = 0u;
+            bs_bucket_args[b * 4u + 3u] = select(poff, 0u, collapse != 0u);
+            poff += pc;
+        }
+        bs_surv_out[0] = vec2<u32>(n, 0u);
+        survive_args[0] = min(n, 32768u);
+        survive_args[1] = (n + 32767u) / 32768u;
+        survive_args[2] = 1u;
+    }
+    workgroupBarrier();
+
+    if (n == 0u) { return; }
+    let col = wg_bs_collapse;
+    for (var i = lid; i < n; i += 256u) {
+        let s = surviving_out[1u + i];
+        if (col != 0u) {
+            bs_surv_out[1u + i] = vec2<u32>(s.x, s.y & 0x07FFFFFFu);
+        } else {
+            let b = s.y >> 27u;
+            let dst = atomicAdd(&wg_bs_chunk_cur[b], 1u);
+            bs_surv_out[1u + dst] = s;
+        }
+    }
 }
 
 // --- 4. One-time 512x512 Tileable Foam Noise LUT (matches ssfr foam_streaks) ---

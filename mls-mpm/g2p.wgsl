@@ -37,8 +37,8 @@ override box_y: i32 = 246;
 override box_z: i32 = 318;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
-override b6_y: u32 = 41u;
-override b6_z: u32 = 53u;
+override b6_y: u32 = 11u;
+override b6_z: u32 = 14u;
 override write_speed_sub1: bool = true;
 
 /*POS_DECL*/@group(0) @binding(0) var<storage, read_write> pos_buf: array<vec2<u32>>;/*END_POS_DECL*/
@@ -56,7 +56,19 @@ override write_speed_sub1: bool = true;
 
 /*POS_FNS*/
 alias PosRaw = vec2<u32>;
-fn rawPos(raw: PosRaw) -> vec3f { return unpackPos(raw); }
+struct PosCellD {
+    pos: vec3f,
+    cell: vec3i,
+    d: vec3f,
+}
+fn unpackPosCellD(raw: PosRaw) -> PosCellD {
+    let q = unpackQ(raw);
+    return PosCellD(
+        vec3f(q) * (1.0 / 1024.0),
+        vec3i(q >> vec3<u32>(10u)),
+        vec3f(q & vec3<u32>(1023u)) * (1.0 / 1024.0) - 0.5,
+    );
+}
 fn substepSeed(substep_bit: u32) -> u32 { return posHash(sim_state.frame_seed * 2u + substep_bit); }
 fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed_w: bool, q_seed: u32) -> vec3u {
     let q_new = quantizePos(position, p, q_seed);
@@ -70,13 +82,16 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
 /*END_POS_FNS*/
 
 /*G2P_TILES*/
+/*G2P_TILES8*/
 var<workgroup> s_vx8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
 var<workgroup> s_vy8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
 var<workgroup> s_vz8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
-
+/*END_G2P_TILES8*/
+/*G2P_TILES10*/
 var<workgroup> s_vx10: array</*G2P_T*/f32/*END_G2P_T*/, 1010>;
 var<workgroup> s_vy10: array</*G2P_T*/f32/*END_G2P_T*/, 1010>;
 var<workgroup> s_vz10: array</*G2P_T*/f32/*END_G2P_T*/, 1010>;
+/*END_G2P_TILES10*/
 /*END_G2P_TILES*/
 
 var<workgroup> wg_duck_cnt: atomic<u32>;
@@ -86,7 +101,7 @@ var<workgroup> wg_min_z: atomic<u32>;
 var<workgroup> wg_max_x: atomic<u32>;
 var<workgroup> wg_max_y: atomic<u32>;
 var<workgroup> wg_max_z: atomic<u32>;
-var<workgroup> wg_d_idx: array<u32, 16>;
+var<workgroup> wg_dc: array<vec4f, 64>;
 var<workgroup> wg_sdf_flags: u32;
 
 const DUCK_INV_ELLIPSOID = vec3f(1.1627907, 1.7241379, 0.9259259);
@@ -99,6 +114,7 @@ fn loadBrickVel(gi: u32) -> vec3f {
     let p = brick_vel_f16.cells[gi];
     return vec3f(unpack2x16float(p.x), unpack2x16float(p.y).x);
 }
+/*G2P_HELPERS8*/
 fn storeTile8(si: u32, gi: u32) {
     let v = TileVec(loadBrickVel(gi));
     s_vx8[si] = v.x;
@@ -111,6 +127,8 @@ fn zeroTile8(si: u32) {
     s_vz8[si] = 0.0;
 }
 fn loadTile8(si: u32) -> TileVec { return TileVec(s_vx8[si], s_vy8[si], s_vz8[si]); }
+/*END_G2P_HELPERS8*/
+/*G2P_HELPERS10*/
 fn storeTile10(si: u32, gi: u32) {
     let v = TileVec(loadBrickVel(gi));
     s_vx10[si] = v.x;
@@ -123,6 +141,7 @@ fn zeroTile10(si: u32) {
     s_vz10[si] = 0.0;
 }
 fn loadTile10(si: u32) -> TileVec { return TileVec(s_vx10[si], s_vy10[si], s_vz10[si]); }
+/*END_G2P_HELPERS10*/
 /*END_G2P_HELPERS*/
 
 fn packCMat(col0: vec3f, col1: vec3f, col2: vec3f) -> vec3<u32> {
@@ -175,75 +194,90 @@ struct Row {
     z: TileVec,
 }
 
-fn row8(r: u32, k: TileVec) -> Row {
-    let v0 = loadTile8(r) * k.x;
-    let v1 = loadTile8(r + 1u) * k.y;
-    let v2 = loadTile8(r + 2u) * k.z;
+/*G2P_SUB0*/
+fn row8(r: u32, wz: TileVec) -> Row {
+    let v0 = loadTile8(r) * wz.x;
+    let v1 = loadTile8(r + 1u) * wz.y;
+    let v2 = loadTile8(r + 2u) * wz.z;
     return Row(v0 + v1 + v2, v2 - v0);
 }
+/*END_G2P_SUB0*/
 
-fn row10(r: u32, k: TileVec) -> Row {
-    let v0 = loadTile10(r) * k.x;
-    let v1 = loadTile10(r + 1u) * k.y;
-    let v2 = loadTile10(r + 2u) * k.z;
+/*G2P_SUB1*/
+fn row10(r: u32, wz: TileVec) -> Row {
+    let v0 = loadTile10(r) * wz.x;
+    let v1 = loadTile10(r + 1u) * wz.y;
+    let v2 = loadTile10(r + 2u) * wz.z;
     return Row(v0 + v1 + v2, v2 - v0);
 }
+/*END_G2P_SUB1*/
 
+/*G2P_SUB0*/
 fn gather8(t: u32, w: TileW) -> Gather {
-    let r00 = row8(t,       w.z * (w.x.x * w.y.x));
-    let r01 = row8(t + 8u,  w.z * (w.x.x * w.y.y));
-    let r02 = row8(t + 16u, w.z * (w.x.x * w.y.z));
-    var b2 = r00.z; b2 += r01.z; b2 += r02.z;
-    var b1 = r02.s - r00.s;
-    let vx0 = r00.s + r01.s + r02.s;
+    let r00 = row8(t, w.z);
+    let r01 = row8(t + 8u, w.z);
+    let r02 = row8(t + 16u, w.z);
+    let s00 = r00.s * w.y.x; let s01 = r01.s * w.y.y; let s02 = r02.s * w.y.z;
+    let px0 = (s00 + s01 + s02) * w.x.x;
+    var b1 = (s02 - s00) * w.x.x;
+    var b2 = (r00.z * w.y.x + r01.z * w.y.y + r02.z * w.y.z) * w.x.x;
 
-    let r10 = row8(t + 65u, w.z * (w.x.y * w.y.x));
-    let r11 = row8(t + 73u, w.z * (w.x.y * w.y.y));
-    let r12 = row8(t + 81u, w.z * (w.x.y * w.y.z));
-    b2 += r10.z; b2 += r11.z; b2 += r12.z;
-    b1 += r12.s - r10.s;
-    var v = vx0 + (r10.s + r11.s + r12.s);
+    let r10 = row8(t + 65u, w.z);
+    let r11 = row8(t + 73u, w.z);
+    let r12 = row8(t + 81u, w.z);
+    let s10 = r10.s * w.y.x; let s11 = r11.s * w.y.y; let s12 = r12.s * w.y.z;
+    var v = px0 + (s10 + s11 + s12) * w.x.y;
+    b1 += (s12 - s10) * w.x.y;
+    b2 += (r10.z * w.y.x + r11.z * w.y.y + r12.z * w.y.z) * w.x.y;
 
-    let r20 = row8(t + 130u, w.z * (w.x.z * w.y.x));
-    let r21 = row8(t + 138u, w.z * (w.x.z * w.y.y));
-    let r22 = row8(t + 146u, w.z * (w.x.z * w.y.z));
-    b2 += r20.z; b2 += r21.z; b2 += r22.z;
-    b1 += r22.s - r20.s;
-    let vx2 = r20.s + r21.s + r22.s;
-    v += vx2;
-    return Gather(v, vx2 - vx0, b1, b2);
+    let r20 = row8(t + 130u, w.z);
+    let r21 = row8(t + 138u, w.z);
+    let r22 = row8(t + 146u, w.z);
+    let s20 = r20.s * w.y.x; let s21 = r21.s * w.y.y; let s22 = r22.s * w.y.z;
+    let px2 = (s20 + s21 + s22) * w.x.z;
+    v += px2;
+    b1 += (s22 - s20) * w.x.z;
+    b2 += (r20.z * w.y.x + r21.z * w.y.y + r22.z * w.y.z) * w.x.z;
+    return Gather(v, px2 - px0, b1, b2);
 }
+/*END_G2P_SUB0*/
 
+/*G2P_SUB1*/
 fn gather10(t: u32, w: TileW) -> Gather {
-    let r00 = row10(t,       w.z * (w.x.x * w.y.x));
-    let r01 = row10(t + 10u, w.z * (w.x.x * w.y.y));
-    let r02 = row10(t + 20u, w.z * (w.x.x * w.y.z));
-    var b2 = r00.z; b2 += r01.z; b2 += r02.z;
-    var b1 = r02.s - r00.s;
-    let vx0 = r00.s + r01.s + r02.s;
+    let r00 = row10(t, w.z);
+    let r01 = row10(t + 10u, w.z);
+    let r02 = row10(t + 20u, w.z);
+    let s00 = r00.s * w.y.x; let s01 = r01.s * w.y.y; let s02 = r02.s * w.y.z;
+    let px0 = (s00 + s01 + s02) * w.x.x;
+    var b1 = (s02 - s00) * w.x.x;
+    var b2 = (r00.z * w.y.x + r01.z * w.y.y + r02.z * w.y.z) * w.x.x;
 
-    let r10 = row10(t + 101u, w.z * (w.x.y * w.y.x));
-    let r11 = row10(t + 111u, w.z * (w.x.y * w.y.y));
-    let r12 = row10(t + 121u, w.z * (w.x.y * w.y.z));
-    b2 += r10.z; b2 += r11.z; b2 += r12.z;
-    b1 += r12.s - r10.s;
-    var v = vx0 + (r10.s + r11.s + r12.s);
+    let r10 = row10(t + 101u, w.z);
+    let r11 = row10(t + 111u, w.z);
+    let r12 = row10(t + 121u, w.z);
+    let s10 = r10.s * w.y.x; let s11 = r11.s * w.y.y; let s12 = r12.s * w.y.z;
+    var v = px0 + (s10 + s11 + s12) * w.x.y;
+    b1 += (s12 - s10) * w.x.y;
+    b2 += (r10.z * w.y.x + r11.z * w.y.y + r12.z * w.y.z) * w.x.y;
 
-    let r20 = row10(t + 202u, w.z * (w.x.z * w.y.x));
-    let r21 = row10(t + 212u, w.z * (w.x.z * w.y.y));
-    let r22 = row10(t + 222u, w.z * (w.x.z * w.y.z));
-    b2 += r20.z; b2 += r21.z; b2 += r22.z;
-    b1 += r22.s - r20.s;
-    let vx2 = r20.s + r21.s + r22.s;
-    v += vx2;
-    return Gather(v, vx2 - vx0, b1, b2);
+    let r20 = row10(t + 202u, w.z);
+    let r21 = row10(t + 212u, w.z);
+    let r22 = row10(t + 222u, w.z);
+    let s20 = r20.s * w.y.x; let s21 = r21.s * w.y.y; let s22 = r22.s * w.y.z;
+    let px2 = (s20 + s21 + s22) * w.x.z;
+    v += px2;
+    b1 += (s22 - s20) * w.x.z;
+    b2 += (r20.z * w.y.x + r21.z * w.y.y + r22.z * w.y.z) * w.x.z;
+    return Gather(v, px2 - px0, b1, b2);
 }
+/*END_G2P_SUB1*/
 
 struct G2POut {
     v: vec3f,
     cp: vec3<u32>,
 }
 
+/*G2P_TILE_OUT*/
 fn tileOut(g: Gather, d: vec3f) -> G2POut {
     let td = TileVec(d);
     let c0 = vec3f((g.b0 - td.x * g.v) * 4.0);
@@ -251,6 +285,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
     let c2 = vec3f((g.b2 - td.z * g.v) * 4.0);
     return G2POut(vec3f(g.v), packCMat(c0, c1, c2));
 }
+/*END_G2P_TILE_OUT*/
 
 fn gatherGlobal(pos: vec3f) -> G2POut {
     let cell_idx = floor(pos);
@@ -327,7 +362,6 @@ fn gatherGlobal(pos: vec3f) -> G2POut {
 struct G2PEnv {
     real_box_size: vec3f,
     sim_dt: f32,
-    deck_t: vec3f,
     sdf_damp: f32,
     deck_n: vec3f,
     duck_damp: f32,
@@ -335,14 +369,35 @@ struct G2PEnv {
     nd: u32,
 }
 
-fn computeSub1AabbFlags(bb: vec2<u32>, ox: i32, oy: i32, oz: i32, max_move: f32) -> u32 {
+fn outerBoxFlag(lo: vec3f, hi: vec3f, box_size: vec3f, max_move: f32, sim_dt: f32, flg: u32) -> u32 {
+    if ((flg & 0x5FFu) != 0u) { return 0x800u; }
+    let m = max_move + 0.65 + 4.2 * sim_dt * 3.0 + 0.05;
+    let inside = all(lo >= vec3f(3.0 + m)) && all(hi <= box_size - vec3f(4.0 + m));
+    return select(0x800u, 0u, inside);
+}
+
+fn cacheDuck(slot: u32, dk: Duck) {
+    let base = slot * 4u;
+    let s = dk.scale;
+    let br = s * 1.20 + 0.65;
+    let inv_r = DUCK_INV_ELLIPSOID * (1.0 / s);
+    wg_dc[base] = vec4f(dk.pos, br * br);
+    wg_dc[base + 1u] = vec4f(dk.vel, dk.ang_vel);
+    wg_dc[base + 2u] = vec4f(cos(dk.yaw), sin(dk.yaw), s, inv_r.x);
+    wg_dc[base + 3u] = vec4f(inv_r.y, inv_r.z, 0.0, 0.0);
+}
+
+/*G2P_SUB1*/
+fn computeSub1AabbFlags(bb: vec2<u32>, ox: i32, oy: i32, oz: i32, max_move: f32, box_size: vec3f, sim_dt: f32) -> u32 {
     let bb_lo = vec3i(i32((bb.x >> 20u) & 1023u), i32((bb.x >> 10u) & 1023u), i32(bb.x & 1023u));
     let bb_hi = vec3i(i32((bb.y >> 20u) & 1023u), i32((bb.y >> 10u) & 1023u), i32(bb.y & 1023u));
     let bb_valid = all(bb_lo <= bb_hi);
     let aabb_lo = select(vec3f(f32(ox - 1), f32(oy - 1), f32(oz - 1)), vec3f(bb_lo), bb_valid);
     let aabb_hi = select(vec3f(f32(ox + 7), f32(oy + 7), f32(oz + 7)), vec3f(bb_hi + vec3i(1)), bb_valid);
-    return computeWgSdfFlagsAabb(aabb_lo, aabb_hi, max_move, 0.65);
+    let flg = computeWgSdfFlagsAabb(aabb_lo, aabb_hi, max_move, 0.65);
+    return flg | outerBoxFlag(aabb_lo, aabb_hi, box_size, max_move, sim_dt, flg);
 }
+/*END_G2P_SUB1*/
 
 fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool, is_sub0: bool, q_seed: u32) -> vec3u {
     var velocity = r.v;
@@ -368,14 +423,15 @@ fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G
 
     if (env.nd > 0u) {
         for (var di = 0u; di < env.nd; di++) {
-            let dk = ducks[wg_d_idx[di]];
-            let s = dk.scale;
-            let br = s * 1.20 + 0.65;
-            let rel = position - dk.pos;
-            if (dot(rel, rel) > br * br) { continue; }
-            let cy_d = cos(dk.yaw); let sy_d = sin(dk.yaw);
+            let base = di * 4u;
+            let d0 = wg_dc[base];
+            let rel = position - d0.xyz;
+            if (dot(rel, rel) > d0.w) { continue; }
+            let d2 = wg_dc[base + 2u];
+            let d3 = wg_dc[base + 3u];
+            let cy_d = d2.x; let sy_d = d2.y; let s = d2.z;
             let q = vec3f(rel.x * cy_d - rel.z * sy_d, rel.y + 0.02 * s, rel.x * sy_d + rel.z * cy_d + 0.05 * s);
-            let inv_r = DUCK_INV_ELLIPSOID * (1.0 / s);
+            let inv_r = vec3f(d2.w, d3.x, d3.y);
             let p1 = q * inv_r;
             let k0 = length(p1);
             let g = p1 * inv_r;
@@ -385,7 +441,8 @@ fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G
                 let n_loc = select(vec3f(0.0, 1.0, 0.0), g * (1.0 / k1), k1 > 1e-5);
                 let n = vec3f(n_loc.x * cy_d + n_loc.z * sy_d, n_loc.y, -n_loc.x * sy_d + n_loc.z * cy_d);
                 position += n * min(0.45 - sd, 0.90);
-                let v_hull = clamp(dk.vel + vec3f(dk.ang_vel * rel.z, 0.0, -dk.ang_vel * rel.x), vec3f(-3.6), vec3f(3.6));
+                let d1 = wg_dc[base + 1u];
+                let v_hull = clamp(d1.xyz + vec3f(d1.w * rel.z, 0.0, -d1.w * rel.x), vec3f(-3.6), vec3f(3.6));
                 let v_rel = velocity - v_hull;
                 let vn = dot(v_rel, n);
                 if (vn < 0.0) { velocity = (v_rel - 1.15 * vn * n) * env.duck_damp + v_hull; }
@@ -395,7 +452,7 @@ fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G
         if (spd2_post > 17.64) { velocity *= 4.2 * inverseSqrt(spd2_post); }
     }
 
-    if (flags != 0u) {
+    if ((flags & 0x7FFu) != 0u) {
         var ql = toFlumeLocal(position);
         if ((flags & 0x5FFu) != 0u) {
             let hit = evalSceneSdfHit(position, ql, flags, 0.65);
@@ -423,14 +480,17 @@ fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G
         }
     }
 
-    position = clamp(position, vec3f(2.0), env.real_box_size - 2.5);
-    let x_n = position + velocity * (env.sim_dt * 3.0);
-    velocity += env.wall_k * (clamp(x_n, vec3f(3.0), env.real_box_size - 4.0) - x_n);
+    if ((flags & 0x800u) != 0u) {
+        position = clamp(position, vec3f(2.0), env.real_box_size - 2.5);
+        let x_n = position + velocity * (env.sim_dt * 3.0);
+        velocity += env.wall_k * (clamp(x_n, vec3f(3.0), env.real_box_size - 4.0) - x_n);
+    }
 
     vel_cmat_buf[p] = packVelWithC(velocity, r.cp);
     return storeParticlePos(p, raw, position, velocity, speed_w, q_seed);
 }
 
+/*G2P_SUB0*/
 @compute @workgroup_size(128)
 fn g2p_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -513,33 +573,33 @@ fn g2p_sub0(
                 if (dot(diff, diff) < rad * rad) {
                     let slot = atomicAdd(&wg_duck_cnt, 1u);
                     if (slot < 16u) {
-                        wg_d_idx[slot] = j;
+                        cacheDuck(slot, dk);
                     }
                 }
             }
         }
     }
     let sim_dt = sim_state.sim_dt;
-    let aabb_lo = vec3f(f32(ox), f32(oy), f32(oz));
-    if (lid == 0u) {
-        wg_sdf_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), 4.2 * sim_dt, 0.65);
-    }
-    workgroupBarrier();
-
-    let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
-    var wg_flags = wg_sdf_flags;
-    if (nd > 0u) {
-        wg_flags = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), 4.2 * sim_dt + 0.90 * f32(nd), 0.65);
-    }
     let real_box_size = sim_state.real_box_size;
-    let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
+    let aabb_lo = vec3f(f32(ox), f32(oy), f32(oz));
+    workgroupBarrier();
+    if (lid == 0u) {
+        let nd0 = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
+        let max_move = 4.2 * sim_dt + 0.90 * f32(nd0);
+        let sfl = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), max_move, 0.65);
+        let flg = sfl | outerBoxFlag(aabb_lo, aabb_lo + vec3f(6.0), real_box_size, max_move, sim_dt, sfl);
+        wg_sdf_flags = (nd0 << 13u) | flg;
+    }
+    let sdf_meta = workgroupUniformLoad(&wg_sdf_flags);
+    let nd = sdf_meta >> 13u;
+    let wg_flags = sdf_meta & 0x1FFFu;
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
 
     let ts = blocks.time_scale;
     let sdf_damp = 1.0 - 0.02 * ts;
     let duck_damp = 1.0 - 0.03 * ts;
     let wall_k = 0.3 * ts;
-    let env = G2PEnv(real_box_size, sim_dt, deck_t, sdf_damp, deck_n, duck_damp, wall_k, nd);
+    let env = G2PEnv(real_box_size, sim_dt, sdf_damp, deck_n, duck_damp, wall_k, nd);
 
     let o = vec3i(ox, oy, oz);
     var lmin = vec3u(1023u);
@@ -548,18 +608,13 @@ fn g2p_sub0(
     let write_speed = sim_state.scene_id != 0u;
     let q_seed = substepSeed(0u);
     if (start + lid < end) {
-        var raw = pos_buf[start + lid];
         for (var p = start + lid; p < end; p += 128u) {
-            var raw_next = PosRaw();
-            if (p + 128u < end) { raw_next = pos_buf[p + 128u]; }
-            let pos = rawPos(raw);
-            let cell = floor(pos);
-            let l = vec3u(vec3i(cell) - o);
-            let d = pos - (cell + 0.5);
-            let r = tileOut(gather8(l.x * 65u + l.y * 8u + l.z, tileWeights(d)), d);
-            let c = g2pFinish(p, raw, pos, r, wg_flags, env, write_speed, true, q_seed);
+            let raw = pos_buf[p];
+            let pcd = unpackPosCellD(raw);
+            let l = vec3u(pcd.cell - o);
+            let r = tileOut(gather8(l.x * 65u + l.y * 8u + l.z, tileWeights(pcd.d)), pcd.d);
+            let c = g2pFinish(p, raw, pcd.pos, r, wg_flags, env, write_speed, true, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            raw = raw_next;
         }
     }
 
@@ -592,6 +647,8 @@ fn g2p_sub0(
         }
     }
 }
+/*END_G2P_SUB0*/
+/*G2P_SUB1*/
 @compute @workgroup_size(128)
 fn g2p_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -696,32 +753,30 @@ fn g2p_sub1(
                 if (dot(diff, diff) < rad * rad) {
                     let slot = atomicAdd(&wg_duck_cnt, 1u);
                     if (slot < 16u) {
-                        wg_d_idx[slot] = j;
+                        cacheDuck(slot, dk);
                     }
                 }
             }
         }
     }
     let sim_dt = sim_state.sim_dt;
-    if (lid == 0u) {
-        wg_sdf_flags = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt);
-    }
-    workgroupBarrier();
-
-    let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
-    var wg_flags = wg_sdf_flags;
-    if (nd > 0u) {
-        wg_flags = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd));
-    }
     let real_box_size = sim_state.real_box_size;
-    let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
+    workgroupBarrier();
+    if (lid == 0u) {
+        let nd0 = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
+        let flg = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd0), real_box_size, sim_dt);
+        wg_sdf_flags = (nd0 << 13u) | flg;
+    }
+    let sdf_meta = workgroupUniformLoad(&wg_sdf_flags);
+    let nd = sdf_meta >> 13u;
+    let wg_flags = sdf_meta & 0x1FFFu;
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
 
     let ts = blocks.time_scale;
     let sdf_damp = 1.0 - 0.02 * ts;
     let duck_damp = 1.0 - 0.03 * ts;
     let wall_k = 0.3 * ts;
-    let env = G2PEnv(real_box_size, sim_dt, deck_t, sdf_damp, deck_n, duck_damp, wall_k, nd);
+    let env = G2PEnv(real_box_size, sim_dt, sdf_damp, deck_n, duck_damp, wall_k, nd);
 
     let o = vec3i(ox, oy, oz);
     var lmin = vec3u(1023u);
@@ -729,23 +784,18 @@ fn g2p_sub1(
 
     let q_seed = substepSeed(select(0u, 1u, write_speed_sub1));
     if (start + lid < end) {
-        var raw = pos_buf[start + lid];
         for (var p = start + lid; p < end; p += 128u) {
-            var raw_next = PosRaw();
-            if (p + 128u < end) { raw_next = pos_buf[p + 128u]; }
-            let pos = rawPos(raw);
-            let cell = floor(pos);
-            let l = vec3u(vec3i(cell) - o + 1);
+            let raw = pos_buf[p];
+            let pcd = unpackPosCellD(raw);
+            let l = vec3u(pcd.cell - o + 1);
             var r: G2POut;
             if (all(l < vec3u(8u))) {
-                let d = pos - (cell + 0.5);
-                r = tileOut(gather10(l.x * 101u + l.y * 10u + l.z, tileWeights(d)), d);
+                r = tileOut(gather10(l.x * 101u + l.y * 10u + l.z, tileWeights(pcd.d)), pcd.d);
             } else {
-                r = gatherGlobal(pos);
+                r = gatherGlobal(pcd.pos);
             }
-            let c = g2pFinish(p, raw, pos, r, wg_flags, env, write_speed_sub1, false, q_seed);
+            let c = g2pFinish(p, raw, pcd.pos, r, wg_flags, env, write_speed_sub1, false, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            raw = raw_next;
         }
     }
 
@@ -778,6 +828,7 @@ fn g2p_sub1(
         }
     }
 }
+/*END_G2P_SUB1*/
 
 /*G2P_HIST*/
 struct RecycleBins {
@@ -788,39 +839,17 @@ struct RecycleBins {
     bins: array<u32>,
 }
 
+fn b6Id(bx: u32, by: u32, bz: u32) -> u32 {
+    let sid = ((bx >> 2u) * b6_y + (by >> 2u)) * b6_z + (bz >> 2u);
+    let lo = ((bx & 1u) << 2u) | ((by & 1u) << 1u) | (bz & 1u);
+    let hi = ((bx & 2u) << 4u) | ((by & 2u) << 3u) | ((bz & 2u) << 2u);
+    return (sid << 6u) | hi | lo;
+}
+
 @group(0) @binding(8) var<storage, read_write> b6_counts: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read_write> recycle_bins: RecycleBins;
 
-var<workgroup> wg_hist_iters: u32;
-
-fn histPeel(my_bin: u32, in_range: bool, is_first: bool) {
-    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
-    let m0 = in_range && (my_bin == b0);
-    let cnt0 = subgroupAdd(select(0u, 1u, m0));
-    if (is_first && b0 != 0xFFFFFFFFu) {
-        atomicAdd(&b6_counts[b0], cnt0);
-    }
-
-    let rem1 = in_range && !m0;
-    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
-    let m1 = rem1 && (my_bin == b1);
-    let cnt1 = subgroupAdd(select(0u, 1u, m1));
-    if (is_first && b1 != 0xFFFFFFFFu) {
-        atomicAdd(&b6_counts[b1], cnt1);
-    }
-
-    let rem2 = rem1 && !m1;
-    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
-    let m2 = rem2 && (my_bin == b2);
-    let cnt2 = subgroupAdd(select(0u, 1u, m2));
-    if (is_first && b2 != 0xFFFFFFFFu) {
-        atomicAdd(&b6_counts[b2], cnt2);
-    }
-
-    if (rem2 && !m2) {
-        atomicAdd(&b6_counts[my_bin], 1u);
-    }
-}
+var<workgroup> wg_local_hist: array<atomic<u32>, 27>;
 
 @compute @workgroup_size(128)
 fn g2p_sub1_hist(
@@ -843,6 +872,9 @@ fn g2p_sub1_hist(
         atomicStore(&wg_min_x, 1023u);
         atomicStore(&wg_min_y, 1023u);
         atomicStore(&wg_min_z, 1023u);
+    }
+    if (lid < 27u) {
+        atomicStore(&wg_local_hist[lid], 0u);
     }
 
     let bb = bin_bounds[e];
@@ -926,70 +958,91 @@ fn g2p_sub1_hist(
                 if (dot(diff, diff) < rad * rad) {
                     let slot = atomicAdd(&wg_duck_cnt, 1u);
                     if (slot < 16u) {
-                        wg_d_idx[slot] = j;
+                        cacheDuck(slot, dk);
                     }
                 }
             }
         }
     }
     let sim_dt = sim_state.sim_dt;
+    let real_box_size = sim_state.real_box_size;
     workgroupBarrier();
     if (lid == 0u) {
         let nd0 = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
-        let flg = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd0));
-        wg_hist_iters = (((end - start + 127u) >> 7u) << 20u) | (nd0 << 12u) | flg;
+        let flg = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd0), real_box_size, sim_dt);
+        wg_sdf_flags = (nd0 << 13u) | flg;
     }
-    let hist_meta = workgroupUniformLoad(&wg_hist_iters);
-    let n_iters = hist_meta >> 20u;
-    let nd = (hist_meta >> 12u) & 0xFFu;
-    let wg_flags = hist_meta & 0xFFFu;
-    let real_box_size = sim_state.real_box_size;
-    let deck_t = vec3f(0.0, -blocks.flume_sin, blocks.flume_cos);
+    let sdf_meta = workgroupUniformLoad(&wg_sdf_flags);
+    let nd = sdf_meta >> 13u;
+    let wg_flags = sdf_meta & 0x1FFFu;
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
 
     let ts = blocks.time_scale;
     let sdf_damp = 1.0 - 0.02 * ts;
     let duck_damp = 1.0 - 0.03 * ts;
     let wall_k = 0.3 * ts;
-    let env = G2PEnv(real_box_size, sim_dt, deck_t, sdf_damp, deck_n, duck_damp, wall_k, nd);
+    let env = G2PEnv(real_box_size, sim_dt, sdf_damp, deck_n, duck_damp, wall_k, nd);
 
     let o = vec3i(ox, oy, oz);
+    let b0_u = vec3u(
+        (u32(ox + 3) * 10923u) >> 16u,
+        (u32(oy + 3) * 10923u) >> 16u,
+        (u32(oz + 3) * 10923u) >> 16u,
+    );
+    let b0 = vec3i(b0_u);
+    let b0_lo = b0_u * 6u;
+    let b0_hi = b0_lo + vec3u(6u);
     var lmin = vec3u(1023u);
     var lmax = vec3u(0u);
+    var c_stay = 0u;
+    var c_last_slot = 0xFFFFFFFFu;
+    var c_last_cnt = 0u;
 
-    let is_first = subgroupElect();
     let q_seed = substepSeed(1u);
-    var raw = PosRaw();
     if (start + lid < end) {
-        raw = pos_buf[start + lid];
-    }
-    for (var it = 0u; it < n_iters; it++) {
-        let p = start + (it << 7u) + lid;
-        let in_range = p < end;
-        var my_bin = 0xFFFFFFFFu;
-        if (in_range) {
-            var raw_next = PosRaw();
-            if (p + 128u < end) { raw_next = pos_buf[p + 128u]; }
-            let pos = rawPos(raw);
-            let cell = floor(pos);
-            let l = vec3u(vec3i(cell) - o + 1);
+        for (var p = start + lid; p < end; p += 128u) {
+            let raw = pos_buf[p];
+            let pcd = unpackPosCellD(raw);
+            let l = vec3u(pcd.cell - o + 1);
             var r: G2POut;
             if (all(l < vec3u(8u))) {
-                let d = pos - (cell + 0.5);
-                r = tileOut(gather10(l.x * 101u + l.y * 10u + l.z, tileWeights(d)), d);
+                r = tileOut(gather10(l.x * 101u + l.y * 10u + l.z, tileWeights(pcd.d)), pcd.d);
             } else {
-                r = gatherGlobal(pos);
+                r = gatherGlobal(pcd.pos);
             }
-            let c = g2pFinish(p, raw, pos, r, wg_flags, env, true, false, q_seed);
+            let c = g2pFinish(p, raw, pcd.pos, r, wg_flags, env, true, false, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            raw = raw_next;
-            let bx = (c.x * 10923u) >> 16u;
-            let by = (c.y * 10923u) >> 16u;
-            let bz = (c.z * 10923u) >> 16u;
-            my_bin = (bx * b6_y + by) * b6_z + bz;
+            if (all(c >= b0_lo) && all(c < b0_hi)) {
+                c_stay += 1u;
+            } else {
+                let bc = (c * 10923u) >> vec3u(16u);
+                let hd = vec3i(bc) - b0 + vec3i(1);
+                if (all(hd >= vec3i(0)) && all(hd <= vec3i(2))) {
+                    let hs = u32(hd.x * 9 + hd.y * 3 + hd.z);
+                    if (hs == c_last_slot) {
+                        c_last_cnt += 1u;
+                    } else {
+                        if (c_last_cnt > 0u) {
+                            atomicAdd(&wg_local_hist[c_last_slot], c_last_cnt);
+                        }
+                        c_last_slot = hs;
+                        c_last_cnt = 1u;
+                    }
+                } else {
+                    atomicAdd(&b6_counts[b6Id(bc.x, bc.y, bc.z)], 1u);
+                }
+            }
         }
-        histPeel(my_bin, in_range, is_first);
+        if (c_last_cnt > 0u) {
+            atomicAdd(&wg_local_hist[c_last_slot], c_last_cnt);
+        }
     }
+
+    /*G2P_HIST_STAY*/
+    if (c_stay > 0u) {
+        atomicAdd(&wg_local_hist[13u], c_stay);
+    }
+    /*END_G2P_HIST_STAY*/
 
     let lmin_x = lmin.x; let lmin_y = lmin.y; let lmin_z = lmin.z;
     let lmax_x = lmax.x; let lmax_y = lmax.y; let lmax_z = lmax.z;
@@ -1001,6 +1054,18 @@ fn g2p_sub1_hist(
     }
     /*END_G2P_BBOX_REDUCE*/
     workgroupBarrier();
+
+    if (lid < 27u) {
+        let c_hist = atomicLoad(&wg_local_hist[lid]);
+        if (c_hist > 0u) {
+            let dx = i32(lid / 9u) - 1;
+            let rem = i32(lid) - (dx + 1) * 9;
+            let dy = rem / 3 - 1;
+            let dz = rem - (dy + 1) * 3 - 1;
+            let nb = b0 + vec3i(dx, dy, dz);
+            atomicAdd(&b6_counts[b6Id(u32(nb.x), u32(nb.y), u32(nb.z))], c_hist);
+        }
+    }
 
     if (lid == 0u) {
         let mnx = atomicLoad(&wg_min_x);

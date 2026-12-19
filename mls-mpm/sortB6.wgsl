@@ -25,8 +25,8 @@ const FLUME_MID_Z: f32 = 169.0;
 override heavy_bin_threshold: u32 = 512u;
 override max_chunk_particles: u32 = 1024u;
 
-override b6_y: u32 = 41u;
-override b6_z: u32 = 53u;
+override b6_y: u32 = 11u;
+override b6_z: u32 = 14u;
 override max_x: i32 = 227;
 override max_y: i32 = 245;
 override max_z: i32 = 317;
@@ -65,8 +65,10 @@ struct SortPidScratch {
 @group(0) @binding(5) var<storage, read_write> group_sums: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read_write> bin_starts: array<u32>;
 @group(0) @binding(7) var<storage, read_write> active_bins: array<vec4<u32>>;
-@group(0) @binding(8) var<storage, read_write> b6_indirect: array<atomic<u32>, 4>;
+@group(0) @binding(8) var<storage, read_write> b6_indirect: array<atomic<u32>, 8>;
 @group(0) @binding(9) var<uniform> params: SortParams;
+@group(0) @binding(14) var<storage, read> vis_in: array<u32>;
+@group(0) @binding(15) var<storage, read_write> vis_out: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read_write> recycle_counter: array<atomic<u32>, 1>;
 @group(0) @binding(11) var<uniform> emit_params: EmitParams;
 
@@ -131,14 +133,22 @@ fn binCoordOf(pos: vec3f) -> vec3<u32> {
 }
 
 fn binIdFromCoord(bc: vec3<u32>) -> u32 {
-    return (bc.x * b6_y + bc.y) * b6_z + bc.z;
+    let sid = ((bc.x >> 2u) * b6_y + (bc.y >> 2u)) * b6_z + (bc.z >> 2u);
+    let lo = ((bc.x & 1u) << 2u) | ((bc.y & 1u) << 1u) | (bc.z & 1u);
+    let hi = ((bc.x & 2u) << 4u) | ((bc.y & 2u) << 3u) | ((bc.z & 2u) << 2u);
+    return (sid << 6u) | hi | lo;
 }
 
 fn packBinOrigin(b: u32) -> u32 {
-    let bz = b % b6_z;
-    let rem = b / b6_z;
-    let by = rem % b6_y;
-    let bx = rem / b6_y;
+    let sid = b >> 6u;
+    let sz = sid % b6_z;
+    let rem = sid / b6_z;
+    let sy = rem % b6_y;
+    let sx = rem / b6_y;
+    let m = b & 63u;
+    let bx = (sx << 2u) | ((m >> 2u) & 1u) | ((m >> 4u) & 2u);
+    let by = (sy << 2u) | ((m >> 1u) & 1u) | ((m >> 3u) & 2u);
+    let bz = (sz << 2u) | (m & 1u) | ((m >> 2u) & 2u);
     return ((bx * 6u) << 20u) | ((by * 6u) << 10u) | (bz * 6u);
 }
 
@@ -231,7 +241,7 @@ fn emit_histogram(
             let bx = aw.x + dx - 1u;
             let by = aw.y + dy - 1u;
             let bz = aw.z + dz - 1u;
-            atomicAdd(&counts[(bx * b6_y + by) * b6_z + bz], c);
+            atomicAdd(&counts[binIdFromCoord(vec3<u32>(bx, by, bz))], c);
         }
     }
 }
@@ -283,7 +293,7 @@ fn histogram(
             let bx = aw.x + dx - 1u;
             let by = aw.y + dy - 1u;
             let bz = aw.z + dz - 1u;
-            atomicAdd(&counts[(bx * b6_y + by) * b6_z + bz], c);
+            atomicAdd(&counts[binIdFromCoord(vec3<u32>(bx, by, bz))], c);
         }
     }
 }
@@ -383,6 +393,11 @@ fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32) {
     }
 }
 
+var<workgroup> wg_gs_pref: array<vec3<u32>, 256>;
+var<workgroup> wg_gs_tot: array<vec3<u32>, 256>;
+var<workgroup> wg_gs_self: vec4<u32>;
+var<workgroup> wg_gs_self_w: u32;
+
 @compute @workgroup_size(256)
 fn finalize_bins(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -390,28 +405,82 @@ fn finalize_bins(
 ) {
     let lid = lid_v.x;
     let ng = params.num_groups;
-    var acc = vec3<u32>(0u);
-    var p_base = 0u; var h_base = 0u; var l_pref = 0u;
-    var gs = vec4<u32>(0u);
-    for (var g = 0u; g < ng; g++) {
-        let group = group_sums[g];
-        if (g == wg.x) {
-            gs = group;
-            p_base = acc.x;
-            h_base = acc.y;
-            l_pref = acc.z;
-        }
-        acc += group.xyz;
+    if (lid == 0u) {
+        let sg = group_sums[wg.x];
+        wg_gs_self = sg;
+        wg_gs_self_w = sg.w;
     }
+    let self_w = workgroupUniformLoad(&wg_gs_self_w);
+    if (wg.x != 0u && self_w == 0u) { return; }
+    var p_acc = vec3<u32>(0u);
+    var t_acc = vec3<u32>(0u);
+    for (var g = lid; g < ng; g += 256u) {
+        let group = group_sums[g];
+        t_acc += group.xyz;
+        if (g < wg.x) { p_acc += group.xyz; }
+    }
+    wg_gs_pref[lid] = p_acc;
+    wg_gs_tot[lid] = t_acc;
+    workgroupBarrier();
+
+    if (ng > 128u) {
+        if (lid < 128u) {
+            wg_gs_pref[lid] += wg_gs_pref[lid + 128u];
+            wg_gs_tot[lid] += wg_gs_tot[lid + 128u];
+        }
+        workgroupBarrier();
+    }
+    if (ng > 64u) {
+        if (lid < 64u) {
+            wg_gs_pref[lid] += wg_gs_pref[lid + 64u];
+            wg_gs_tot[lid] += wg_gs_tot[lid + 64u];
+        }
+        workgroupBarrier();
+    }
+    if (lid < 32u) {
+        wg_gs_pref[lid] += wg_gs_pref[lid + 32u];
+        wg_gs_tot[lid] += wg_gs_tot[lid + 32u];
+    }
+    workgroupBarrier();
+    if (lid < 16u) {
+        wg_gs_pref[lid] += wg_gs_pref[lid + 16u];
+        wg_gs_tot[lid] += wg_gs_tot[lid + 16u];
+    }
+    workgroupBarrier();
+    if (lid < 8u) {
+        wg_gs_pref[lid] += wg_gs_pref[lid + 8u];
+        wg_gs_tot[lid] += wg_gs_tot[lid + 8u];
+    }
+    workgroupBarrier();
+    if (lid < 4u) {
+        wg_gs_pref[lid] += wg_gs_pref[lid + 4u];
+        wg_gs_tot[lid] += wg_gs_tot[lid + 4u];
+    }
+    workgroupBarrier();
+    if (lid < 2u) {
+        wg_gs_pref[lid] += wg_gs_pref[lid + 2u];
+        wg_gs_tot[lid] += wg_gs_tot[lid + 2u];
+    }
+    workgroupBarrier();
+    let pref = wg_gs_pref[0] + wg_gs_pref[1];
+    let acc = wg_gs_tot[0] + wg_gs_tot[1];
+    let gs = wg_gs_self;
+    let p_base = pref.x;
+    let h_base = pref.y;
     let local_total = gs.x;
-    let l_base = acc.y + l_pref;
+    let l_base = acc.y + pref.z;
     if (wg.x == 0u && lid == 0u) {
         group_sums[ng] = vec4<u32>(acc, 0u);
         let n = acc.y + acc.z;
+        let n4 = (n + 3u) >> 2u;
         atomicStore(&b6_indirect[0], min(n, 32768u));
         atomicStore(&b6_indirect[1], (n + 32767u) / 32768u);
         atomicStore(&b6_indirect[2], 1u);
         atomicStore(&b6_indirect[3], n);
+        atomicStore(&b6_indirect[4], min(n4, 32768u));
+        atomicStore(&b6_indirect[5], (n4 + 32767u) >> 15u);
+        atomicStore(&b6_indirect[6], 1u);
+        atomicStore(&b6_indirect[7], 0u);
     }
     if (gs.w == 0u) { return; }
     let base_idx = wg.x * 1024u + lid * 4u;
@@ -507,7 +576,7 @@ fn scatter(
             let bx = aw.x + dx - 1u;
             let by = aw.y + dy - 1u;
             let bz = aw.z + dz - 1u;
-            wg_off[lid] = atomicAdd(&counts[(bx * b6_y + by) * b6_z + bz], c);
+            wg_off[lid] = atomicAdd(&counts[binIdFromCoord(vec3<u32>(bx, by, bz))], c);
         }
     }
     workgroupBarrier();
@@ -515,5 +584,8 @@ fn scatter(
     if (in_range) {
         let dst = select(sub_rank, wg_off[wslot] + sub_rank, in_nb);
         scatterWrite(dst, pid, pv);
+        if (params._pad != 0u && ((vis_in[pid >> 5u] >> (pid & 31u)) & 1u) != 0u) {
+            atomicOr(&vis_out[dst >> 5u], 1u << (dst & 31u));
+        }
     }
 }

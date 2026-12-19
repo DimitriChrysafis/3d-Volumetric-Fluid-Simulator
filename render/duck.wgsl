@@ -35,6 +35,7 @@ struct Duck {
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(1) var<storage, read> ducks: array<Duck>;
 @group(0) @binding(2) var cached_depth_tex: texture_depth_2d;
+@group(0) @binding(3) var cached_color_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -389,4 +390,28 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
 @fragment
 fn fs(input: VsOut) -> DuckOut {
     return evalDuckFragment(input);
+}
+
+@vertex
+fn vs_restore(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4f {
+    let d = ducks[iid];
+    if (!(d.scale > 0.0) || any(d.pos != d.pos)) {
+        return vec4f(0.0, 0.0, 2.0, 1.0);
+    }
+    let cy = cos(-d.yaw);   let sy = sin(-d.yaw);
+    let cp = cos(-d.pitch); let sp = sin(-d.pitch);
+    let cr = cos(-d.roll);  let sr = sin(-d.roll);
+    let my = mat3x3f(vec3f(cy, 0.0, -sy), vec3f(0.0, 1.0, 0.0), vec3f(sy, 0.0, cy));
+    let mx = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, cp, sp), vec3f(0.0, -sp, cp));
+    let mz = mat3x3f(vec3f(cr, sr, 0.0), vec3f(-sr, cr, 0.0), vec3f(0.0, 0.0, 1.0));
+    let r_mat = transpose(mz * mx * my);
+    let q_vert = DUCK_BCENTER + CUBE_CORNERS[CUBE_IDX[vid]] * (DUCK_BHALF * 1.08);
+    let world_pos = d.pos + (r_mat * q_vert) * d.scale + vec3f(0.0, 0.0, uniforms.render_z_offset);
+    return uniforms.projection_matrix * uniforms.view_matrix * vec4f(world_pos, 1.0);
+}
+
+@fragment
+fn fs_restore(@builtin(position) pos: vec4f) -> DuckOut {
+    let pix = vec2i(pos.xy);
+    return DuckOut(textureLoad(cached_color_tex, pix, 0), textureLoad(cached_depth_tex, pix, 0));
 }

@@ -19,57 +19,89 @@ override blocks_z: u32 = 40u;
 @group(0) @binding(5) var<storage, read_write> group_perm: array<u32>;
 @group(0) @binding(6) var<uniform> b6_indirect: vec4<u32>;
 
+const P2G1_WG: u32 = /*P2G1_WG*/256u/*END_P2G1_WG*/;
+const P2G1_SPARSE: u32 = /*P2G1_SPARSE*/0u/*END_P2G1_SPARSE*/;
+
+alias P1T = /*P2G1_T*/f32/*END_P2G1_T*/;
+alias P1V3 = vec3<P1T>;
+
+/*P2G1_SUB0*/
 var<workgroup> s_mass8: array<atomic<i32>, 568>;
 var<workgroup> s_base8: array<u32, 216>;
+var<workgroup> s_bbase8: array<i32, 8>;
+/*END_P2G1_SUB0*/
+/*P2G1_SUB1*/
 var<workgroup> s_mass10: array<atomic<i32>, 1010>;
 var<workgroup> s_base10: array<u32, 512>;
-var<workgroup> s_perm: array<u32, 2048>;
-var<workgroup> s_bbase8: array<i32, 8>;
 var<workgroup> s_bbase27: array<i32, 27>;
+/*END_P2G1_SUB1*/
+/*P2G1_PERM*/
+var<workgroup> s_perm: array<u32, /*P2G1_MAX_CHUNK*/2048/*END_P2G1_MAX_CHUNK*/>;
+fn permStore(slot: u32, p: u32, start: u32) { s_perm[slot] = p; }
+fn permLoad(idx: u32, start: u32) -> u32 { return s_perm[idx]; }
+fn permLoad2(idx: u32, start: u32) -> vec2u { return vec2u(s_perm[idx], s_perm[idx + 1u]); }
+fn permFlush(start: u32, count: u32, n_words: u32, lid: u32) {
+    for (var i = lid; i < n_words; i += P2G1_WG) {
+        let a = s_perm[2u * i] - start;
+        let has_b = (2u * i + 1u) < count;
+        let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
+        group_perm[start + i] = a | (b << 16u);
+    }
+}
+/*END_P2G1_PERM*/
 var<workgroup> s_qps: u32;
 var<workgroup> s_out: atomic<u32>;
 /*P2G1_SG_DECL*//*END_P2G1_SG_DECL*/
 
 struct AxisW {
-    x: vec3f,
-    y: vec3f,
-    z: vec3f,
+    x: P1V3,
+    y: P1V3,
+    z: P1V3,
 }
 
-fn axisWeights(d: vec3f) -> AxisW {
-    let w0 = 0.5 * (0.5 - d) * (0.5 - d);
-    let w1 = 0.75 - d * d;
-    let w2 = 0.5 * (0.5 + d) * (0.5 + d);
-    return AxisW(vec3f(w0.x, w1.x, w2.x), vec3f(w0.y, w1.y, w2.y), vec3f(w0.z, w1.z, w2.z));
+fn axisWeights(d: P1V3) -> AxisW {
+    let dm = P1T(0.5) - d;
+    let dp = P1T(0.5) + d;
+    let w0 = P1T(0.5) * dm * dm;
+    let w1 = P1T(0.75) - d * d;
+    let w2 = P1T(0.5) * dp * dp;
+    return AxisW(P1V3(w0.x, w1.x, w2.x), P1V3(w0.y, w1.y, w2.y), P1V3(w0.z, w1.z, w2.z));
 }
 
 /*POS_PACK_FNS*//*END_POS_PACK_FNS*/
 
 struct PosCD {
     cell: vec3i,
-    d: vec3f,
+    d: P1V3,
 }
 
 /*POS_FNS*/
 fn loadCell(p: u32) -> vec3i { return vec3i(unpackQ(pos_buf[p]) >> vec3<u32>(10u)); }
 fn loadCD(p: u32) -> PosCD {
     let q = unpackQ(pos_buf[p]);
-    return PosCD(vec3i(q >> vec3<u32>(10u)), vec3f(q & vec3<u32>(1023u)) * (1.0 / 1024.0) - 0.5);
+    return PosCD(vec3i(q >> vec3<u32>(10u)), P1V3(vec3f(q & vec3<u32>(1023u)) * (1.0 / 1024.0) - 0.5));
+}
+fn loadD(p: u32) -> P1V3 {
+    return P1V3(vec3f(unpackQ(pos_buf[p]) & vec3<u32>(1023u)) * (1.0 / 1024.0) - 0.5);
 }
 fn loadRunD(p: u32, c05: vec3f) -> vec3f {
     return vec3f(unpackQ(pos_buf[p]) & vec3u(1023u)) * (1.0 / 1024.0) - 0.5;
 }
 /*END_POS_FNS*/
 
+/*P2G1_SUB0*/
 fn cellKey8(cell: vec3i, o: vec3i) -> u32 {
     let l = vec3u(cell - o);
-    return select(1023u, (l.x * 6u + l.y) * 6u + l.z, all(l < vec3u(6u)));
+    return select(255u, (l.x * 6u + l.y) * 6u + l.z, all(l < vec3u(6u)));
 }
+/*END_P2G1_SUB0*/
 
+/*P2G1_SUB1*/
 fn cellKey10(cell: vec3i, o: vec3i) -> u32 {
     let l = vec3u(cell - o + 1);
-    return select(1023u, (l.x << 6u) | (l.y << 3u) | l.z, all(l < vec3u(8u)));
+    return select(512u, (l.x << 6u) | (l.y << 3u) | l.z, all(l < vec3u(8u)));
 }
+/*END_P2G1_SUB1*/
 
 /*RUN*/
 const RUN_SHIFT = /*RUN_SHIFT*/4u/*END_RUN_SHIFT*/;
@@ -151,18 +183,27 @@ fn quadSlot(old: u32, b: u32, nq: u32, np: u32) -> u32 {
 /*END_QUAD*/
 
 /*P2G1_F2I*/fn f2i(x: f32) -> i32 { return i32(x); }/*END_P2G1_F2I*/
+/*P2G1_SCALE*/
+fn scaleZ(z: P1V3) -> P1V3 { return z * fixed_point_multiplier; }
+fn f2iS(x: P1T) -> i32 { return f2i(x); }
+fn toF32Scaled(k: P1V3) -> vec3f { return k; }
+/*END_P2G1_SCALE*/
 
-fn massRow8(row: u32, k: vec3f) {
-    atomicAdd(&s_mass8[row], f2i(k.x));
-    atomicAdd(&s_mass8[row + 1u], f2i(k.y));
-    atomicAdd(&s_mass8[row + 2u], f2i(k.z));
+/*P2G1_SUB0*/
+fn massRow8(row: u32, k: P1V3) {
+    atomicAdd(&s_mass8[row], f2iS(k.x));
+    atomicAdd(&s_mass8[row + 1u], f2iS(k.y));
+    atomicAdd(&s_mass8[row + 2u], f2iS(k.z));
 }
+/*END_P2G1_SUB0*/
 
-fn massRow10(row: u32, k: vec3f) {
-    atomicAdd(&s_mass10[row], f2i(k.x));
-    atomicAdd(&s_mass10[row + 1u], f2i(k.y));
-    atomicAdd(&s_mass10[row + 2u], f2i(k.z));
+/*P2G1_SUB1*/
+fn massRow10(row: u32, k: P1V3) {
+    atomicAdd(&s_mass10[row], f2iS(k.x));
+    atomicAdd(&s_mass10[row + 1u], f2iS(k.y));
+    atomicAdd(&s_mass10[row + 2u], f2iS(k.z));
 }
+/*END_P2G1_SUB1*/
 
 fn massRowGlobal(gx: i32, gy: i32, gz0: i32, k: vec3f) {
     if (gx < 0 || gx >= box_x || gy < 0 || gy >= box_y) { return; }
@@ -180,8 +221,9 @@ fn massRowGlobal(gx: i32, gy: i32, gz0: i32, k: vec3f) {
     }
 }
 
+/*P2G1_SUB0*/
 fn massSingle8(lbase: u32, w: AxisW) {
-    let wz = w.z * fixed_point_multiplier;
+    let wz = scaleZ(w.z);
     let x0 = w.y * w.x.x;
     massRow8(lbase, wz * x0.x);
     massRow8(lbase + 9u, wz * x0.y);
@@ -198,8 +240,8 @@ fn massSingle8(lbase: u32, w: AxisW) {
 
 /*QUAD*/
 fn massPair8(lbase: u32, wa: AxisW, wb: AxisW) {
-    let za = wa.z * fixed_point_multiplier;
-    let zb = wb.z * fixed_point_multiplier;
+    let za = scaleZ(wa.z);
+    let zb = scaleZ(wb.z);
     let a0 = wa.y * wa.x.x; let b0 = wb.y * wb.x.x;
     massRow8(lbase, za * a0.x + zb * b0.x);
     massRow8(lbase + 9u, za * a0.y + zb * b0.y);
@@ -215,10 +257,10 @@ fn massPair8(lbase: u32, wa: AxisW, wb: AxisW) {
 }
 
 fn massQuad8(lbase: u32, wa: AxisW, wb: AxisW, wc: AxisW, wd: AxisW) {
-    let za = wa.z * fixed_point_multiplier;
-    let zb = wb.z * fixed_point_multiplier;
-    let zc = wc.z * fixed_point_multiplier;
-    let zd = wd.z * fixed_point_multiplier;
+    let za = scaleZ(wa.z);
+    let zb = scaleZ(wb.z);
+    let zc = scaleZ(wc.z);
+    let zd = scaleZ(wd.z);
     let a0 = wa.y * wa.x.x; let b0 = wb.y * wb.x.x; let c0 = wc.y * wc.x.x; let d0 = wd.y * wd.x.x;
     massRow8(lbase, za * a0.x + zb * b0.x + zc * c0.x + zd * d0.x);
     massRow8(lbase + 9u, za * a0.y + zb * b0.y + zc * c0.y + zd * d0.y);
@@ -234,9 +276,11 @@ fn massQuad8(lbase: u32, wa: AxisW, wb: AxisW, wc: AxisW, wd: AxisW) {
 }
 
 /*END_QUAD*/
+/*END_P2G1_SUB0*/
 
+/*P2G1_SUB1*/
 fn massSingle10(lbase: u32, w: AxisW) {
-    let wz = w.z * fixed_point_multiplier;
+    let wz = scaleZ(w.z);
     let x0 = w.y * w.x.x;
     massRow10(lbase, wz * x0.x);
     massRow10(lbase + 10u, wz * x0.y);
@@ -253,8 +297,8 @@ fn massSingle10(lbase: u32, w: AxisW) {
 
 /*QUAD*/
 fn massPair10(lbase: u32, wa: AxisW, wb: AxisW) {
-    let za = wa.z * fixed_point_multiplier;
-    let zb = wb.z * fixed_point_multiplier;
+    let za = scaleZ(wa.z);
+    let zb = scaleZ(wb.z);
     let a0 = wa.y * wa.x.x; let b0 = wb.y * wb.x.x;
     massRow10(lbase, za * a0.x + zb * b0.x);
     massRow10(lbase + 10u, za * a0.y + zb * b0.y);
@@ -270,10 +314,10 @@ fn massPair10(lbase: u32, wa: AxisW, wb: AxisW) {
 }
 
 fn massQuad10(lbase: u32, wa: AxisW, wb: AxisW, wc: AxisW, wd: AxisW) {
-    let za = wa.z * fixed_point_multiplier;
-    let zb = wb.z * fixed_point_multiplier;
-    let zc = wc.z * fixed_point_multiplier;
-    let zd = wd.z * fixed_point_multiplier;
+    let za = scaleZ(wa.z);
+    let zb = scaleZ(wb.z);
+    let zc = scaleZ(wc.z);
+    let zd = scaleZ(wd.z);
     let a0 = wa.y * wa.x.x; let b0 = wb.y * wb.x.x; let c0 = wc.y * wc.x.x; let d0 = wd.y * wd.x.x;
     massRow10(lbase, za * a0.x + zb * b0.x + zc * c0.x + zd * d0.x);
     massRow10(lbase + 10u, za * a0.y + zb * b0.y + zc * c0.y + zd * d0.y);
@@ -289,6 +333,7 @@ fn massQuad10(lbase: u32, wa: AxisW, wb: AxisW, wc: AxisW, wd: AxisW) {
 }
 
 /*END_QUAD*/
+/*END_P2G1_SUB1*/
 
 /*RUN*/
 struct RunMass {
@@ -315,25 +360,27 @@ fn massRun(r_start: u32, r_len: u32, cell: vec3i) -> RunMass {
     var m210 = 0.0f; var m211 = 0.0f; var m212 = 0.0f;
     var m220 = 0.0f; var m221 = 0.0f; var m222 = 0.0f;
     for (var k = 0u; k < r_len; k++) {
-        let w = axisWeights(loadRunD(s_perm[r_start + k], c05));
-        let wz = w.z * fixed_point_multiplier;
-        let k00 = wz * (w.x.x * w.y.x);
+        let w = axisWeights(P1V3(loadRunD(s_perm[r_start + k], c05)));
+        let wx = vec3f(w.x);
+        let wy = vec3f(w.y);
+        let wz = vec3f(scaleZ(w.z));
+        let k00 = wz * (wx.x * wy.x);
         m000 += k00.x; m001 += k00.y; m002 += k00.z;
-        let k01 = wz * (w.x.x * w.y.y);
+        let k01 = wz * (wx.x * wy.y);
         m010 += k01.x; m011 += k01.y; m012 += k01.z;
-        let k02 = wz * (w.x.x * w.y.z);
+        let k02 = wz * (wx.x * wy.z);
         m020 += k02.x; m021 += k02.y; m022 += k02.z;
-        let k10 = wz * (w.x.y * w.y.x);
+        let k10 = wz * (wx.y * wy.x);
         m100 += k10.x; m101 += k10.y; m102 += k10.z;
-        let k11 = wz * (w.x.y * w.y.y);
+        let k11 = wz * (wx.y * wy.y);
         m110 += k11.x; m111 += k11.y; m112 += k11.z;
-        let k12 = wz * (w.x.y * w.y.z);
+        let k12 = wz * (wx.y * wy.z);
         m120 += k12.x; m121 += k12.y; m122 += k12.z;
-        let k20 = wz * (w.x.z * w.y.x);
+        let k20 = wz * (wx.z * wy.x);
         m200 += k20.x; m201 += k20.y; m202 += k20.z;
-        let k21 = wz * (w.x.z * w.y.y);
+        let k21 = wz * (wx.z * wy.y);
         m210 += k21.x; m211 += k21.y; m212 += k21.z;
-        let k22 = wz * (w.x.z * w.y.z);
+        let k22 = wz * (wx.z * wy.z);
         m220 += k22.x; m221 += k22.y; m222 += k22.z;
     }
     return RunMass(
@@ -351,18 +398,19 @@ fn massRun(r_start: u32, r_len: u32, cell: vec3i) -> RunMass {
 /*END_RUN*/
 
 fn massGlobal(c: vec3i, w: AxisW) {
-    let wz = w.z * fixed_point_multiplier;
+    let wz = scaleZ(w.z);
     let gz0 = c.z - 1;
     for (var dx = 0; dx < 3; dx++) {
         let wxy = w.y * select(select(w.x.x, w.x.y, dx == 1), w.x.z, dx == 2);
         let gx = c.x + dx - 1;
-        massRowGlobal(gx, c.y - 1, gz0, wz * wxy.x);
-        massRowGlobal(gx, c.y,     gz0, wz * wxy.y);
-        massRowGlobal(gx, c.y + 1, gz0, wz * wxy.z);
+        massRowGlobal(gx, c.y - 1, gz0, toF32Scaled(wz * wxy.x));
+        massRowGlobal(gx, c.y,     gz0, toF32Scaled(wz * wxy.y));
+        massRowGlobal(gx, c.y + 1, gz0, toF32Scaled(wz * wxy.z));
     }
 }
 
-@compute @workgroup_size(256)
+/*P2G1_SUB0*/
+@compute @workgroup_size(/*P2G1_WG*/256/*END_P2G1_WG*/)
 fn p2g_1_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
     /*P2G1_LID_PARAMS*/@builtin(local_invocation_id) lid_v: vec3<u32>,/*END_P2G1_LID_PARAMS*/
@@ -380,23 +428,42 @@ fn p2g_1_sub0(
     let o = vec3i(ox, oy, oz);
     let count = end - start;
 
-    /*RUN*//*END_RUN*/
+    /*P2G1_SUB0_SPARSE*/
+    if (lid == 0u) { s_qps = u32(count <= P2G1_SPARSE); }
+    if (workgroupUniformLoad(&s_qps) != 0u) {
+        if (lid == 0u) {
+            /*QUAD*/active_bins[e].x = count;/*END_QUAD*/
+            /*RUN*/active_bins[e].x = count << 12u;/*END_RUN*/
+        }
+        let n_words = (count + 1u) >> 1u;
+        if (lid < n_words) {
+            group_perm[start + lid] = (2u * lid) | ((2u * lid + 1u) << 16u);
+        }
+        if (lid < count) {
+            let cs = loadCD(start + lid);
+            massGlobal(cs.cell, axisWeights(cs.d));
+        }
+        return;
+    }
+    /*END_P2G1_SUB0_SPARSE*/
+
+    /*P2G1_SUB0_KEYS_DECL*/
     var keys0 = 0u;
     var keys1 = 0u;
-    var keys2 = 0u;
+    /*END_P2G1_SUB0_KEYS_DECL*/
     var it = 0u;
-    for (var p = start + lid; p < end; p += 256u) {
+    for (var p = start + lid; p < end; p += P2G1_WG) {
         let key = cellKey8(loadCell(p), o);
         if (key < 216u) {
             atomicAdd(&s_mass8[key], 1);
         }
-        if (it < 3u) {
-            keys0 |= key << (it * 10u);
-        } else if (it < 6u) {
-            keys1 |= key << ((it - 3u) * 10u);
+        /*P2G1_SUB0_KEYS_PACK*/
+        if (it < 4u) {
+            keys0 |= key << (it << 3u);
         } else {
-            keys2 |= key << ((it - 6u) * 10u);
+            keys1 |= key << ((it - 4u) << 3u);
         }
+        /*END_P2G1_SUB0_KEYS_PACK*/
         it += 1u;
     }
     workgroupBarrier();
@@ -483,15 +550,15 @@ fn p2g_1_sub0(
     let n_in = 4u * nq + 2u * np + ns;
     /*END_QUAD*/
     it = 0u;
-    for (var p = start + lid; p < end; p += 256u) {
+    for (var p = start + lid; p < end; p += P2G1_WG) {
         var key: u32;
-        if (it < 3u) {
-            key = (keys0 >> (it * 10u)) & 1023u;
-        } else if (it < 6u) {
-            key = (keys1 >> ((it - 3u) * 10u)) & 1023u;
+        /*P2G1_SUB0_KEYS_UNPACK*/
+        if (it < 4u) {
+            key = (keys0 >> (it << 3u)) & 255u;
         } else {
-            key = (keys2 >> ((it - 6u) * 10u)) & 1023u;
+            key = (keys1 >> ((it - 4u) << 3u)) & 255u;
         }
+        /*END_P2G1_SUB0_KEYS_UNPACK*/
         it += 1u;
         var slot: u32;
         if (key < 216u) {
@@ -500,25 +567,20 @@ fn p2g_1_sub0(
         } else {
             slot = n_in + atomicAdd(&s_out, 1u);
         }
-        s_perm[slot] = p;
+        permStore(slot, p, start);
     }
     workgroupBarrier();
 
-    for (var i = lid; i < /*P2G1_SUB0_CLEAR*/328u/*END_P2G1_SUB0_CLEAR*/; i += 256u) {
+    for (var i = lid; i < /*P2G1_SUB0_CLEAR*/328u/*END_P2G1_SUB0_CLEAR*/; i += P2G1_WG) {
         atomicStore(&s_mass8[i], 0);
     }
     let n_words = (count + 1u) >> 1u;
-    for (var i = lid; i < n_words; i += 256u) {
-        let a = s_perm[2u * i] - start;
-        let has_b = (2u * i + 1u) < count;
-        let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
-        group_perm[start + i] = a | (b << 16u);
-    }
+    permFlush(start, count, n_words, lid);
     /*RUN*/storeRuns(start + n_words, lid, n_runs);/*END_RUN*/
     workgroupBarrier();
 
     /*RUN*/
-    for (var ri = lid; ri < n_runs; ri += 256u) {
+    for (var ri = lid; ri < n_runs; ri += P2G1_WG) {
         let word = atomicLoad(&s_runs[ri >> 1u]);
         let desc = (word >> ((ri & 1u) << 4u)) & 0xFFFFu;
         let r_start = desc & 0x7FFu;
@@ -526,47 +588,44 @@ fn p2g_1_sub0(
         let l = vec3u(cell - o);
         let lbase = l.x * 71u + l.y * 9u + l.z;
         let m = massRun(r_start, (desc >> 11u) + 2u, cell);
-        massRow8(lbase + 0u, m.row00);
-        massRow8(lbase + 9u, m.row01);
-        massRow8(lbase + 18u, m.row02);
-        massRow8(lbase + 71u, m.row10);
-        massRow8(lbase + 80u, m.row11);
-        massRow8(lbase + 89u, m.row12);
-        massRow8(lbase + 142u, m.row20);
-        massRow8(lbase + 151u, m.row21);
-        massRow8(lbase + 160u, m.row22);
+        massRow8(lbase + 0u, P1V3(m.row00));
+        massRow8(lbase + 9u, P1V3(m.row01));
+        massRow8(lbase + 18u, P1V3(m.row02));
+        massRow8(lbase + 71u, P1V3(m.row10));
+        massRow8(lbase + 80u, P1V3(m.row11));
+        massRow8(lbase + 89u, P1V3(m.row12));
+        massRow8(lbase + 142u, P1V3(m.row20));
+        massRow8(lbase + 151u, P1V3(m.row21));
+        massRow8(lbase + 160u, P1V3(m.row22));
     }
     /*END_RUN*/
     /*QUAD*/
-    for (var qi = lid; qi < nq; qi += 256u) {
+    for (var qi = lid; qi < nq; qi += P2G1_WG) {
         let gq = 4u * qi;
-        let pa = s_perm[gq];
-        let pb = s_perm[gq + 1u];
-        let pc = s_perm[gq + 2u];
-        let pd = s_perm[gq + 3u];
-        let ca = loadCD(pa);
+        let p01 = permLoad2(gq, start);
+        let p23 = permLoad2(gq + 2u, start);
+        let ca = loadCD(p01.x);
         let l = vec3u(ca.cell - o);
-        massQuad8(l.x * 71u + l.y * 9u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d), axisWeights(loadCD(pc).d), axisWeights(loadCD(pd).d));
+        massQuad8(l.x * 71u + l.y * 9u + l.z, axisWeights(ca.d), axisWeights(loadD(p01.y)), axisWeights(loadD(p23.x)), axisWeights(loadD(p23.y)));
     }
     let p_base_l = 4u * nq;
-    for (var pi = lid; pi < np; pi += 256u) {
-        let pa = s_perm[p_base_l + 2u * pi];
-        let pb = s_perm[p_base_l + 2u * pi + 1u];
-        let ca = loadCD(pa);
+    for (var pi = lid; pi < np; pi += P2G1_WG) {
+        let p01 = permLoad2(p_base_l + 2u * pi, start);
+        let ca = loadCD(p01.x);
         let l = vec3u(ca.cell - o);
-        massPair8(l.x * 71u + l.y * 9u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d));
+        massPair8(l.x * 71u + l.y * 9u + l.z, axisWeights(ca.d), axisWeights(loadD(p01.y)));
     }
     let s_base_l = p_base_l + 2u * np;
     /*END_QUAD*/
-    for (var si = lid; si < ns; si += 256u) {
-        let cs = loadCD(s_perm[s_base_l + si]);
+    for (var si = lid; si < ns; si += P2G1_WG) {
+        let cs = loadCD(permLoad(s_base_l + si, start));
         let l = vec3u(cs.cell - o);
         massSingle8(l.x * 71u + l.y * 9u + l.z, axisWeights(cs.d));
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
-        for (var oi = lid; oi < n_oob; oi += 256u) {
-            let cs = loadCD(s_perm[n_in + oi]);
+        for (var oi = lid; oi < n_oob; oi += P2G1_WG) {
+            let cs = loadCD(permLoad(n_in + oi, start));
             massGlobal(cs.cell, axisWeights(cs.d));
         }
     }
@@ -588,7 +647,7 @@ fn p2g_1_sub0(
 
     let interior = ox >= 1 && ox + 6 < box_x && oy >= 1 && oy + 6 < box_y && oz >= 1 && oz + 6 < box_z;
 
-    for (var i = lid; i < 512u; i += 256u) {
+    for (var i = lid; i < 512u; i += P2G1_WG) {
         let tx = i >> 6u;
         let ty = (i >> 3u) & 7u;
         let tz = i & 7u;
@@ -609,8 +668,10 @@ fn p2g_1_sub0(
         }
     }
 }
+/*END_P2G1_SUB0*/
 
-@compute @workgroup_size(256)
+/*P2G1_SUB1*/
+@compute @workgroup_size(/*P2G1_WG*/256/*END_P2G1_WG*/)
 fn p2g_1_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
     /*P2G1_LID_PARAMS*/@builtin(local_invocation_id) lid_v: vec3<u32>,/*END_P2G1_LID_PARAMS*/
@@ -628,16 +689,34 @@ fn p2g_1_sub1(
     let o = vec3i(ox, oy, oz);
     let count = end - start;
 
-    /*RUN*//*END_RUN*/
+    /*P2G1_SUB1_SPARSE*/
+    if (lid == 0u) { s_qps = u32(count <= P2G1_SPARSE); }
+    if (workgroupUniformLoad(&s_qps) != 0u) {
+        if (lid == 0u) { active_bins[e].x = 0u; }
+        let n_words = (count + 1u) >> 1u;
+        if (lid < n_words) {
+            group_perm[start + lid] = (2u * lid) | ((2u * lid + 1u) << 16u);
+        }
+        if (lid < count) {
+            let cs = loadCD(start + lid);
+            massGlobal(cs.cell, axisWeights(cs.d));
+        }
+        return;
+    }
+    /*END_P2G1_SUB1_SPARSE*/
+
+    /*P2G1_SUB1_KEYS_DECL*/
     var keys0 = 0u;
     var keys1 = 0u;
     var keys2 = 0u;
+    /*END_P2G1_SUB1_KEYS_DECL*/
     var it = 0u;
-    for (var p = start + lid; p < end; p += 256u) {
+    for (var p = start + lid; p < end; p += P2G1_WG) {
         let key = cellKey10(loadCell(p), o);
         if (key < 512u) {
             atomicAdd(&s_mass10[key], 1);
         }
+        /*P2G1_SUB1_KEYS_PACK*/
         if (it < 3u) {
             keys0 |= key << (it * 10u);
         } else if (it < 6u) {
@@ -645,6 +724,7 @@ fn p2g_1_sub1(
         } else {
             keys2 |= key << ((it - 6u) * 10u);
         }
+        /*END_P2G1_SUB1_KEYS_PACK*/
         it += 1u;
     }
     workgroupBarrier();
@@ -731,8 +811,9 @@ fn p2g_1_sub1(
     let n_in = 4u * nq + 2u * np + ns;
     /*END_QUAD*/
     it = 0u;
-    for (var p = start + lid; p < end; p += 256u) {
+    for (var p = start + lid; p < end; p += P2G1_WG) {
         var key: u32;
+        /*P2G1_SUB1_KEYS_UNPACK*/
         if (it < 3u) {
             key = (keys0 >> (it * 10u)) & 1023u;
         } else if (it < 6u) {
@@ -740,6 +821,7 @@ fn p2g_1_sub1(
         } else {
             key = (keys2 >> ((it - 6u) * 10u)) & 1023u;
         }
+        /*END_P2G1_SUB1_KEYS_UNPACK*/
         it += 1u;
         var slot: u32;
         if (key < 512u) {
@@ -748,25 +830,20 @@ fn p2g_1_sub1(
         } else {
             slot = n_in + atomicAdd(&s_out, 1u);
         }
-        s_perm[slot] = p;
+        permStore(slot, p, start);
     }
     workgroupBarrier();
 
-    for (var i = lid; i < /*P2G1_SUB1_CLEAR*/656u/*END_P2G1_SUB1_CLEAR*/; i += 256u) {
+    for (var i = lid; i < /*P2G1_SUB1_CLEAR*/656u/*END_P2G1_SUB1_CLEAR*/; i += P2G1_WG) {
         atomicStore(&s_mass10[i], 0);
     }
     let n_words = (count + 1u) >> 1u;
-    for (var i = lid; i < n_words; i += 256u) {
-        let a = s_perm[2u * i] - start;
-        let has_b = (2u * i + 1u) < count;
-        let b = select(0u, s_perm[2u * i + 1u] - start, has_b);
-        group_perm[start + i] = a | (b << 16u);
-    }
+    permFlush(start, count, n_words, lid);
     /*RUN*/storeRuns(start + n_words, lid, n_runs);/*END_RUN*/
     workgroupBarrier();
 
     /*RUN*/
-    for (var ri = lid; ri < n_runs; ri += 256u) {
+    for (var ri = lid; ri < n_runs; ri += P2G1_WG) {
         let word = atomicLoad(&s_runs[ri >> 1u]);
         let desc = (word >> ((ri & 1u) << 4u)) & 0xFFFFu;
         let r_start = desc & 0x7FFu;
@@ -774,47 +851,44 @@ fn p2g_1_sub1(
         let l = vec3u(cell - o + 1);
         let lbase = l.x * 101u + l.y * 10u + l.z;
         let m = massRun(r_start, (desc >> 11u) + 2u, cell);
-        massRow10(lbase + 0u, m.row00);
-        massRow10(lbase + 10u, m.row01);
-        massRow10(lbase + 20u, m.row02);
-        massRow10(lbase + 101u, m.row10);
-        massRow10(lbase + 111u, m.row11);
-        massRow10(lbase + 121u, m.row12);
-        massRow10(lbase + 202u, m.row20);
-        massRow10(lbase + 212u, m.row21);
-        massRow10(lbase + 222u, m.row22);
+        massRow10(lbase + 0u, P1V3(m.row00));
+        massRow10(lbase + 10u, P1V3(m.row01));
+        massRow10(lbase + 20u, P1V3(m.row02));
+        massRow10(lbase + 101u, P1V3(m.row10));
+        massRow10(lbase + 111u, P1V3(m.row11));
+        massRow10(lbase + 121u, P1V3(m.row12));
+        massRow10(lbase + 202u, P1V3(m.row20));
+        massRow10(lbase + 212u, P1V3(m.row21));
+        massRow10(lbase + 222u, P1V3(m.row22));
     }
     /*END_RUN*/
     /*QUAD*/
-    for (var qi = lid; qi < nq; qi += 256u) {
+    for (var qi = lid; qi < nq; qi += P2G1_WG) {
         let gq = 4u * qi;
-        let pa = s_perm[gq];
-        let pb = s_perm[gq + 1u];
-        let pc = s_perm[gq + 2u];
-        let pd = s_perm[gq + 3u];
-        let ca = loadCD(pa);
+        let p01 = permLoad2(gq, start);
+        let p23 = permLoad2(gq + 2u, start);
+        let ca = loadCD(p01.x);
         let l = vec3u(ca.cell - o + 1);
-        massQuad10(l.x * 101u + l.y * 10u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d), axisWeights(loadCD(pc).d), axisWeights(loadCD(pd).d));
+        massQuad10(l.x * 101u + l.y * 10u + l.z, axisWeights(ca.d), axisWeights(loadD(p01.y)), axisWeights(loadD(p23.x)), axisWeights(loadD(p23.y)));
     }
     let p_base_l = 4u * nq;
-    for (var pi = lid; pi < np; pi += 256u) {
-        let pa = s_perm[p_base_l + 2u * pi];
-        let pb = s_perm[p_base_l + 2u * pi + 1u];
-        let ca = loadCD(pa);
+    for (var pi = lid; pi < np; pi += P2G1_WG) {
+        let p01 = permLoad2(p_base_l + 2u * pi, start);
+        let ca = loadCD(p01.x);
         let l = vec3u(ca.cell - o + 1);
-        massPair10(l.x * 101u + l.y * 10u + l.z, axisWeights(ca.d), axisWeights(loadCD(pb).d));
+        massPair10(l.x * 101u + l.y * 10u + l.z, axisWeights(ca.d), axisWeights(loadD(p01.y)));
     }
     let s_base_l = p_base_l + 2u * np;
     /*END_QUAD*/
-    for (var si = lid; si < ns; si += 256u) {
-        let cs = loadCD(s_perm[s_base_l + si]);
+    for (var si = lid; si < ns; si += P2G1_WG) {
+        let cs = loadCD(permLoad(s_base_l + si, start));
         let l = vec3u(cs.cell - o + 1);
         massSingle10(l.x * 101u + l.y * 10u + l.z, axisWeights(cs.d));
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
-        for (var oi = lid; oi < n_oob; oi += 256u) {
-            let cs = loadCD(s_perm[n_in + oi]);
+        for (var oi = lid; oi < n_oob; oi += P2G1_WG) {
+            let cs = loadCD(permLoad(n_in + oi, start));
             massGlobal(cs.cell, axisWeights(cs.d));
         }
     }
@@ -840,7 +914,7 @@ fn p2g_1_sub1(
 
     let interior = ox >= 2 && ox + 7 < box_x && oy >= 2 && oy + 7 < box_y && oz >= 2 && oz + 7 < box_z;
 
-    for (var i = lid; i < 1000u; i += 256u) {
+    for (var i = lid; i < 1000u; i += P2G1_WG) {
         let tx = (i * 41u) >> 12u;
         let si = i + tx;
         let m = atomicLoad(&s_mass10[si]);
@@ -863,3 +937,4 @@ fn p2g_1_sub1(
         }
     }
 }
+/*END_P2G1_SUB1*/

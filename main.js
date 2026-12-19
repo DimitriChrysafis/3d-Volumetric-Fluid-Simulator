@@ -110,6 +110,7 @@ async function init() {
   const requiredFeatures = [];
   if (allowSubgroups && adapter.features.has('subgroups')) requiredFeatures.push('subgroups');
   if (allowF16 && adapter.features.has('shader-f16')) requiredFeatures.push('shader-f16');
+  if (adapter.features.has('indirect-first-instance')) requiredFeatures.push('indirect-first-instance');
   if (profileEnabled && adapter.features.has('timestamp-query')) requiredFeatures.push('timestamp-query');
 
   const coreLimitDefaults = {
@@ -382,11 +383,13 @@ async function main() {
     const paramMaxChunk = parseInt(urlParams.get('maxChunk') || '', 10);
     const paramP2G2Wg = parseInt(urlParams.get('p2g2Wg') || '', 10);
     const paramP2G2Run = parseInt(urlParams.get('p2g2Run') || '', 10);
+    const paramP2G1Wg = parseInt(urlParams.get('p2g1Wg') || '', 10);
     const simOpts = {
-      maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048) ? paramMaxChunk : undefined,
+      maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048 || paramMaxChunk === 4096) ? paramMaxChunk : undefined,
       p2g2Quad: urlParams.has('p2g2Quad') ? (urlParams.get('p2g2Quad') !== '0') : undefined,
       p2g2Wg: (paramP2G2Wg === 128 || paramP2G2Wg === 256) ? paramP2G2Wg : undefined,
       p2g2Run: [0, 8, 16, 32].includes(paramP2G2Run) ? paramP2G2Run : undefined,
+      p2g1Wg: (paramP2G1Wg === 128 || paramP2G1Wg === 256) ? paramP2G1Wg : undefined,
       packedPositions,
     };
     const simulator = new MLSMPMSimulator(
@@ -398,7 +401,7 @@ async function main() {
     const renderer = new FluidRenderer(
       device, canvas, presentationFormat, particleRadius, fov,
       simulator.posBufs, renderUniformBuffer, blockBuffer, duckBuffer, gpuCaps,
-      simulator.cellMassBuffer, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
+      simulator.cellVelF16Buffer, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
       {
         activeBinsBuffer: simulator.activeBinsBuffer,
         renderBinBoundsBuffer: simulator.renderBinBoundsBuffer,
@@ -413,6 +416,7 @@ async function main() {
       }
     );
     await renderer.initialize();
+    simulator.setVisBuffers(renderer.visBitsBufs);
 
     const paramSort = parseInt(urlParams.get('sortInterval') || '', 10);
     if (Number.isFinite(paramSort) && paramSort >= 1 && paramSort <= 6) {
@@ -435,6 +439,7 @@ async function main() {
     let blocksDirty = true;
     let sceneVisualDirty = true;
     let renderUniformsDirty = true;
+    let pausedRenderDirty = false;
     let duckSpawnCounter = 12;
 
     const adaptiveEnabled = urlParams.get('adaptive') !== '0';
@@ -584,6 +589,7 @@ async function main() {
         flock[i] = duck;
       }
       simulator.spawnDuckFlock(flock);
+      pausedRenderDirty = true;
       updateParticleCounter(performance.now(), true);
     }
 
@@ -611,7 +617,7 @@ async function main() {
         }
         renderer.setParticleBuffers(
           simulator.posBufs,
-          simulator.cellMassBuffer,
+          simulator.cellVelF16Buffer,
           {
             activeBinsBuffer: simulator.activeBinsBuffer,
             renderBinBoundsBuffer: simulator.renderBinBoundsBuffer,
@@ -622,6 +628,7 @@ async function main() {
           },
           simulator.particleCapacity,
         );
+        simulator.setVisBuffers(renderer.visBitsBufs);
       }
       const added = simulator.queueCannonBurst(add);
       if (added > 0) resetAutoGovernor();
@@ -1048,6 +1055,7 @@ async function main() {
       const enabled = !!on;
       settings.fastSmooth = enabled;
       renderer.setFastSmooth?.(enabled);
+      pausedRenderDirty = true;
     }
 
     function applyTimeScale(val) {
@@ -1114,6 +1122,7 @@ async function main() {
 
     let pauseCtrl = null;
     let movableBlocksCtrl = null;
+    let slopeCtrl = null;
     let cameraModeCtrl = null;
     let flySpeedCtrl = null;
     const flySpeedEl = document.getElementById('fly-speed');
@@ -1207,7 +1216,7 @@ async function main() {
       renderScaleCtrl = gui.add(settings, 'renderScale', ['1.0x', 'Auto', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
       fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { userTouchedFastSmooth = true; applyFastSmooth(v); camera.focusCanvas(); });
       movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(v => { applyMovableBlocks(v); camera.focusCanvas(); });
-      gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(v => applySlope(v));
+      slopeCtrl = gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(v => applySlope(v));
       timeScaleCtrl = gui.add(settings, 'timeScale', 0.05, 1.0, 0.05).name('Slow Mode (S)').onChange(v => applyTimeScale(v));
       particleRadiusCtrl = gui.add(settings, 'particleRadius', 0.30, 1.60, 0.01).name('Particle Radius').onChange(v => applyParticleRadius(v));
       gui.add(settings, 'lightIntensity', 0.30, 2.00, 0.05).name('Light Intensity').onChange(() => applyLighting());
@@ -1263,7 +1272,10 @@ async function main() {
         if (event.repeat) return;
         triggerAddParticles(1000000);
       }
-      else if (event.code === 'KeyU') triggerDropDuckFlock();
+      else if (event.code === 'KeyU') {
+        if (event.repeat) return;
+        triggerDropDuckFlock();
+      }
       else if (event.code === 'KeyR') {
         if (event.repeat) return;
         resetRiverOnly();
@@ -1286,7 +1298,7 @@ async function main() {
       renderer,
       camera,
       settings,
-      blocks,
+      get blocks() { return blocks; },
       gpuCaps,
       profile: profileState,
       profiler: gpuProfiler,
@@ -1297,7 +1309,7 @@ async function main() {
       setMovableBlocks: (on) => { applyMovableBlocks(on); if (movableBlocksCtrl) movableBlocksCtrl.updateDisplay(); },
       setCameraMode: (mode, opts) => applyCameraMode(mode, opts),
       setFlySpeed: (v) => camera.setFlySpeed(v),
-      setSlope: (deg) => { settings.slope = deg; applySlope(deg); },
+      setSlope: (deg) => { settings.slope = deg; applySlope(deg); if (slopeCtrl) slopeCtrl.updateDisplay(); },
       setTimeScale: (v) => { applyTimeScale(v); if (timeScaleCtrl) timeScaleCtrl.updateDisplay(); },
       setRadius: (r) => { applyParticleRadius(r); if (particleRadiusCtrl) particleRadiusCtrl.updateDisplay(); },
       setThickScale: (v) => { renderUniformsViews.absorption[0] = v; renderUniformsDirty = true; },
@@ -1308,7 +1320,8 @@ async function main() {
       setPaused: (p) => { settings.isPaused = !!p; if (p) cancelBlockInteraction(); else resetAutoGovernor(); if (pauseCtrl) pauseCtrl.updateDisplay(); },
     };
 
-    const prepareCullHook = (enc, count) => renderer.prepareCull(enc, count);
+    let frameCameraChanged = false;
+    const prepareCullHook = (enc, count, willSort) => renderer.prepareCull(enc, count, willSort, frameCameraChanged);
     const probeCamHook = (pass) => renderer.appendCamWaterProbe(pass);
     const appendCullHook = (pass, count, posIdx, enc, prof) => renderer.appendCull(pass, count, posIdx, true, true, enc, prof);
 
@@ -1349,6 +1362,7 @@ async function main() {
         }
       }
 
+      const hadBlocksDirty = blocksDirty;
       if (blocksDirty) syncBlocksToGpu();
 
       if (settings.fluidMode && !settings.isPaused) {
@@ -1356,6 +1370,8 @@ async function main() {
       }
 
       const cameraChanged = camera.dirty;
+      frameCameraChanged = cameraChanged;
+      const hadUniformsDirty = renderUniformsDirty;
       if (cameraChanged || renderUniformsDirty) {
         device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformsValues);
         camera.dirty = false;
@@ -1367,6 +1383,21 @@ async function main() {
       const sceneDirty = cameraChanged || sceneVisualDirty;
       sceneVisualDirty = false;
 
+      const needsFrame = !settings.isPaused
+        || pausedRenderDirty
+        || hadBlocksDirty
+        || hadUniformsDirty
+        || sceneDirty
+        || !renderer.sceneCacheValid
+        || (simulator.numParticles > 0 && !renderer.cullValid)
+        || canvas.width !== renderer.texW
+        || canvas.height !== renderer.texH;
+      pausedRenderDirty = false;
+      if (!needsFrame) {
+        requestAnimationFrame(frame);
+        return;
+      }
+
       const profileCpuStart = profileEnabled ? performance.now() : 0;
       if (gpuProfiler) gpuProfiler.beginFrame();
       const commandEncoder = device.createCommandEncoder();
@@ -1374,7 +1405,7 @@ async function main() {
       if (!settings.isPaused) {
         simulator.execute(commandEncoder, deltaTime, prepareCullHook, appendCullHook, probeCamHook, gpuProfiler);
       } else if (simulator.numParticles > 0 && (cameraChanged || !renderer.cullValid)) {
-        renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx);
+        renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx, cameraChanged);
       }
       let queuedVisReadback = false;
       if (profileVisReadbackBuf && !profileVisPending && (now - profileLastVisCopyMs) >= 250) {
@@ -1434,13 +1465,13 @@ async function main() {
           lastFpsShown = fps;
         }
         if (settings.renderScale === 'Auto' && adaptiveEnabled && !settings.isPaused && !document.hidden && autoWarmupFrames >= 45 && frameMsEma >= 0) {
-          if (frameMsEma > 50.0) {
+          if (frameMsEma > 26.0) {
             slowWindows++;
             fastWindows = 0;
             if (slowWindows >= 3 && autoLevel < AUTO_LEVELS.length - 1 && (now - lastAutoStepMs) >= 3000) {
               applyAutoLevel(autoLevel + 1, now);
             }
-          } else if (frameMsEma < 28.0) {
+          } else if (frameMsEma < 17.5) {
             fastWindows++;
             slowWindows = 0;
             if (fastWindows >= 8 && autoLevel > 0 && (now - lastAutoStepMs) >= 3000) {

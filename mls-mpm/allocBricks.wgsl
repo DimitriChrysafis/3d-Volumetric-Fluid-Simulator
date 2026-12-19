@@ -55,9 +55,10 @@ fn alloc_bricks_sub0(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let e = wg.x + wg.y * 32768u;
-    if (e >= b6_indirect.w) { return; }
     let lid = lid_v.x;
+    let e = ((wg.x + wg.y * 32768u) << 2u) + (lid >> 3u);
+    if (e >= b6_indirect.w) { return; }
+    let sub = lid & 7u;
     let orig = active_bins[e].w;
     let ox = i32(orig >> 20u);
     let oy = i32((orig >> 10u) & 1023u);
@@ -70,18 +71,11 @@ fn alloc_bricks_sub0(
     let bz0 = u32(clamp(oz - 1, 0, box_z - 1)) >> 3u;
     let bz1 = u32(clamp(oz + 6, 0, box_z - 1)) >> 3u;
 
-    let nx = bx1 - bx0 + 1u;
-    let ny = by1 - by0 + 1u;
-    let nz = bz1 - bz0 + 1u;
-    let nyz = ny * nz;
-    let total = nx * nyz;
-
-    if (lid < total) {
-        let dx = lid / nyz;
-        let rem = lid - dx * nyz;
-        let dy = rem / nz;
-        let dz = rem - dy * nz;
-        claimBrick(bx0 + dx, by0 + dy, bz0 + dz);
+    let bx = bx0 + (sub >> 2u);
+    let by = by0 + ((sub >> 1u) & 1u);
+    let bz = bz0 + (sub & 1u);
+    if (bx <= bx1 && by <= by1 && bz <= bz1) {
+        claimBrick(bx, by, bz);
     }
 }
 
@@ -90,9 +84,10 @@ fn alloc_bricks_sub1(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let e = wg.x + wg.y * 32768u;
-    if (e >= b6_indirect.w) { return; }
     let lid = lid_v.x;
+    let e = ((wg.x + wg.y * 32768u) << 2u) + (lid >> 3u);
+    if (e >= b6_indirect.w) { return; }
+    let sub = lid & 7u;
     let bb = bin_bounds[e];
     let mnx = i32((bb.x >> 20u) & 1023u);
     let mny = i32((bb.x >> 10u) & 1023u);
@@ -112,10 +107,19 @@ fn alloc_bricks_sub1(
     let nx = bx1 - bx0 + 1u;
     let ny = by1 - by0 + 1u;
     let nz = bz1 - bz0 + 1u;
+    if (nx <= 2u && ny <= 2u && nz <= 2u) {
+        let bx = bx0 + (sub >> 2u);
+        let by = by0 + ((sub >> 1u) & 1u);
+        let bz = bz0 + (sub & 1u);
+        if (bx <= bx1 && by <= by1 && bz <= bz1) {
+            claimBrick(bx, by, bz);
+        }
+        return;
+    }
+
     let nyz = ny * nz;
     let total = nx * nyz;
-
-    for (var i = lid; i < total; i += 32u) {
+    for (var i = sub; i < total; i += 8u) {
         let dx = i / nyz;
         let rem = i - dx * nyz;
         let dy = rem / nz;

@@ -52,16 +52,14 @@ struct HiZParams {
     fmin2_w: u32,
 }
 
-struct BrickMass {
-    map: array<i32, 35964>,
-    bricks: array<u32, 24576>,
-    hdr: array<u32, 4>,
-    cells: array<i32>,
+struct BrickVelF16 {
+    map: array<u32, 35964>,
+    cells: array<vec2<u32>>,
 }
 
 struct CullParams {
     particle_count: u32,
-    shell_mass_thresh: i32,
+    shell_mass_thresh: u32,
     shell_cull_enable: u32,
     pad0: u32,
 }
@@ -77,9 +75,11 @@ const MAX_SUB_CHUNKS: u32 = 64u;
 @group(0) @binding(6) var<storage, read_write> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> survive_count: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
-@group(0) @binding(9) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(9) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(10) var<storage, read_write> bin_keep: array<u32>;
 @group(0) @binding(11) var<uniform> cull_params: CullParams;
+@group(0) @binding(12) var<storage, read_write> bucket_cnts: array<atomic<u32>>;
+override depth_bucket_count: u32 = 16u;
 
 // Box corner i = (x: bit 0, y: bit 1, z: bit 2); edges along x, then y, then z
 const EDGES = array<vec2<u32>, 12>(
@@ -92,8 +92,13 @@ var<workgroup> wc: array<vec3f, 8>;     // view-space corners of the padded box
 var<workgroup> w_mode: u32;             // 0 cull, 1 keep, 2 run the row test
 var<workgroup> w_rows: vec4<i32>;       // cy0, cy1, cx0, cx1
 var<workgroup> w_pad: f32;
+var<workgroup> w_zmin: f32;
+var<workgroup> w_r: f32;
+var<workgroup> w_fplane: array<vec4f, 3>;
+var<workgroup> w_bplane: array<vec4f, 3>;
 var<workgroup> w_keep: atomic<u32>;
 var<workgroup> w_slot: u32;
+var<workgroup> w_bucket: u32;
 var<workgroup> w_open: atomic<u32>;
 
 fn depth_key(dist: f32) -> u32 {
@@ -109,13 +114,13 @@ fn splat_radius() -> f32 {
     return select(uniforms.half_size, fluid_r, uniforms.fluid_style != 0u);
 }
 
-fn load_mass(c: vec3<i32>) -> i32 {
+fn load_mass(c: vec3<i32>) -> u32 {
     let u = vec3<u32>(c);
     let bi = ((u.x >> 3u) * blocks_y + (u.y >> 3u)) * blocks_z + (u.z >> 3u);
-    let s1 = brick_mass.map[bi];
-    if (s1 <= 0) { return 0; }
-    let ci = ((u32(s1) - 1u) << 9u) | ((u.x & 7u) << 6u) | ((u.y & 7u) << 3u) | (u.z & 7u);
-    return brick_mass.cells[ci];
+    let s1 = brick_vel_f16.map[bi];
+    if (s1 == 0u) { return 0u; }
+    let ci = ((s1 - 1u) << 9u) | ((u.x & 7u) << 6u) | ((u.y & 7u) << 3u) | (u.z & 7u);
+    return brick_vel_f16.cells[ci].y >> 16u;
 }
 
 // Survivors: split [ab.y, ab.z) into 256-particle sub-chunks (<= 8 for <= 2048-particle bins)
@@ -180,10 +185,55 @@ fn row_open(cy: i32, cx_lo: i32, cx_hi: i32, pad: f32, fx: f32, fy: f32) -> bool
     let key = depth_key(max(0.01, acc.x - 0.01));
     let c0 = max(cx_lo, i32(floor(((acc.y - pad) * 0.5 + 0.5) * wf * 0.25)));
     let c1 = min(cx_hi, i32(floor(((acc.z + pad) * 0.5 + 0.5) * wf * 0.25)));
+    if (c0 > c1) {
+        return false;
+    }
+    let inv_w2 = 2.0 / wf;
+    let inv_fx = 1.0 / fx;
+    let inv_fy = 1.0 / fy;
+    let zmin = w_zmin;
+    let r = w_r;
+    let rx_pad = 1.02 * r / zmin + 0.55 * inv_w2 * inv_fx;
+    let ry_pad = 1.02 * r / zmin + 0.55 * inv_h2 * inv_fy;
+    let vy0 = (f32(cy * 4) * inv_h2 - 1.0) * inv_fy - ry_pad;
+    let vy1 = (f32((cy + 1) * 4) * inv_h2 - 1.0) * inv_fy + ry_pad;
+    var fy_max = array<f32, 3>(0.0, 0.0, 0.0);
+    var by_min = array<f32, 3>(0.0, 0.0, 0.0);
+    for (var k = 0u; k < 3u; k++) {
+        let fp = w_fplane[k];
+        if (fp.w > 0.0) { fy_max[k] = max(fp.y * vy0, fp.y * vy1) - fp.z; }
+        let bp = w_bplane[k];
+        if (bp.w > 0.0) { by_min[k] = min(bp.y * vy0, bp.y * vy1) - bp.z; }
+    }
     let row = hiz_params.off_coarse + u32(cy) * hiz_params.coarse_w;
     for (var cx = c0; cx <= c1; cx++) {
-        if (hiz[row + u32(cx)] <= key) {
-            return true;
+        let h = hiz[row + u32(cx)];
+        if (h <= key) {
+            let vx0 = (f32(cx * 4) * inv_w2 - 1.0) * inv_fx - rx_pad;
+            let vx1 = (f32((cx + 1) * 4) * inv_w2 - 1.0) * inv_fx + rx_pad;
+            var t_min = zmin;
+            var t_exit = 1e30;
+            for (var k = 0u; k < 3u; k++) {
+                let fp = w_fplane[k];
+                if (fp.w > 0.0) {
+                    let s = max(fp.x * vx0, fp.x * vx1) + fy_max[k];
+                    if (s <= 0.0) { t_min = 1e30; break; }
+                    t_min = max(t_min, fp.w / s);
+                }
+                let bp = w_bplane[k];
+                if (bp.w > 0.0) {
+                    let sb = min(bp.x * vx0, bp.x * vx1) + by_min[k];
+                    if (sb > 0.0) {
+                        t_exit = min(t_exit, bp.w / sb);
+                    }
+                }
+            }
+            if (t_min <= t_exit && t_min < 1e29) {
+                let t_key = depth_key(max(0.01, t_min - r - 0.02));
+                if (h <= t_key) {
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -252,6 +302,16 @@ fn bin_cull_body(e: u32, lid: u32) {
         }
         let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), fluid);
         let near_cull = mix(0.5, 2.8, submerge);
+        let bs = uniforms.box_size;
+        let rz = uniforms.render_z_offset;
+        let m02 = uniforms.view_matrix[0][2];
+        let m12 = uniforms.view_matrix[1][2];
+        let m22 = uniforms.view_matrix[2][2];
+        let m32 = uniforms.view_matrix[3][2];
+        let zlo = max(-(m02 * select(0.0, bs.x, m02 > 0.0) + m12 * select(0.0, bs.y, m12 > 0.0) + m22 * select(rz, bs.z + rz, m22 > 0.0) + m32), 0.5);
+        let zhi = max(-(m02 * select(0.0, bs.x, m02 < 0.0) + m12 * select(0.0, bs.y, m12 < 0.0) + m22 * select(rz, bs.z + rz, m22 < 0.0) + m32), zlo + 1.0);
+        let f_b = select(0.0, (zmin - zlo) * (f32(depth_bucket_count) / (zhi - zlo)), !bad);
+        w_bucket = min(u32(max(f_b, 0.0)), depth_bucket_count - 1u);
 
         var mode = 2u;
         if (bad) {
@@ -318,8 +378,20 @@ fn bin_cull_body(e: u32, lid: u32) {
                 } else if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 1024) {
                     mode = 1u;
                 } else {
+                    let cam_sim = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
+                    let ax = uniforms.view_matrix[0].xyz;
+                    let ay = uniforms.view_matrix[1].xyz;
+                    let az = uniforms.view_matrix[2].xyz;
+                    w_fplane[0] = select(select(vec4f(0.0), vec4f(-ax, cam_sim.x - hi.x), cam_sim.x > hi.x), vec4f(ax, lo.x - cam_sim.x), cam_sim.x < lo.x);
+                    w_fplane[1] = select(select(vec4f(0.0), vec4f(-ay, cam_sim.y - hi.y), cam_sim.y > hi.y), vec4f(ay, lo.y - cam_sim.y), cam_sim.y < lo.y);
+                    w_fplane[2] = select(select(vec4f(0.0), vec4f(-az, cam_sim.z - hi.z), cam_sim.z > hi.z), vec4f(az, lo.z - cam_sim.z), cam_sim.z < lo.z);
+                    w_bplane[0] = select(select(vec4f(0.0), vec4f(-ax, cam_sim.x - lo.x), cam_sim.x > lo.x), vec4f(ax, hi.x - cam_sim.x), cam_sim.x < lo.x);
+                    w_bplane[1] = select(select(vec4f(0.0), vec4f(-ay, cam_sim.y - lo.y), cam_sim.y > lo.y), vec4f(ay, hi.y - cam_sim.y), cam_sim.y < hi.y);
+                    w_bplane[2] = select(select(vec4f(0.0), vec4f(-az, cam_sim.z - lo.z), cam_sim.z > lo.z), vec4f(az, hi.z - cam_sim.z), cam_sim.z < lo.z);
                     w_rows = vec4<i32>(cy0, cy1, cx0, cx1);
                     w_pad = pad;
+                    w_zmin = zmin;
+                    w_r = r;
                 }
             }
         }
@@ -332,14 +404,27 @@ fn bin_cull_body(e: u32, lid: u32) {
         let pad = w_pad;
         let nrow = u32(rows.y - rows.x + 1);
         for (var ri = lid; ri < nrow; ri += 64u) {
+            if (atomicLoad(&w_keep) != 0u) { break; }
             if (row_open(rows.x + i32(ri), rows.z, rows.w, pad, fx, fy)) {
                 atomicStore(&w_keep, 1u);
+                break;
             }
         }
         workgroupBarrier();
     }
     let keep = mode == 1u || (mode == 2u && atomicLoad(&w_keep) != 0u);
-    emit_survivors(keep, ab, lid);
+    let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
+    if (keep && lid == 0u) {
+        w_slot = atomicAdd(&survive_count[0], n_sub);
+        atomicAdd(&bucket_cnts[w_bucket], n_sub);
+        atomicAdd(&bucket_cnts[depth_bucket_count + w_bucket], min(ab.z - ab.y, n_sub << 8u));
+    }
+    workgroupBarrier();
+    let slot = 1u + w_slot + lid;
+    if (keep && lid < n_sub && slot < arrayLength(&surviving)) {
+        let s0 = ab.y + (lid << 8u);
+        surviving[slot] = vec2<u32>(s0, min(s0 + 256u, ab.z) | (w_bucket << 27u));
+    }
 }
 
 @compute @workgroup_size(64)
@@ -363,6 +448,52 @@ fn bin_cull_kept(
     }
     if (workgroupUniformLoad(&w_mode) == 0u) { return; }
     bin_cull_body(e, lid);
+}
+
+fn test_shell_k(k: i32, lo_i: vec3<i32>, hi_i: vec3<i32>, thr: u32, lid: u32) {
+    let a0 = lo_i - vec3<i32>(k);
+    let a1 = hi_i + vec3<i32>(k);
+    let dim = a1 - a0 + vec3<i32>(1);
+    let dy = u32(dim.y);
+    let dz = u32(dim.z);
+    let dx_in = u32(dim.x - 2);
+    let dy_in = u32(dim.y - 2);
+    var open = false;
+    let nx = dy * dz;
+    for (var i = lid; i < nx; i += 64u) {
+        let vz = i32(i / dy);
+        let uy = i32(i - u32(vz) * dy);
+        if (load_mass(vec3<i32>(a0.x, a0.y + uy, a0.z + vz)) < thr
+            || load_mass(vec3<i32>(a1.x, a0.y + uy, a0.z + vz)) < thr) {
+            open = true;
+            break;
+        }
+    }
+    if (!open && atomicLoad(&w_open) == 0u) {
+        let ny = dx_in * dz;
+        for (var i = lid; i < ny; i += 64u) {
+            let vz = i32(i / dx_in);
+            let ux = i32(i - u32(vz) * dx_in);
+            if (load_mass(vec3<i32>(a0.x + 1 + ux, a0.y, a0.z + vz)) < thr
+                || load_mass(vec3<i32>(a0.x + 1 + ux, a1.y, a0.z + vz)) < thr) {
+                open = true;
+                break;
+            }
+        }
+    }
+    if (!open && atomicLoad(&w_open) == 0u) {
+        let nz = dx_in * dy_in;
+        for (var i = lid; i < nz; i += 64u) {
+            let vy = i32(i / dx_in);
+            let ux = i32(i - u32(vy) * dx_in);
+            if (load_mass(vec3<i32>(a0.x + 1 + ux, a0.y + 1 + vy, a0.z)) < thr
+                || load_mass(vec3<i32>(a0.x + 1 + ux, a0.y + 1 + vy, a1.z)) < thr) {
+                open = true;
+                break;
+            }
+        }
+    }
+    if (open) { atomicStore(&w_open, 1u); }
 }
 
 @compute @workgroup_size(64)
@@ -430,7 +561,7 @@ fn bin_pre_cull(
             mode = 1u;
         } else if (out_l || out_r || out_b || out_t || zmax < near_cull - 1e-3) {
             mode = 0u;
-        } else if (cull_params.shell_cull_enable != 0u && cull_params.shell_mass_thresh > 0
+        } else if (cull_params.shell_cull_enable != 0u && cull_params.shell_mass_thresh > 0u
             && fluid && cam_water.x < 0.05 && r <= 2.0) {
             // Interior candidate: away from the box walls, <= 12 cells wide (shells <= 16), camera and near plane far away
             let cam_sim = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
@@ -446,40 +577,42 @@ fn bin_pre_cull(
     let mode = workgroupUniformLoad(&w_mode);
 
     if (mode == 2u) {
-        // Every cell on the 6 faces of [lo - k, hi + k] for k = 1, 2 must be dense water (empty / solid cells have 0 mass)
         let thr = cull_params.shell_mass_thresh;
-        var open = false;
-        for (var k = 1; k <= 2; k++) {
+        let mid = (lo_i + hi_i) >> vec3<u32>(1u);
+        if (lid < 28u) {
+            let k = select(1, 2, lid >= 14u);
+            let j = select(lid, lid - 14u, lid >= 14u);
             let a0 = lo_i - vec3<i32>(k);
             let a1 = hi_i + vec3<i32>(k);
-            let dim = a1 - a0 + vec3<i32>(1);
-            for (var f = 0u; f < 6u; f++) {
-                if (open) { break; }
-                let axis = f >> 1u;
-                let fc = select(a0, a1, (f & 1u) != 0u);
-                // In-plane axes: x face (y, z), y face (x, z), z face (x, y); u on a 16-wide grid
-                let du = select(dim.x, dim.y, axis == 0u);
-                let dv = select(dim.z, dim.y, axis == 2u);
-                let n = u32(dv) << 4u;
-                for (var i = lid; i < n; i += 64u) {
-                    let u = i32(i & 15u);
-                    if (u >= du) { continue; }
-                    let v = i32(i >> 4u);
-                    var c = vec3<i32>(fc.x, a0.y + u, a0.z + v);
-                    if (axis == 1u) {
-                        c = vec3<i32>(a0.x + u, fc.y, a0.z + v);
-                    } else if (axis == 2u) {
-                        c = vec3<i32>(a0.x + u, a0.y + v, fc.z);
-                    }
-                    if (load_mass(c) < thr) {
-                        open = true;
-                        atomicStore(&w_open, 1u);
-                        break;
-                    }
+            var c: vec3<i32>;
+            if (j < 8u) {
+                c = vec3<i32>(
+                    select(a0.x, a1.x, (j & 1u) != 0u),
+                    select(a0.y, a1.y, (j & 2u) != 0u),
+                    select(a0.z, a1.z, (j & 4u) != 0u),
+                );
+            } else {
+                let f = j - 8u;
+                let s = (f & 1u) != 0u;
+                if (f < 2u) {
+                    c = vec3<i32>(select(a0.x, a1.x, s), mid.y, mid.z);
+                } else if (f < 4u) {
+                    c = vec3<i32>(mid.x, select(a0.y, a1.y, s), mid.z);
+                } else {
+                    c = vec3<i32>(mid.x, mid.y, select(a0.z, a1.z, s));
                 }
-                // Another lane already found an open cell
-                if (atomicLoad(&w_open) != 0u) { open = true; }
             }
+            if (load_mass(c) < thr) {
+                atomicStore(&w_open, 1u);
+            }
+        }
+        workgroupBarrier();
+        if (atomicLoad(&w_open) == 0u) {
+            test_shell_k(1, lo_i, hi_i, thr, lid);
+        }
+        workgroupBarrier();
+        if (atomicLoad(&w_open) == 0u) {
+            test_shell_k(2, lo_i, hi_i, thr, lid);
         }
         workgroupBarrier();
     }

@@ -3,14 +3,12 @@ override box_y: i32 = 246;
 override box_z: i32 = 318;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
-override submerge_thr: i32 = 943718;
-override submerge_center_thr: i32 = 1468006;
+override submerge_thr: u32 = 0x3B33u;
+override submerge_center_thr: u32 = 0x3D9Au;
 
-struct BrickMass {
-    map: array<i32, 35964>,
-    bricks: array<u32, 24576>,
-    hdr: array<u32, 4>,
-    cells: array<i32>,
+struct BrickVelF16 {
+    map: array<u32, 35964>,
+    cells: array<vec2<u32>>,
 }
 
 struct RenderUniforms {
@@ -35,7 +33,7 @@ struct CullParams {
     particle_count: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
+    vis_ctrl: u32,
 }
 
 struct HiZParams {
@@ -65,8 +63,9 @@ struct HiZParams {
 @group(0) @binding(3) var<storage, read_write> hiz: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<uniform> cam_water: vec4f;
-@group(0) @binding(8) var<storage, read> brick_mass: BrickMass;
+@group(0) @binding(8) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(9) var<uniform> hiz_params: HiZParams;
+@group(0) @binding(10) var<storage, read> vis_bits: array<u32>;
 
 /*PACKED_UNPACK_FNS*/
 fn unpackQ(p: vec2<u32>) -> vec3<u32> {
@@ -85,12 +84,12 @@ fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | ((0x7f800000u - bitcast<u32>(dist)) >> 7u);
 }
 
-fn load_mass(gx: i32, gy: i32, gz: i32) -> i32 {
+fn load_mass(gx: i32, gy: i32, gz: i32) -> u32 {
     let bi = ((u32(gx) >> 3u) * blocks_y + (u32(gy) >> 3u)) * blocks_z + (u32(gz) >> 3u);
-    let s1 = brick_mass.map[bi];
-    if (s1 <= 0) { return 0; }
-    let ci = ((u32(s1) - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
-    return brick_mass.cells[ci];
+    let s1 = brick_vel_f16.map[bi];
+    if (s1 == 0u) { return 0u; }
+    let ci = ((s1 - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
+    return brick_vel_f16.cells[ci].y >> 16u;
 }
 
 fn is_submerged_interior(pos_sim: vec3f) -> bool {
@@ -152,142 +151,70 @@ fn mark_bins(
 }
 
 fn mark_particle(pid: u32, alive_in: bool) {
-    var alive = alive_in;
+    if (!alive_in) { return; }
 
-    var d = 0.0;
-    var radius = 0.0;
-    var cx = 0.0;
-    var cy = 0.0;
-    var rx_px = 0.0;
-    var ry_px = 0.0;
-    var min_r = 0.0;
-    var max_key = 0u;
-    var px0 = 0;
-    var px1 = -1;
-    var py0 = 0;
-    var py1 = -1;
-    var center_idx = 0u;
-    var has_fine = false;
+    let vc = cull_params.vis_ctrl;
+    if ((vc & 1u) == 0u && (((pid >> 5u) + (vc >> 1u)) & 15u) != 0u) {
+        if (((vis_bits[pid >> 5u] >> (pid & 31u)) & 1u) == 0u) {
+            return;
+        }
+    }
 
     let pw = hiz_params.pad_w;
     let cw = hiz_params.coarse_w;
     let c_off = hiz_params.off_coarse;
 
-    if (alive) {
-        let base_r = uniforms.half_size;
-        let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-        radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
-        /*PACKED_MARK_POS*/let p_sim = unpackPos(particles[pid]);/*END_PACKED_MARK_POS*/
-        let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
-        let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
-        d = -view_pos.z;
+    let base_r = uniforms.half_size;
+    let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
+    let radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
+    /*PACKED_MARK_POS*/let p_sim = unpackPos(particles[pid]);/*END_PACKED_MARK_POS*/
+    let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
+    let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
+    let d = -view_pos.z;
 
-        let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
-        let min_d = max(radius + 0.2, mix(0.5, 2.8, submerge));
-        if (!(d > min_d && d < 50000.0)) {
-            alive = false;
-        } else {
-            let inv_d = 1.0 / d;
-            let fx = uniforms.projection_matrix[0][0];
-            let fy = uniforms.projection_matrix[1][1];
-            let nx = fx * view_pos.x * inv_d;
-            let ny = fy * view_pos.y * inv_d;
-            let rx = abs(fx) * radius * inv_d;
-            let ry = abs(fy) * radius * inv_d;
+    let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
+    let min_d = max(radius + 0.2, mix(0.5, 2.8, submerge));
+    if (!(d > min_d && d < 50000.0)) { return; }
 
-            if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) {
-                alive = false;
-            } else {
-                let wf = f32(hiz_params.w);
-                let hf = f32(hiz_params.h);
-                rx_px = rx * wf * 0.5;
-                ry_px = ry * hf * 0.5;
-                min_r = min(rx_px, ry_px);
-                if (submerge > 0.35 && is_submerged_interior(p_sim)) {
-                    alive = false;
-                } else {
-                    cx = (nx * 0.5 + 0.5) * wf;
-                    cy = (ny * 0.5 + 0.5) * hf;
-                    max_key = depth_key(max(0.01, d - radius * 0.99));
+    let inv_d = 1.0 / d;
+    let fx = uniforms.projection_matrix[0][0];
+    let fy = uniforms.projection_matrix[1][1];
+    let nx = fx * view_pos.x * inv_d;
+    let ny = fy * view_pos.y * inv_d;
+    let rx = abs(fx) * radius * inv_d;
+    let ry = abs(fy) * radius * inv_d;
 
-                    if (min_r < 0.50) {
-                        let px = i32(floor(cx));
-                        let py = i32(floor(cy));
-                        if (px >= 0 && px < i32(hiz_params.w) && py >= 0 && py < i32(hiz_params.h)) {
-                            let dx = (abs(f32(px) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
-                            let dy = (abs(f32(py) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
-                            let r2 = dx * dx + dy * dy;
-                            if (r2 < 0.985) {
-                                let idx = u32(py) * pw + u32(px);
-                                let cur = atomicLoad(&hiz[idx]);
-                                if (cur < max_key) {
-                                    let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.99));
-                                    if (cur < key) { atomicMax(&hiz[idx], key); }
-                                }
-                            }
-                        }
-                        alive = false;
-                    } else {
-                        // Pre-stamp coarse center (min_r >= 4) and fine center (min_r < 10) before intra-WG storageBarrier
-                        if (min_r >= 4.0) {
-                            let cu = cx * 0.25;
-                            let cv = cy * 0.25;
-                            let cr_x = rx_px * 0.25;
-                            let cr_y = ry_px * 0.25;
-                            let ccx4 = clamp(i32(floor(cu)), 0, i32(cw) - 1);
-                            let ccy4 = clamp(i32(floor(cv)), 0, i32(hiz_params.coarse_h) - 1);
-                            let cidx4 = c_off + u32(ccy4) * cw + u32(ccx4);
-                            let cur4 = atomicLoad(&hiz[cidx4]);
-                            if (cur4 >= max_key) {
-                                alive = false;
-                            } else {
-                                let dxc4 = (abs(f32(ccx4) + 0.5 - cu) + 0.5) / cr_x;
-                                let dyc4 = (abs(f32(ccy4) + 0.5 - cv) + 0.5) / cr_y;
-                                let r2c4 = dxc4 * dxc4 + dyc4 * dyc4;
-                                if (r2c4 < 0.96) {
-                                    let ck4 = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c4) * 0.98));
-                                    if (cur4 < ck4) { atomicMax(&hiz[cidx4], ck4); }
-                                }
-                            }
-                        }
-                        if (alive && min_r < 10.0) {
-                            let px_i = i32(floor(cx));
-                            let py_i = i32(floor(cy));
-                            px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
-                            px1 = min(i32(hiz_params.w) - 1, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
-                            py0 = max(0, max(i32(ceil(cy - ry_px - 0.52)), py_i - 8));
-                            py1 = min(i32(hiz_params.h) - 1, min(i32(floor(cy + ry_px - 0.48)), py_i + 8));
-                            if (px0 <= px1 && py0 <= py1) {
-                                let ccx = clamp(px_i, px0, px1);
-                                let ccy = clamp(py_i, py0, py1);
-                                center_idx = u32(ccy) * pw + u32(ccx);
-                                let cur0 = atomicLoad(&hiz[center_idx]);
-                                if (cur0 >= max_key) {
-                                    alive = false;
-                                } else {
-                                    has_fine = true;
-                                    let dxc = (abs(f32(ccx) + 0.5 - cx) + 0.02) / rx_px;
-                                    let dyc = (abs(f32(ccy) + 0.5 - cy) + 0.02) / ry_px;
-                                    let r2c = dxc * dxc + dyc * dyc;
-                                    if (r2c < 0.985) {
-                                        let ck = depth_key(max(0.01, d - radius * sqrt(1.0 - r2c) * 0.99));
-                                        if (cur0 < ck) { atomicMax(&hiz[center_idx], ck); }
-                                    }
-                                }
-                            } else if (min_r < 4.0) {
-                                alive = false;
-                            }
-                        }
-                    }
+    if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) { return; }
+    if (submerge > 0.35 && is_submerged_interior(p_sim)) { return; }
+
+    let wf = f32(hiz_params.w);
+    let hf = f32(hiz_params.h);
+    let rx_px = rx * wf * 0.5;
+    let ry_px = ry * hf * 0.5;
+    let min_r = min(rx_px, ry_px);
+    let cx = (nx * 0.5 + 0.5) * wf;
+    let cy = (ny * 0.5 + 0.5) * hf;
+    let max_key = depth_key(max(0.01, d - radius * 0.99));
+
+    if (min_r < 0.50) {
+        let px = i32(floor(cx));
+        let py = i32(floor(cy));
+        if (px >= 0 && px < i32(hiz_params.w) && py >= 0 && py < i32(hiz_params.h)) {
+            let dx = (abs(f32(px) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
+            let dy = (abs(f32(py) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
+            let r2 = dx * dx + dy * dy;
+            if (r2 < 0.985) {
+                let idx = u32(py) * pw + u32(px);
+                let cur = atomicLoad(&hiz[idx]);
+                if (cur < max_key) {
+                    let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.99));
+                    if (cur < key) { atomicMax(&hiz[idx], key); }
                 }
             }
         }
+        return;
     }
 
-    storageBarrier();
-    if (!alive) { return; }
-
-    // Close-up 4-tier O(1) screen-clamped stamping (mega 64px -> super 16px -> coarse 4px -> fine 1px exact)
     if (min_r >= 4.0) {
         if (min_r >= 16.0) {
             let cmx_c = u32(clamp(i32(floor(cx * 0.015625)), 0, i32(hiz_params.mega_w) - 1));
@@ -299,7 +226,15 @@ fn mark_particle(pid: u32, alive_in: bool) {
             if (atomicLoad(&hiz[hiz_params.off_super + csy_c * hiz_params.super_w + csx_c]) >= max_key) { return; }
         }
 
-        // Tier 4: mega (1 cell = 64x64 fine pixels)
+        let cu = cx * 0.25;
+        let cv = cy * 0.25;
+        let cr_x = rx_px * 0.25;
+        let cr_y = ry_px * 0.25;
+        let ccx4 = clamp(i32(floor(cu)), 0, i32(cw) - 1);
+        let ccy4 = clamp(i32(floor(cv)), 0, i32(hiz_params.coarse_h) - 1);
+        let cidx4 = c_off + u32(ccy4) * cw + u32(ccx4);
+        if (atomicLoad(&hiz[cidx4]) >= max_key) { return; }
+
         if (min_r >= 64.0) {
             let mu = cx * 0.015625;
             let mv = cy * 0.015625;
@@ -339,7 +274,6 @@ fn mark_particle(pid: u32, alive_in: bool) {
             if (min_r >= 96.0) { return; }
         }
 
-        // Tier 3: super (1 cell = 16x16 fine pixels)
         if (min_r >= 16.0) {
             let su = cx * 0.0625;
             let sv = cy * 0.0625;
@@ -379,21 +313,11 @@ fn mark_particle(pid: u32, alive_in: bool) {
             if (min_r >= 24.0) { return; }
         }
 
-        // Tier 2: coarse (1 cell = 4x4 fine pixels)
-        let cu = cx * 0.25;
-        let cv = cy * 0.25;
-        let cr_x = rx_px * 0.25;
-        let cr_y = ry_px * 0.25;
         let cx0 = max(0, i32(ceil(cu - cr_x)));
         let cx1 = min(i32(cw) - 1, i32(floor(cu + cr_x)) - 1);
         let cy0 = max(0, i32(ceil(cv - cr_y)));
         let cy1 = min(i32(hiz_params.coarse_h) - 1, i32(floor(cv + cr_y)) - 1);
         if (cx0 <= cx1 && cy0 <= cy1) {
-            let ccx = clamp(i32(floor(cu)), cx0, cx1);
-            let ccy = clamp(i32(floor(cv)), cy0, cy1);
-            if (atomicLoad(&hiz[c_off + u32(ccy) * cw + u32(ccx)]) > max_key) {
-                return;
-            }
             let inv_crx = 1.0 / cr_x;
             let inv_cry = 1.0 / cr_y;
             for (var cy_i = cy0; cy_i <= cy1; cy_i++) {
@@ -421,9 +345,16 @@ fn mark_particle(pid: u32, alive_in: bool) {
         if (min_r >= 10.0) { return; }
     }
 
-    // Tier 0: pixel-center exact fine cover (W x H in padW x padH)
-    if (!has_fine) { return; }
-    if (atomicLoad(&hiz[center_idx]) > max_key) { return; }
+    let px_i = i32(floor(cx));
+    let py_i = i32(floor(cy));
+    let px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
+    let px1 = min(i32(hiz_params.w) - 1, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
+    let py0 = max(0, max(i32(ceil(cy - ry_px - 0.52)), py_i - 8));
+    let py1 = min(i32(hiz_params.h) - 1, min(i32(floor(cy + ry_px - 0.48)), py_i + 8));
+    if (px0 > px1 || py0 > py1) { return; }
+    let ccx = clamp(px_i, px0, px1);
+    let ccy = clamp(py_i, py0, py1);
+    if (atomicLoad(&hiz[u32(ccy) * pw + u32(ccx)]) >= max_key) { return; }
 
     let inv_rx = 1.0 / rx_px;
     let inv_ry = 1.0 / ry_px;
@@ -452,14 +383,8 @@ fn mark_particle(pid: u32, alive_in: bool) {
 
 struct VertexOutput {
     @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) @interpolate(flat) view_z: f32,
-    @location(2) @interpolate(flat) color_rim: /*F16_COLOR_T*/vec4f/*END_F16_COLOR_T*/,
-}
-
-struct FragmentOutput {
-    @location(0) frag_color: vec4f,
-    @builtin(frag_depth) frag_depth: f32,
+    @location(0) uv: /*F16_UV_T*/vec2f/*END_F16_UV_T*/,
+    @location(1) @interpolate(flat) color_rim: /*F16_COLOR_T*/vec4f/*END_F16_COLOR_T*/,
 }
 
 const QUAD_CORNERS = array<vec2f, 4>(
@@ -469,10 +394,11 @@ const QUAD_CORNERS = array<vec2f, 4>(
     vec2f(-1.0,  1.0),
 );
 
-// Pre-scaled by directional weights (0.8, 0.4, 0.3)
-const LIGHT1_SCALED = vec3f(0.46188022, 0.46188022, 0.46188022);
-const LIGHT2_SCALED = vec3f(-0.16329932, 0.32659863, -0.16329932);
-const LIGHT3_SCALED = vec3f(0.0, -0.26832816, 0.13416408);
+const L1_S = 0.46188022;
+const L2_X = -0.16329932;
+const L2_Y = 0.32659863;
+const L3_Y = -0.26832816;
+const L3_Z = 0.13416408;
 
 // rect (unorm8x4 x0, x1, y0, y1) clips the quad to the open Hi-Z tiles found by prepare (0xFF00FF00 = full quad)
 @vertex
@@ -488,26 +414,29 @@ fn vs(
     /*END_PACKED_VS_POS*/
     let k = QUAD_CORNERS[vertex_index];
     let b = rect * 2.0 - 1.0;
-    let c = vec2f(select(b.x, b.y, k.x > 0.0), select(b.z, b.w, k.y > 0.0));
+    let c = select(b.xz, b.yw, k > vec2f(0.0));
     var out_position = vec4f(0.0, 0.0, 2.0, 1.0);
     var rim_fade = 0.0;
     if (view_position.z < -0.5) {
         let p = uniforms.projection_matrix;
-        let vx = view_position.x + c.x * uniforms.half_size;
-        let vy = view_position.y + c.y * uniforms.half_size;
+        let r = uniforms.half_size;
         let vz = view_position.z;
-        out_position = vec4f(p[0][0] * vx, p[1][1] * vy, p[2][2] * vz + p[3][2], -vz);
-        let px_r = abs(p[1][1]) * uniforms.half_size / (-vz * uniforms.texel_size.y * 2.0);
-        rim_fade = smoothstep(0.65, 1.8, px_r);
+        let z_front = min(vz + r, -0.501);
+        out_position = vec4f(p[0][0] * (view_position.x + c.x * r), p[1][1] * (view_position.y + c.y * r), (p[2][2] * z_front + p[3][2]) * (vz / z_front), -vz);
+        if (uniforms.fluid_params.y > 0.0) {
+            let px_r = abs(p[1][1]) * r / (-vz * uniforms.texel_size.y * 2.0);
+            rim_fade = smoothstep(0.65, 1.8, px_r);
+        }
     }
     return VertexOutput(
-        out_position, c, view_position.z,
+        out_position, /*F16_UV_OUT*/c/*END_F16_UV_OUT*/,
         /*F16_COLOR_OUT*/vec4f(color_rim.rgb * uniforms.fluid_params.x, color_rim.a * uniforms.fluid_params.y * rim_fade)/*END_F16_COLOR_OUT*/,
     );
 }
 
 @fragment
-fn fs(input: VertexOutput) -> FragmentOutput {
+fn fs(input: VertexOutput) -> @location(0) vec4f {
+    /*F16_FS_SHADE*/
     let normalxy = input.uv;
     let r2 = dot(normalxy, normalxy);
     if (!(r2 <= 1.0)) {
@@ -515,29 +444,18 @@ fn fs(input: VertexOutput) -> FragmentOutput {
     }
     let normalz = sqrt(1.0 - r2);
 
-    let vz = input.view_z + normalz * uniforms.half_size;
-    if (!(vz < -0.5)) {
-        discard;
-    }
-    let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
-
-    /*F16_FS_SHADE*/
     let ca = uniforms.fluid_params.z;
     let sa = uniforms.fluid_params.w;
-    let l1 = vec3f(LIGHT1_SCALED.x * ca - LIGHT1_SCALED.z * sa, LIGHT1_SCALED.y, LIGHT1_SCALED.x * sa + LIGHT1_SCALED.z * ca);
-    let l2 = vec3f(LIGHT2_SCALED.x * ca - LIGHT2_SCALED.z * sa, LIGHT2_SCALED.y, LIGHT2_SCALED.x * sa + LIGHT2_SCALED.z * ca);
-    let normal = vec3f(normalxy, normalz);
+    let cm = ca - sa;
+    let cp = ca + sa;
     let total_lighting = 0.4
-        + max(0.0, dot(normal, l1))
-        + max(0.0, dot(normal, l2))
-        + max(0.0, dot(normal, LIGHT3_SCALED));
+        + max(0.0, normalxy.x * (L1_S * cm) + normalxy.y * L1_S + normalz * (L1_S * cp))
+        + max(0.0, normalxy.x * (L2_X * cm) + normalxy.y * L2_Y + normalz * (L2_X * cp))
+        + max(0.0, normalxy.y * L3_Y + normalz * L3_Z);
 
     let rim_base = 1.0 - normalz;
     let rim_lighting = rim_base * rim_base * input.color_rim.a;
 
-    return FragmentOutput(
-        vec4f(input.color_rim.rgb * total_lighting + vec3f(rim_lighting), 1.0),
-        frag_depth,
-    );
+    return vec4f(input.color_rim.rgb * total_lighting + vec3f(rim_lighting), 1.0);
     /*END_F16_FS_SHADE*/
 }

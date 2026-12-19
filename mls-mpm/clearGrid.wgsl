@@ -20,14 +20,18 @@ override blocks_z: u32 = 40u;
 @group(0) @binding(1) var<storage, read_write> brick_mass: BrickMass;
 @group(0) @binding(2) var<storage, read_write> next_indirect: array<u32, 3>;
 @group(0) @binding(3) var<storage, read_write> brick_vel_f16: BrickVelMap;
+@group(0) @binding(4) var<storage, read> prev_indirect: array<u32, 3>;
 
-@compute @workgroup_size(8, 4, 8)
-fn clearGrid(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) local_id: vec3<u32>,
-) {
-    let slot = wg_id.x;
-    if (local_id.x == 0u && local_id.y == 0u && local_id.z == 0u) {
+@compute @workgroup_size(64)
+fn clearMap(@builtin(global_invocation_id) id: vec3<u32>) {
+    let gid = id.x;
+    if (gid == 0u) {
+        brick_mass.hdr[0] = 0u;
+        brick_mass.hdr[1] = 0u;
+        next_indirect[0] = 0u;
+    }
+    let n = prev_indirect[0];
+    for (var slot = gid; slot < n; slot += 4096u) {
         let packed = brick_mass.bricks[slot];
         let bx = packed >> 16u;
         let by = (packed >> 8u) & 255u;
@@ -35,18 +39,5 @@ fn clearGrid(
         let block_idx = (bx * blocks_y + by) * blocks_z + bz;
         brick_mass.map[block_idx] = 0;
         brick_vel_f16.map[block_idx] = 0u;
-        if (slot == 0u) {
-            brick_mass.hdr[0] = 0u;
-            brick_mass.hdr[1] = 0u;
-            next_indirect[0] = 0u;
-        }
     }
-
-    let base = slot << 9u;
-    let loc0 = (local_id.z << 6u) | (local_id.y << 3u) | local_id.x;
-
-    let i0 = base | loc0;
-    brick_mass.cells[i0] = 0;
-    let i1 = i0 + 32u;
-    brick_mass.cells[i1] = 0;
 }
