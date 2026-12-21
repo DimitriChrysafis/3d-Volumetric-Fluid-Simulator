@@ -54,16 +54,6 @@ export function fromFlumeLocalInto(x, qy, qz, trig, out) {
   return out;
 }
 
-export function toFlumeLocal(p, trig) {
-  const dy = p[1] - FLUME_MID_Y;
-  const dz = p[2] - FLUME_MID_Z;
-  return [
-    p[0] - FLUME_CENTER_X,
-    dy * trig.cos + dz * trig.sin,
-    -dy * trig.sin + dz * trig.cos,
-  ];
-}
-
 export function clampBlockLocal(x, s, halfX = 14.4, halfZ = 4.2) {
   const minX = FLUME_CENTER_X - FLUME_HALF_W + halfX;
   const maxX = FLUME_CENTER_X + FLUME_HALF_W - halfX;

@@ -7,8 +7,6 @@
 // 4. Fluid Mode: Optional BG+Ducks pass (skipped when 0 ducks) -> 5 B/px Fluid Depth+Speed pass (r8 + depth32f) ->
 //                GPU-Driven strided Thickness w/ quarter-res Early-Z -> Tiled Compute Narrow-Range Filter -> f16/f32 Water Composite
 
-import { FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216b';
-
 // brick_mass cells are scaled by fp * particleMass in p2g_1, so rest-density water is REST_DENSITY * fp per cell
 // at every particle count (mirrors mls-mpm.js restDensity)
 const REST_DENSITY = 4.0;
@@ -47,7 +45,7 @@ export class FluidRenderer {
         this.boxX = Math.trunc(boxX);
         this.boxY = Math.trunc(boxY);
         this.boxZ = Math.trunc(boxZ);
-        this.clearColor = { r: 0.89, g: 0.92, b: 0.95, a: 1.0 };
+        this.clearColor = { r: 0.10, g: 0.15, b: 0.22, a: 1.0 };
         this.lastParticleCount = -1;
         this.lastCullPosIdx = 0;
         this.cullParamsData = new Uint32Array(4);
@@ -78,8 +76,7 @@ export class FluidRenderer {
         this.packedPositions = opts?.packedPositions !== false;
         this.shellCull = opts?.shellCull !== false;
         this.fastCaustics = opts?.fastCaustics !== false;
-        this.thickStrideOpt = [2, 4, 8].includes(opts?.thickStride) ? opts.thickStride : 0;
-        this.densityScale = opts?.densityScale ?? 1.0;
+        this.thickStrideOpt = [1, 2, 4, 8].includes(opts?.thickStride) ? opts.thickStride : 0;
         this.visIdx = 0;
         this.visMarkIdx = 0;
         this.visValid = false;
@@ -102,10 +99,6 @@ export class FluidRenderer {
         this.particleCapacity = bins.particleCapacity || opts?.particleCapacity || Math.floor(posBufs[0].size / posStride);
         // Bin bounds are trusted only after a live sim frame wrote them for the current particle set
         this.binsValid = false;
-    }
-
-    get visibleBuffer() {
-        return this.posBufs[this.lastCullPosIdx ^ 1];
     }
 
     async initialize() {
@@ -1258,7 +1251,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         this._hiZBuildModule = hiZBuildModule;
         this._ssfrModule = ssfrModule;
         this._ssfrSplatPipelineLayout = ssfrSplatPipelineLayout;
-        this._isHighCapacity = isHighCapacity;
         this._thickStride = thick.stride;
 
         [
@@ -1681,15 +1673,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         this.fastSmooth = !!on;
     }
 
-    setShellCull(on) {
-        this.shellCull = !!on;
-    }
-
-    // Informational: cell mass is normalized by particleMass, so the shell threshold does not scale with density
-    setDensityScale(scale) {
-        if (Number.isFinite(scale) && scale > 0) this.densityScale = scale;
-    }
-
     get shellMassThreshold() {
         return f32ToF16Bits(SHELL_DENSITY_FRAC * REST_DENSITY);
     }
@@ -1928,7 +1911,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             });
             this._thickStride = thick.stride;
         }
-        this._isHighCapacity = isHighCapacity;
 
         this.lastCullPosIdx = 0;
         this.invalidateCull();
@@ -1941,10 +1923,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 if (oldVisBits) for (const b of oldVisBits) b.destroy();
             }).catch(() => {});
         }
-    }
-
-    invalidateSceneCache() {
-        this.sceneCacheValid = false;
     }
 
     invalidateCull() {

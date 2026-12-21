@@ -33,7 +33,6 @@ export class Camera {
         this.minDistance = 28;
         this.maxDistance = 900;
         this.target = [0, 0, 0];
-        this.zoomRate = 10;
 
         // Right-handed FPS Free-Fly state (yaw=0, pitch=0 faces -Z)
         this.yaw = 0;
@@ -418,10 +417,6 @@ export class Camera {
         this._notifyState();
     }
 
-    setCameraMode(mode, opts) {
-        this.setMode(mode, opts);
-    }
-
     setProjection(canvasElement, fov) {
         this.fov = fov;
         const aspect = Math.max(0.1, canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight));
@@ -449,11 +444,10 @@ export class Camera {
         this.recalculateView();
     }
 
-    reset(canvasElement, initDistance, target, fov, zoomRate, xTheta = 0.56 + Math.PI, yTheta = -0.52) {
+    reset(canvasElement, initDistance, target, fov, xTheta = 0.56 + Math.PI, yTheta = -0.52) {
         const prevMode = this.mode;
         this.fov = fov;
         this.target = [target[0], target[1], target[2]];
-        this.zoomRate = zoomRate;
         this.currentXtheta = xTheta;
         this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, yTheta));
         this.currentDistance = Math.max(28, Math.min(900, initDistance));

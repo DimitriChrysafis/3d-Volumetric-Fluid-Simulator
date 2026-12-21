@@ -70,8 +70,8 @@ const CUBE_IDX = array<u32, 36>(
     1u, 2u, 6u, 1u, 6u, 5u,
 );
 
-const BASE_LIGHT_A = vec3f( 0.45288502, 0.78500070,  0.42269269);
-const BASE_LIGHT_B = vec3f(-0.62108785, 0.45078958, -0.64112294);
+const BASE_LIGHT_A = vec3f( 0.6202, 0.6202,  0.4802);
+const BASE_LIGHT_B = vec3f(-0.6514, 0.4209, -0.6313);
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
@@ -255,7 +255,7 @@ fn duckNormalLocal(q: vec3f) -> vec3f {
 
 fn duckSkyY(ry: f32) -> vec3f {
     let t = clamp(ry * 0.5 + 0.5, 0.0, 1.0);
-    return mix(vec3f(0.76, 0.82, 0.88), vec3f(0.60, 0.74, 0.88), t);
+    return mix(vec3f(0.18, 0.25, 0.35), vec3f(0.09, 0.17, 0.29), t);
 }
 
 struct DuckOut {
@@ -377,8 +377,8 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let fresnel = om * om * om * sqrt(om);
     let env = duckSkyY(dot(input.up_eps.xyz, reflect(rd_l, n_loc)));
 
-    let lit = albedo * (vec3f(0.40, 0.42, 0.45) + vec3f(1.0, 0.97, 0.90) * diff_a * 0.88 + vec3f(0.55, 0.68, 0.85) * diff_b * 0.30);
-    let col = mix(lit, env, 0.08 + 0.24 * fresnel) + vec3f(1.0, 0.99, 0.96) * spec;
+    let lit = albedo * (vec3f(0.22, 0.28, 0.38) + vec3f(1.0, 0.91, 0.78) * diff_a * 1.08 + vec3f(0.45, 0.62, 0.84) * diff_b * 0.34);
+    let col = mix(lit, env, 0.08 + 0.24 * fresnel) + vec3f(1.0, 0.95, 0.86) * spec;
 
     let vz = dot(input.vz_plane.xyz, q_hit) + input.vz_plane.w;
     if (!(vz < -0.5)) { discard; }

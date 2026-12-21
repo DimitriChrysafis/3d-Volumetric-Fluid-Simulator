@@ -29,8 +29,8 @@ const FULLSCREEN_VERTS = array<vec2f, 3>(
     vec2f(-1.0,  3.0),
 );
 
-const BASE_LIGHT_A = vec3f( 0.45288502, 0.78500070,  0.42269269);
-const BASE_LIGHT_B = vec3f(-0.62108785, 0.45078958, -0.64112294);
+const BASE_LIGHT_A = vec3f( 0.6202, 0.6202,  0.4802);
+const BASE_LIGHT_B = vec3f(-0.6514, 0.4209, -0.6313);
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(1) var<uniform> blocks: BlockUniforms;
@@ -123,10 +123,11 @@ fn safeInvDir(d: vec3f) -> vec3f {
 
 fn studioSky(rd: vec3f, sun_dir: vec3f) -> vec3f {
     let y = clamp(rd.y, -1.0, 1.0);
-    let horizon = vec3f(0.90, 0.93, 0.96);
-    let zenith = vec3f(0.68, 0.78, 0.89);
-    let nadir = vec3f(0.82, 0.85, 0.89);
-    var col = select(mix(horizon, nadir, -y), mix(horizon, zenith, y), y > 0.0);
+    let horizon = vec3f(0.36, 0.48, 0.62);
+    let zenith = vec3f(0.09, 0.16, 0.28);
+    let nadir = vec3f(0.08, 0.11, 0.16);
+    let y_curve = sqrt(max(y, 0.0));
+    var col = select(mix(horizon, nadir, sqrt(max(-y, 0.0))), mix(horizon, zenith, y_curve), y > 0.0);
     let s = max(dot(rd, sun_dir), 0.0);
     let s2 = s * s;
     let s4 = s2 * s2;
@@ -137,7 +138,9 @@ fn studioSky(rd: vec3f, sun_dir: vec3f) -> vec3f {
     let s45 = s44 * s;
     let s90 = s45 * s45;
     let s180 = s90 * s90;
-    col += vec3f(1.0, 0.98, 0.94) * (s28 * 0.22 + s180 * 0.45);
+    let horiz_band = exp2(-abs(y) * 5.2);
+    col += vec3f(0.96, 0.68, 0.42) * (s4 * horiz_band * 0.34);
+    col += vec3f(1.0, 0.93, 0.80) * (s28 * 0.26 + s180 * 0.82);
     return col;
 }
 
@@ -349,12 +352,12 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
                 h = min(h, evalSingleWoodBlockLocal(px, q, blocks.items[idx]));
             }
         }
-        if (h < 0.07) { return 0.30; }
+        if (h < 0.07) { return 0.18; }
         res = min(res, 7.0 * h / t);
         t += clamp(h, 1.4, 24.0);
         if (t > t_hi) { break; }
     }
-    return clamp(res, 0.30, 1.0);
+    return clamp(res, 0.18, 1.0);
 }
 
 // Bit-exact flat-deck & isolated upper-plank AO fast-out + plank pre-mask
@@ -413,22 +416,24 @@ fn woodGrain(p: vec3f) -> f32 {
 
 fn materialAlbedo(mat: f32, p: vec3f) -> vec4f {
     if (mat == MAT_SLATE) {
-        let subtle = 0.95 + 0.03 * sin(p.y * 0.45 + sin(p.x * 0.09) * 1.4) + 0.02 * sin(p.x * 0.15 + p.z * 0.12);
-        return vec4f(vec3f(0.24, 0.27, 0.32) * subtle, 0.10);
+        let strata = 0.08 * sin(p.y * 0.34 + sin(p.z * 0.08 + p.x * 0.06) * 1.6);
+        let micro = 0.04 * sin(p.x * 0.19 + p.z * 0.17) + 0.025 * sin(p.y * 1.35 + p.x * 0.09);
+        let subtle = 0.96 + strata + micro;
+        return vec4f(vec3f(0.14, 0.17, 0.22) * subtle, 0.16);
     }
     if (mat == MAT_TRIM) {
-        return vec4f(vec3f(0.86, 0.84, 0.80), 0.06);
+        return vec4f(vec3f(0.60, 0.59, 0.56), 0.08);
     }
     if (mat == MAT_OAK) {
-        return vec4f(vec3f(0.76, 0.59, 0.38) * woodGrain(p), 0.06);
+        return vec4f(vec3f(0.72, 0.50, 0.26) * woodGrain(p), 0.06);
     }
     if (mat == MAT_CEDAR) {
-        return vec4f(vec3f(0.68, 0.46, 0.28) * woodGrain(p + vec3f(7.0)), 0.06);
+        return vec4f(vec3f(0.60, 0.34, 0.18) * woodGrain(p + vec3f(7.0)), 0.06);
     }
     if (mat == MAT_WALNUT) {
-        return vec4f(vec3f(0.52, 0.36, 0.24) * woodGrain(p + vec3f(13.0)), 0.08);
+        return vec4f(vec3f(0.36, 0.23, 0.15) * woodGrain(p + vec3f(13.0)), 0.08);
     }
-    return vec4f(vec3f(0.75), 0.0);
+    return vec4f(vec3f(0.55), 0.0);
 }
 
 struct SceneOut {
@@ -555,10 +560,10 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     if (hit_floor) {
         let sky = studioSky(rd, light_a);
         let sh = calcSoftShadow(p + vec3f(0.0, 0.3, 0.0), light_a, input.q_light_a, input.q_light_inv, input.w_light_inv, input.plank_r0, input.plank_r1);
-        let floor_base = vec3f(0.88, 0.90, 0.93);
-        let lit = floor_base * (0.70 + 0.30 * sh);
-        let fog = 1.0 - exp2(-best_t * 0.002019773);
-        color = mix(lit, sky, clamp(fog, 0.0, 0.92));
+        let floor_base = vec3f(0.11, 0.14, 0.19);
+        let lit = floor_base * (0.48 + 0.56 * sh) + vec3f(0.032, 0.026, 0.018) * sh;
+        let fog = 1.0 - exp2(-best_t * 0.0022);
+        color = mix(lit, sky, clamp(fog, 0.0, 0.94));
     } else {
         // 0-tap exact analytic normal from winning rounded box!
         var nor: vec3f;
@@ -596,8 +601,8 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         let fresnel = om2 * om2;
         let refl_mix = mix(0.03 + 0.12 * fresnel, 0.40 + 0.42 * fresnel, metallic);
 
-        let diffuse_lit = albedo * (vec3f(0.35, 0.39, 0.44) * ao + vec3f(1.0, 0.98, 0.94) * diff_a * 0.85 * sh + vec3f(0.58, 0.70, 0.84) * diff_b * 0.30);
-        color = mix(diffuse_lit, env, refl_mix) + vec3f(1.0, 0.98, 0.95) * spec;
+        let diffuse_lit = albedo * (vec3f(0.20, 0.26, 0.36) * ao + vec3f(1.0, 0.90, 0.76) * diff_a * 1.12 * sh + vec3f(0.42, 0.60, 0.85) * diff_b * 0.34);
+        color = mix(diffuse_lit, env, refl_mix) + vec3f(1.0, 0.94, 0.84) * spec;
 
         let b_idx = best_bid - 1;
         if (b_idx >= 0 && u32(b_idx) < min(blocks.count, 8u)) {

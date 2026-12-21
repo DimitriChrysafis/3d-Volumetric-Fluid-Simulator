@@ -178,16 +178,6 @@ fn prepare(
     let n_chunks = surviving[0].x;
     let chunk_lin = wg.x + wg.y * 32768u;
 
-    // Camera-aware F2B traversal emits visible spheres front-to-back (X > Y > Z priority):
-    // reversed views walk the surviving sub-chunks and their lanes backwards
-    let v02 = uniforms.view_matrix[0][2];
-    let v12 = uniforms.view_matrix[1][2];
-    let rev = select(
-        select(uniforms.view_matrix[2][2] > 0.0, v12 > 0.0, abs(v12) >= 0.15),
-        v02 > 0.0,
-        abs(v02) >= 0.15,
-    );
-
     let base_r = uniforms.half_size;
     let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
     let radius = select(base_r, fluid_r, is_fluid);

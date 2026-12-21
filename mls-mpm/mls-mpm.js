@@ -1,8 +1,6 @@
 import { numParticlesMax, FIXED_POINT_MULTIPLIER } from '../common.js?v=20261216b';
 import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216b';
 
-export const mlsmpmParticleStructSize = 24;
-
 const _f32 = new Float32Array(1);
 const _u32 = new Uint32Array(_f32.buffer);
 function f32ToF16Bits(x) {

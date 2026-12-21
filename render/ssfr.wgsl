@@ -39,8 +39,8 @@ const FULLSCREEN_VERTS = array<vec2f, 3>(
     vec2f(-1.0,  3.0),
 );
 
-const BASE_SUN_DIR  = vec3f( 0.45288502, 0.78500070,  0.42269269);
-const BASE_FILL_DIR = vec3f(-0.62108785, 0.45078958, -0.64112294);
+const BASE_SUN_DIR  = vec3f( 0.6202, 0.6202,  0.4802);
+const BASE_FILL_DIR = vec3f(-0.6514, 0.4209, -0.6313);
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 
@@ -391,13 +391,14 @@ fn water_caustics(bg_wp: vec3f, t: f32) -> f32 {
     return r4 * (0.1779841 + r * (1.1660563 + r * (-0.4684096 + r * 0.12441)));
 }
 
-// Clean daylight studio sky matching scene.wgsl with exact squaring-chain sun halo (0.0 LSB diff)
+// Studio sky matching scene.wgsl with warm sun horizon glow and squaring-chain sun halo
 fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> c3 {
-    let y = cf(clamp(rd.y, -1.0, 1.0));
-    let horizon = c3(0.94, 0.97, 1.00);
-    let zenith = c3(0.46, 0.67, 0.90);
-    let nadir = c3(0.70, 0.78, 0.86);
-    var col = select(mix(horizon, nadir, -y), mix(horizon, zenith, y), y > cf(0.0));
+    let y = clamp(rd.y, -1.0, 1.0);
+    let horizon = c3(0.36, 0.48, 0.62);
+    let zenith = c3(0.09, 0.16, 0.28);
+    let nadir = c3(0.08, 0.11, 0.16);
+    let y_curve = cf(sqrt(max(y, 0.0)));
+    var col = select(mix(horizon, nadir, cf(sqrt(max(-y, 0.0)))), mix(horizon, zenith, y_curve), y > 0.0);
     let s = max(dot(rd, sun_dir), 0.0);
     let s2 = s * s;
     let s4 = s2 * s2;
@@ -409,7 +410,9 @@ fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> c3 {
     let s45 = s44 * s;
     let s90 = s45 * s45;
     let s180 = s90 * s90;
-    col += c3(1.0, 0.98, 0.92) * cf(s22 * 0.32 + s180 * 0.95);
+    let horiz_band = exp2(-abs(y) * 5.2);
+    col += c3(0.96, 0.68, 0.42) * cf(s4 * horiz_band * 0.36);
+    col += c3(1.0, 0.93, 0.80) * cf(s22 * 0.34 + s180 * 1.15);
     return col;
 }
 
@@ -750,12 +753,12 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
             let caust = water_caustics(bg_wp, t);
             let depth_fade = smoothstep(0.12, 1.6, refr_geo_depth) * exp2(-refr_geo_depth * 0.06059319);
             let sun_fac = clamp(n_world.y * 0.65 + 0.35, 0.0, 1.0);
-            let caust_dist = mix(0.95, 0.25, smoothstep(100.0, 320.0, d0));
+            let caust_dist = mix(0.58, 0.14, smoothstep(100.0, 320.0, d0));
             bg_col += c3(0.82, 0.97, 1.00) * (cf(caust * depth_fade * sun_fac * caust_dist) * light_intensity);
         }
 
         // --- 5. Single-exp2 Beer-Lambert Transmission (exact 75:20:8 ratio) + SSS ---
-        let e1 = exp2(-eff_depth * 0.0016735262);
+        let e1 = exp2(-eff_depth * 0.0022);
         let e2 = e1 * e1;
         let e4 = e2 * e2;
         let e8 = e4 * e4;
@@ -768,17 +771,17 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
 
         let ndl_sun = cf(max(dot(n_world, sun_dir), 0.0));
         let ndl_fill = cf(max(dot(n_world, fill_dir), 0.0));
-        let scatter_col = c3(0.03, 0.34, 0.48) * ((cf(0.48) + cf(0.52) * ndl_sun + cf(0.20) * ndl_fill) * light_intensity);
+        let scatter_col = (mix(c3(0.010, 0.10, 0.22), c3(0.035, 0.37, 0.50), ndl_sun) + c3(0.018, 0.13, 0.26) * ndl_fill) * light_intensity;
 
         let e155 = e75 * e75 * e4 * e1;
         let thin_crest = e155 * (1.0 - exp2(-eff_depth * 1.6590993));
         let bl = clamp(dot(ray_world, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
         let bl2 = bl * bl;
         let back_light = bl2 * (0.5877735 + bl * (0.8236904 + bl * (-0.6241839 + bl * 0.2130976)));
-        let crest_boost = clamp(curvature * 2.2 + speed_smooth * 0.42, 0.0, 1.3);
-        let sss = c3(0.08, 0.70, 0.78)
-                * (cf(thin_crest * (0.34 + 0.66 * back_light) * (0.44 + 0.56 * crest_boost))
-                   * (cf(0.55) + cf(0.70) * rim_glow)
+        let crest_boost = clamp(curvature * 2.4 + speed_smooth * 0.48, 0.0, 1.45);
+        let sss = c3(0.04, 0.62, 0.78)
+                * (cf(thin_crest * (0.36 + 0.64 * back_light) * (0.44 + 0.56 * crest_boost))
+                   * (cf(0.54) + cf(0.66) * rim_glow)
                    * light_intensity);
 
         let body_col = bg_col * trans + scatter_col * (c3(1.0) - trans) + sss;
@@ -789,7 +792,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         let om2 = om * om;
         let fresnel = cf(0.02) + cf(0.98) * (om2 * om2 * om);
         let refl_dir = reflect(-v_world, n_world);
-        let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.86) + cf(0.14) * light_intensity);
+        let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.90) + cf(0.16) * light_intensity);
 
         let half_sun = normalize(sun_dir + v_world);
         let ndh = max(dot(n_world, half_sun), 0.0);
@@ -804,8 +807,8 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         let n120 = n60 * n60;
         let n240 = n120 * n120;
         let n480 = n240 * n240;
-        let spec_sharp = n480 * 4.8;
-        let spec_broad = n52 * 0.26;
+        let spec_sharp = n480 * 5.2;
+        let spec_broad = n52 * 0.30;
 
         let half_fill = normalize(fill_dir + v_world);
         let ndh_fill = max(dot(n_world, half_fill), 0.0);
@@ -816,12 +819,12 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
         let f18 = f9 * f9;
         let f36 = f18 * f18;
         let f72 = f36 * f36;
-        let spec_fill = cf(f72 * 0.16) * (cf(0.4) + cf(0.6) * rim_glow);
+        let spec_fill = cf(f72 * 0.20) * (cf(0.4) + cf(0.6) * rim_glow);
 
-        let spec_col = c3(1.0, 0.99, 0.96) * (cf(spec_sharp + spec_broad) * light_intensity)
-                     + c3(0.76, 0.90, 1.0) * (spec_fill * light_intensity);
+        let spec_col = c3(1.0, 0.94, 0.82) * (cf(spec_sharp + spec_broad) * light_intensity)
+                     + c3(0.70, 0.86, 1.0) * (spec_fill * light_intensity);
 
-        var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.92), cf(0.02), cf(0.94))) + spec_col;
+        var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.94), cf(0.02), cf(0.94))) + spec_col;
 
         // --- 7. Selective Breaking-Crest & Aerated-Streamline Whitewater Foam (2-tap tileable LUT!) ---
         // All three cues are exactly 0 when curvature <= 0.24 and speed <= 0.62
@@ -830,7 +833,7 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
             let crest_cue = smoothstep(0.24, 0.72, curvature);
             let cascade_cue = smoothstep(0.78, 1.00, speed_smooth) * smoothstep(0.08, 0.36, curvature + (1.0 - n_world.y) * 0.55);
             let spray_cue = smoothstep(0.62, 0.98, speed_smooth) * (1.0 - smoothstep(0.35, 1.8, eff_depth));
-            foam_energy = clamp(crest_cue * 0.78 + cascade_cue * 0.68 + spray_cue * 0.52, 0.0, 1.0);
+            foam_energy = clamp(crest_cue * 0.82 + cascade_cue * 0.72 + spray_cue * 0.56, 0.0, 1.0);
         }
 
         if (foam_energy > 0.08) {
@@ -840,17 +843,20 @@ fn fs_composite(input: CompositeVsOut) -> @location(0) vec4f {
             let f_tex = cf(textureSampleLevel(comp_foam_tex, repeat_samp, fq * (1.0 / 20.0), 0.0).b);
             let fe = cf(foam_energy);
 
-            let soft_froth = smoothstep(cf(0.62) - fe * cf(0.42), cf(0.86) - fe * cf(0.26), f_tex)
-                           * smoothstep(cf(0.08), cf(0.36), fe);
-            let white_core = smoothstep(cf(0.74) - fe * cf(0.36), cf(0.92) - fe * cf(0.20), f_tex)
-                           * smoothstep(cf(0.32), cf(0.82), fe);
-            let foam_lit_scale = (cf(0.64) + cf(0.32) * ndl_sun + cf(0.14) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
-            let aerated_tint = c3(0.80, 0.95, 0.99) * foam_lit_scale;
-            let crest_white = c3(0.98, 0.99, 1.00) * foam_lit_scale;
+        let soft_froth = smoothstep(cf(0.62) - fe * cf(0.40), cf(0.86) - fe * cf(0.24), f_tex)
+                       * smoothstep(cf(0.10), cf(0.40), fe);
+        let white_core = smoothstep(cf(0.74) - fe * cf(0.34), cf(0.92) - fe * cf(0.18), f_tex)
+                       * smoothstep(cf(0.32), cf(0.82), fe);
+            let foam_lit_scale = (cf(0.48) + cf(0.48) * ndl_sun + cf(0.16) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
+            let aerated_tint = c3(0.70, 0.91, 0.97) * foam_lit_scale;
+            let crest_white = c3(1.00, 1.00, 1.00) * foam_lit_scale;
             let foam_col = mix(aerated_tint, crest_white, white_core);
-            let foam_alpha = clamp(soft_froth * cf(0.42) + white_core * cf(0.40), cf(0.0), cf(0.76));
+            let foam_alpha = clamp(soft_froth * cf(0.46) + white_core * cf(0.48), cf(0.0), cf(0.86));
             water_col = mix(water_col, foam_col, foam_alpha);
         }
+
+        let haze = cf(smoothstep(260.0, 920.0, d0) * 0.18);
+        water_col = mix(water_col, c3(0.32, 0.44, 0.58), haze);
 
         // --- 8. Soft Shoreline Feathering & Clean Highlight Roll-Off ---
         water_col = highlight_rolloff(water_col);
@@ -1047,11 +1053,11 @@ fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
         let caust = water_caustics(bg_wp, t);
         let depth_fade = smoothstep(0.12, 1.6, refr_geo_depth) * exp2(-refr_geo_depth * 0.06059319);
         let sun_fac = clamp(n_world.y * 0.65 + 0.35, 0.0, 1.0);
-        let caust_dist = mix(0.95, 0.25, smoothstep(100.0, 320.0, d0));
+        let caust_dist = mix(0.58, 0.14, smoothstep(100.0, 320.0, d0));
         bg_col += c3(0.82, 0.97, 1.00) * (cf(caust * depth_fade * sun_fac * caust_dist) * light_intensity);
     }
 
-    let e1 = exp2(-eff_depth * 0.0016735262);
+    let e1 = exp2(-eff_depth * 0.0022);
     let e2 = e1 * e1;
     let e4 = e2 * e2;
     let e8 = e4 * e4;
@@ -1064,17 +1070,17 @@ fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
 
     let ndl_sun = cf(max(dot(n_world, sun_dir), 0.0));
     let ndl_fill = cf(max(dot(n_world, fill_dir), 0.0));
-    let scatter_col = c3(0.03, 0.34, 0.48) * ((cf(0.48) + cf(0.52) * ndl_sun + cf(0.20) * ndl_fill) * light_intensity);
+    let scatter_col = (mix(c3(0.010, 0.10, 0.22), c3(0.035, 0.37, 0.50), ndl_sun) + c3(0.018, 0.13, 0.26) * ndl_fill) * light_intensity;
 
     let e155 = e75 * e75 * e4 * e1;
     let thin_crest = e155 * (1.0 - exp2(-eff_depth * 1.6590993));
     let bl = clamp(dot(ray_world, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
     let bl2 = bl * bl;
     let back_light = bl2 * (0.5877735 + bl * (0.8236904 + bl * (-0.6241839 + bl * 0.2130976)));
-    let crest_boost = clamp(curvature * 2.2 + speed_smooth * 0.42, 0.0, 1.3);
-    let sss = c3(0.08, 0.70, 0.78)
-            * (cf(thin_crest * (0.34 + 0.66 * back_light) * (0.44 + 0.56 * crest_boost))
-               * (cf(0.55) + cf(0.70) * rim_glow)
+    let crest_boost = clamp(curvature * 2.4 + speed_smooth * 0.48, 0.0, 1.45);
+    let sss = c3(0.04, 0.62, 0.78)
+            * (cf(thin_crest * (0.36 + 0.64 * back_light) * (0.44 + 0.56 * crest_boost))
+               * (cf(0.54) + cf(0.66) * rim_glow)
                * light_intensity);
 
     let body_col = bg_col * trans + scatter_col * (c3(1.0) - trans) + sss;
@@ -1084,7 +1090,7 @@ fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
     let om2 = om * om;
     let fresnel = cf(0.02) + cf(0.98) * (om2 * om2 * om);
     let refl_dir = reflect(-v_world, n_world);
-    let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.86) + cf(0.14) * light_intensity);
+    let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.90) + cf(0.16) * light_intensity);
 
     let half_sun = normalize(sun_dir + v_world);
     let ndh = max(dot(n_world, half_sun), 0.0);
@@ -1099,8 +1105,8 @@ fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
     let n120 = n60 * n60;
     let n240 = n120 * n120;
     let n480 = n240 * n240;
-    let spec_sharp = n480 * 4.8;
-    let spec_broad = n52 * 0.26;
+    let spec_sharp = n480 * 5.2;
+    let spec_broad = n52 * 0.30;
 
     let half_fill = normalize(fill_dir + v_world);
     let ndh_fill = max(dot(n_world, half_fill), 0.0);
@@ -1111,19 +1117,19 @@ fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
     let f18 = f9 * f9;
     let f36 = f18 * f18;
     let f72 = f36 * f36;
-    let spec_fill = cf(f72 * 0.16) * (cf(0.4) + cf(0.6) * rim_glow);
+    let spec_fill = cf(f72 * 0.20) * (cf(0.4) + cf(0.6) * rim_glow);
 
-    let spec_col = c3(1.0, 0.99, 0.96) * (cf(spec_sharp + spec_broad) * light_intensity)
-                 + c3(0.76, 0.90, 1.0) * (spec_fill * light_intensity);
+    let spec_col = c3(1.0, 0.94, 0.82) * (cf(spec_sharp + spec_broad) * light_intensity)
+                 + c3(0.70, 0.86, 1.0) * (spec_fill * light_intensity);
 
-    var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.92), cf(0.02), cf(0.94))) + spec_col;
+    var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.94), cf(0.02), cf(0.94))) + spec_col;
 
     var foam_energy = 0.0;
     if (curvature > 0.24 || speed_smooth > 0.62) {
         let crest_cue = smoothstep(0.24, 0.72, curvature);
         let cascade_cue = smoothstep(0.78, 1.00, speed_smooth) * smoothstep(0.08, 0.36, curvature + (1.0 - n_world.y) * 0.55);
         let spray_cue = smoothstep(0.62, 0.98, speed_smooth) * (1.0 - smoothstep(0.35, 1.8, eff_depth));
-        foam_energy = clamp(crest_cue * 0.78 + cascade_cue * 0.68 + spray_cue * 0.52, 0.0, 1.0);
+        foam_energy = clamp(crest_cue * 0.82 + cascade_cue * 0.72 + spray_cue * 0.56, 0.0, 1.0);
     }
 
     if (foam_energy > 0.08) {
@@ -1133,17 +1139,20 @@ fn fs_composite_above_tile(input: CompositeVsOut) -> @location(0) vec4f {
         let f_tex = cf(textureSampleLevel(comp_foam_tex, repeat_samp, fq * (1.0 / 20.0), 0.0).b);
         let fe = cf(foam_energy);
 
-        let soft_froth = smoothstep(cf(0.62) - fe * cf(0.42), cf(0.86) - fe * cf(0.26), f_tex)
-                       * smoothstep(cf(0.08), cf(0.36), fe);
-        let white_core = smoothstep(cf(0.74) - fe * cf(0.36), cf(0.92) - fe * cf(0.20), f_tex)
+        let soft_froth = smoothstep(cf(0.62) - fe * cf(0.40), cf(0.86) - fe * cf(0.24), f_tex)
+                       * smoothstep(cf(0.10), cf(0.40), fe);
+        let white_core = smoothstep(cf(0.74) - fe * cf(0.34), cf(0.92) - fe * cf(0.18), f_tex)
                        * smoothstep(cf(0.32), cf(0.82), fe);
-        let foam_lit_scale = (cf(0.64) + cf(0.32) * ndl_sun + cf(0.14) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
-        let aerated_tint = c3(0.80, 0.95, 0.99) * foam_lit_scale;
-        let crest_white = c3(0.98, 0.99, 1.00) * foam_lit_scale;
+        let foam_lit_scale = (cf(0.48) + cf(0.48) * ndl_sun + cf(0.16) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
+        let aerated_tint = c3(0.70, 0.91, 0.97) * foam_lit_scale;
+        let crest_white = c3(1.00, 1.00, 1.00) * foam_lit_scale;
         let foam_col = mix(aerated_tint, crest_white, white_core);
-        let foam_alpha = clamp(soft_froth * cf(0.42) + white_core * cf(0.40), cf(0.0), cf(0.76));
+        let foam_alpha = clamp(soft_froth * cf(0.46) + white_core * cf(0.48), cf(0.0), cf(0.86));
         water_col = mix(water_col, foam_col, foam_alpha);
     }
+
+    let haze = cf(smoothstep(260.0, 920.0, d0) * 0.18);
+    water_col = mix(water_col, c3(0.32, 0.44, 0.58), haze);
 
     water_col = highlight_rolloff(water_col);
 
