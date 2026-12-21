@@ -55,11 +55,35 @@ const WS_FINE   = array<f32, 3>(0.85746492, 0.55315741, 0.29820525);
 @group(0) @binding(16) var<storage, read_write> comp_draw_args: array<u32, 12>;
 @group(0) @binding(17) var gather_samp: sampler;
 
+@group(0) @binding(18) var thickness: texture_2d<f32>;
+
+fn filterParams(p: vec2i) -> vec3f {
+    if (uniforms.scene_id != 8u) { return vec3f(0.45, 2.70, 1.32); }
+    let dense = smoothstep(0.12,0.95,textureLoad(thickness,p,0).r);
+    return mix(vec3f(0.19,1.18,0.48),vec3f(0.58,3.4,1.77),dense);
+}
+
 fn rawFluidDepth(p: vec2i) -> f32 {
     let hw = textureLoad(splat_depth, p, 0);
-    if (hw <= 0.0) { return 1e5; }
     let bg = textureLoad(bg_depth, p, 0);
-    if (!(hw > bg)) { return 1e5; }
+    if (hw <= bg) {
+        if (bg <= 0.0 || uniforms.scene_id != 9u) { return 1e5; }
+        let near = uniforms.projection_matrix[3][2];
+        let r = uniforms.sphere_size;
+        let pixels = clamp(i32(0.5 * uniforms.projection_matrix[1][1] * r * bg / (near * uniforms.texel_size.y)), 1, 10);
+        let hi = vec2i(textureDimensions(splat_depth)) - 1;
+        for (var k = 1; k <= pixels; k *= 2) {
+            let x = vec2i(k,0);
+            let y = vec2i(0,k);
+            let hw4 = vec4f(textureLoad(splat_depth, max(p-x,vec2i(0)),0), textureLoad(splat_depth,min(p+x,hi),0),
+                            textureLoad(splat_depth, max(p-y,vec2i(0)),0), textureLoad(splat_depth,min(p+y,hi),0));
+            if (all(hw4 > vec4f(bg))) {
+                let z = near / hw4;
+                if (max(max(z.x,z.y),max(z.z,z.w))-min(min(z.x,z.y),min(z.z,z.w)) < 2.2*r) { return dot(z,vec4f(0.25)); }
+            }
+        }
+        return 1e5;
+    }
     return uniforms.projection_matrix[3][2] / (hw + uniforms.projection_matrix[2][2]);
 }
 
@@ -116,7 +140,7 @@ fn classify_tiles(
             let r_to_px = (uniforms.projection_matrix[1][1] * fluid_splat_radius())
                         / (uniforms.projection_matrix[3][2] * uniforms.texel_size.y * 2.0);
             let px_r = clamp((mhw + p22) * r_to_px, 1.0, 18.0);
-            ms = u32(clamp(i32(round(px_r * 0.45)), 1, 5));
+            ms = u32(clamp(i32(round(px_r * select(0.45, 0.58, uniforms.scene_id == 8u))), 1, 5));
         }
         tile_mask_rw[ty * params.tiles_x + tx] = ms;
         if (ms > 0u) {
@@ -216,9 +240,10 @@ fn smooth_h2(
                 1.0,
                 18.0,
             );
-            let stride = clamp(i32(round(px_r * 0.45)), 1, i32(tile_stride));
-            let thr = r_world * 2.70;
-            let sigma_r = r_world * 1.32;
+            let filter_params = filterParams(vec2i(px,py));
+            let stride = clamp(i32(round(px_r * filter_params.x)), 1, i32(tile_stride));
+            let thr = r_world * filter_params.y;
+            let sigma_r = r_world * filter_params.z;
             let inv_2sr2 = 0.72134752 / (sigma_r * sigma_r);
 
             var sum_d = d0;
@@ -349,9 +374,10 @@ fn smooth_v2(
                 1.0,
                 18.0,
             );
-            let stride = clamp(i32(round(px_r * 0.45)), 1, i32(v_stride));
-            let thr = r_world * 2.70;
-            let sigma_r = r_world * 1.32;
+            let filter_params = filterParams(vec2i(px,py));
+            let stride = clamp(i32(round(px_r * filter_params.x)), 1, i32(v_stride));
+            let thr = r_world * filter_params.y;
+            let sigma_r = r_world * filter_params.z;
             let inv_2sr2 = 0.72134752 / (sigma_r * sigma_r);
 
             var sum_d = d0;

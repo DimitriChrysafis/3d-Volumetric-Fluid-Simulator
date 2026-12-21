@@ -34,6 +34,8 @@ export class FluidRenderer {
         cellMassBuffer = null, boxX = 228, boxY = 246, boxZ = 318, bins = null, opts = null
     ) {
         this.device = device;
+        this.alpine = !!opts?.alpine;
+        this.highQuality = !!opts?.highQuality;
         this.canvas = canvas;
         this.presentationFormat = presentationFormat;
         this.posBufs = posBufs;
@@ -76,7 +78,7 @@ export class FluidRenderer {
         this.packedPositions = opts?.packedPositions !== false;
         this.shellCull = opts?.shellCull !== false;
         this.fastCaustics = opts?.fastCaustics !== false;
-        this.thickStrideOpt = [1, 2, 4, 8].includes(opts?.thickStride) ? opts.thickStride : 0;
+        this.thickStrideOpt = this.highQuality ? 1 : [1, 2, 4, 8].includes(opts?.thickStride) ? opts.thickStride : 0;
         this.visIdx = 0;
         this.visMarkIdx = 0;
         this.visValid = false;
@@ -102,8 +104,8 @@ export class FluidRenderer {
     }
 
     async initialize() {
-        const v = '20261216b';
-        const [sceneSdf, sceneWgsl, duckWgsl, sphere, spherePrepare, hiZBuild, ssfrWgsl, ssfrSmoothWgsl, binCull] = await Promise.all([
+        const v = '20261220';
+        const [sceneSdf, sceneWgsl, duckWgsl, sphere, spherePrepare, hiZBuild, ssfrWgsl, ssfrSmoothWgsl, binCull, drops] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/scene.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/duck.wgsl?v=${v}`).then(r => r.text()),
@@ -113,7 +115,38 @@ export class FluidRenderer {
             fetch(`render/ssfr.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/ssfrSmooth.wgsl?v=${v}`).then(r => r.text()),
             fetch(`render/binCull.wgsl?v=${v}`).then(r => r.text()),
+            fetch(`render/drop.wgsl?v=${v}`).then(r => r.text()),
         ]);
+
+        let landscape = '', water = '', environment = '';
+        const envLayout = [];
+        this.envEntries = [];
+        if (this.alpine) {
+            const [sky, terrain, surge, bitmap] = await Promise.all([
+                fetch('render/environment.wgsl').then(r => r.text()),
+                fetch('render/alpine.wgsl').then(r => r.text()),
+                fetch('render/surge.wgsl').then(r => r.text()),
+                fetch('media/alpine_env.jpg').then(r => r.blob()).then(blob => createImageBitmap(blob)),
+            ]);
+            environment = sky;
+            landscape = terrain;
+            water = surge;
+            const size = [bitmap.width, bitmap.height];
+            const env = this.device.createTexture({
+                size, format: 'rgba8unorm-srgb',
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+            this.device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: env }, size);
+            bitmap.close();
+            envLayout.push(
+                { binding: 15, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+                { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+            );
+            this.envEntries.push(
+                { binding: 15, resource: env.createView() },
+                { binding: 16, resource: this.device.createSampler({ addressModeU: 'repeat', magFilter: 'linear', minFilter: 'linear' }) },
+            );
+        }
 
         const blockRe = (name) => new RegExp(`/\\*${name}\\*/[\\s\\S]*?/\\*END_${name}\\*/`);
         const sphereCode = this.packedPositions ? sphere : sphere
@@ -137,11 +170,11 @@ export class FluidRenderer {
             .replace(blockRe('PACKED_VS_THICK_IN'), '@location(0) view_position: vec3f,')
             .replace(blockRe('PACKED_VS_THICK_POS'), '');
 
-        const sceneModule = this.device.createShaderModule({ label: 'scene', code: sceneSdf + '\n' + sceneWgsl });
+        const sceneModule = this.device.createShaderModule({ label: 'scene', code: `const ALPINE = ${this.alpine};\n` + sceneSdf + '\n' + sceneWgsl + environment + landscape });
         const duckModule = this.device.createShaderModule({ label: 'duck', code: duckWgsl });
-        const sphereModule = this.device.createShaderModule({ label: 'sphere', code: sphereCode });
+        const sphereModule = this.device.createShaderModule({ label: 'sphere', code: sphereCode + drops });
         const hiZBuildModule = this.device.createShaderModule({ label: 'hiZBuild', code: hiZBuild });
-        const ssfrModule = this.device.createShaderModule({ label: 'ssfr', code: ssfrCode });
+        const ssfrModule = this.device.createShaderModule({ label: 'ssfr', code: ssfrCode + environment + water + (this.alpine ? drops : '') });
         const ssfrSmoothModule = this.device.createShaderModule({ label: 'ssfrSmooth', code: ssfrSmoothWgsl });
         let smoothClassifyOptPipe = null;
         let smoothH2OptPipe = null;
@@ -277,12 +310,12 @@ export class FluidRenderer {
         this.candCountBuffer = this.device.createBuffer({
             label: 'coarse survivor counter',
             size: 4,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
         this.candArgsBuffer = this.device.createBuffer({
             label: 'coarse survivor 2D dispatch args + fallback args',
             size: 32,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
         this.thickArgsBuffer = this.device.createBuffer({
             label: 'thickness drawIndirect buffer',
@@ -346,6 +379,7 @@ export class FluidRenderer {
         // --- Shared Scene / Particles Render Layouts ---
         const sceneLayout = this.device.createBindGroupLayout({
             entries: [
+                ...envLayout,
                 { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
                 { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
             ],
@@ -403,6 +437,7 @@ export class FluidRenderer {
         this.ssfrSplatLayout = this.device.createBindGroupLayout({
             entries: this.packedPositions ? [
                 { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+                ...(this.alpine ? [{ binding: 17, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] : []),
                 { binding: 13, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
             ] : [
                 { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
@@ -415,6 +450,8 @@ export class FluidRenderer {
         });
         this.ssfrCompositeLayout = this.device.createBindGroupLayout({
             entries: [
+                ...envLayout,
+                ...(this.alpine ? [{ binding: 17, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } }] : []),
                 { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
                 { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
                 { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
@@ -957,7 +994,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                             if (c > front_key) { continue; }
                             let d_occ = bitcast<f32>(0x7f800000u - ((c & 0x00FFFFFFu) << 7u));
                             let dz = d_m01 - d_occ;
-                            if (dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
+                            if (uniforms.scene_id == 8u && dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
                         }
                         ox0 = min(ox0, px); ox1 = max(ox1, px); oy0 = min(oy0, py); oy1 = py; px = ox1;
                     }
@@ -1092,7 +1129,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         let compositePipe = null;
         let compositeAboveTilePipe = null;
         const spherePipeLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.sphereLayout] });
-        if (this.gpuCaps.f16) {
+        if (this.gpuCaps.f16 && !this.highQuality) {
             const f16SphereCode = 'enable f16;\n' + sphereCode
                 .replace(blockRe('F16_UV_T'), 'vec2h')
                 .replace(blockRe('F16_UV_OUT'), 'vec2h(c)')
@@ -1120,7 +1157,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     return vec4f(vec3f(input.color_rim.rgb * total_lighting + vec3h(rim_lighting)), 1.0);`);
             this.device.pushErrorScope('validation');
             try {
-                const mod = this.device.createShaderModule({ label: 'sphere_f16', code: f16SphereCode });
+                const mod = this.device.createShaderModule({ label: 'sphere_f16', code: f16SphereCode + drops });
                 const cand = await this.device.createRenderPipelineAsync({
                     label: 'sphere f16 pipeline',
                     layout: spherePipeLayout,
@@ -1367,7 +1404,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 vertex: { module: sceneModule, entryPoint: 'vs_scene' },
                 fragment: {
                     module: sceneModule,
-                    entryPoint: 'fs_opaque',
+                    entryPoint: this.alpine ? 'fs_alpine' : 'fs_opaque',
                     targets: [{ format: this.presentationFormat }],
                 },
                 primitive: { topology: 'triangle-list' },
@@ -1430,12 +1467,12 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 layout: ssfrSplatPipelineLayout,
                 vertex: {
                     module: ssfrModule,
-                    entryPoint: 'vs_depth',
+                    entryPoint: this.alpine ? 'vs_sphere' : 'vs_depth',
                     buffers: fluidDepthVertexBuffers,
                 },
                 fragment: {
                     module: ssfrModule,
-                    entryPoint: 'fs_depth',
+                    entryPoint: this.alpine ? 'fs_sphere' : 'fs_depth',
                     targets: [{ format: 'r8unorm' }],
                 },
                 primitive: { topology: 'triangle-strip' },
@@ -1458,7 +1495,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 layout: ssfrSplatPipelineLayout,
                 vertex: {
                     module: ssfrModule,
-                    entryPoint: 'vs_thick',
+                    entryPoint: this.alpine ? 'vs_volume' : 'vs_thick',
                     constants: { thick_stride_mult: thick.mult },
                     buffers: [{
                         arrayStride: thick.bytes,
@@ -1536,7 +1573,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 vertex: { module: ssfrModule, entryPoint: 'vs_composite_tile' },
                 fragment: {
                     module: ssfrModule,
-                    entryPoint: 'fs_composite_above_tile',
+                    entryPoint: this.alpine ? 'fs_surge' : 'fs_composite_above_tile',
                     constants: compositeConstants,
                     targets: [{ format: this.presentationFormat }],
                 },
@@ -1598,9 +1635,36 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             ],
         });
 
+        if (this.alpine) {
+            this.mistDepthLayout = this.device.createBindGroupLayout({
+                entries: ['depth', 'depth', 'float'].map((sampleType, binding) => ({ binding, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType } })),
+            });
+            this.mistPipeline = await this.device.createRenderPipelineAsync({
+                label: 'alpine spray',
+                layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.ssfrSplatLayout, this.mistDepthLayout] }),
+                vertex: { module: ssfrModule, entryPoint: 'vs_mist', buffers: fluidDepthVertexBuffers },
+                fragment: {
+                    module: ssfrModule, entryPoint: 'fs_mist',
+                    targets: [{ format: this.presentationFormat, blend: {
+                        color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+                        alpha: { srcFactor: 'zero', dstFactor: 'one' },
+                    } }],
+                },
+                primitive: { topology: 'triangle-strip' },
+            });
+            this.forestPipeline = await this.device.createRenderPipelineAsync({
+                label: 'alpine firs',
+                layout: this.device.createPipelineLayout({ bindGroupLayouts: [sceneLayout] }),
+                vertex: { module: sceneModule, entryPoint: 'vs_fir' },
+                fragment: { module: sceneModule, entryPoint: 'fs_fir', targets: [{ format: this.presentationFormat }] },
+                primitive: { topology: 'triangle-list' },
+                depthStencil: { depthWriteEnabled: true, depthCompare: 'greater', format: 'depth32float' },
+            });
+        }
         this.sceneBindGroup = this.device.createBindGroup({
             layout: sceneLayout,
             entries: [
+                ...this.envEntries,
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
                 { binding: 1, resource: { buffer: this.blockBuffer } },
             ],
@@ -1784,6 +1848,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 entries: [
                     { binding: 0, resource: { buffer: this.renderUniformBuffer } },
                     { binding: 13, resource: { buffer: this.posBufs[idx] } },
+                    ...(this.alpine ? [{ binding: 17, resource: { buffer: this.cellMassBuffer } }] : []),
                 ],
             }));
         } else {
@@ -1950,7 +2015,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         this.smoothTileMaskBuf.destroy();
         this.smoothActiveTilesBuf.destroy();
         this.thickTex.destroy();
-        this.thickStaticDepthTex.destroy();
+        this.thickStaticDepthTex?.destroy();
         this.fluidTargetsAllocated = false;
         this.thickStaticDepthValid = false;
         this.bgCacheValid = false;
@@ -1958,8 +2023,8 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
 
     allocateFluidTargets(w, h) {
         this.destroyFluidTargets();
-        const hw = Math.max(1, w >> 1);
-        const hh = Math.max(1, h >> 1);
+        const hw = this.highQuality ? w : Math.max(1, w >> 1);
+        const hh = this.highQuality ? h : Math.max(1, h >> 1);
         const tilesX = Math.ceil(w / 16);
         const tilesY = Math.ceil(h / 16);
         const numTiles = tilesX * tilesY;
@@ -2037,12 +2102,12 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             usage: GPUBufferUsage.STORAGE,
         });
         this.thickTex = this.device.createTexture({
-            label: 'ssfr half-res thickness',
+            label: 'ssfr thickness',
             size: [hw, hh, 1],
             format: 'r16float',
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
         });
-        this.thickStaticDepthTex = this.device.createTexture({
+        this.thickStaticDepthTex = this.highQuality ? null : this.device.createTexture({
             label: 'ssfr half-res static depth',
             size: [hw, hh, 1],
             format: 'depth32float',
@@ -2056,8 +2121,14 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         this.fluidDepthBView = this.fluidDepthB.createView();
         this.fluidSpeedAView = this.fluidSpeedA.createView();
         this.thickView = this.thickTex.createView();
-        this.thickStaticDepthView = this.thickStaticDepthTex.createView();
+        this.thickStaticDepthView = this.thickStaticDepthTex?.createView() ?? this.cachedDepthView;
 
+        if (this.alpine) {
+            this.mistDepth = this.device.createBindGroup({
+                layout: this.mistDepthLayout,
+                entries: [this.cachedDepthView, this.fluidZView, this.thickView].map((resource, binding) => ({ binding, resource })),
+            });
+        }
         const bgDepthViews = [this.cachedDepthView, this.bgDepthZView];
         this.smoothClassifyBG = bgDepthViews.map((bgDepthView) => this.device.createBindGroup({
             layout: this.smoothClassifyPipeline.getBindGroupLayout(0),
@@ -2076,6 +2147,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             layout: this.smoothH2Pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
+                { binding: 18, resource: this.thickView },
                 { binding: 1, resource: { buffer: this.smoothParamsBuf } },
                 { binding: 3, resource: this.fluidSpeedAView },
                 { binding: 4, resource: this.fluidDepthBView },
@@ -2090,6 +2162,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             layout: this.smoothV2Pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
+                { binding: 18, resource: this.thickView },
                 { binding: 1, resource: { buffer: this.smoothParamsBuf } },
                 { binding: 2, resource: this.fluidDepthBView },
                 { binding: 4, resource: this.fluidDepthAView },
@@ -2120,8 +2193,10 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         const makeCompositeBG = (depthView, bgColorView, bgDepthView) => this.device.createBindGroup({
             layout: this.ssfrCompositeLayout,
             entries: [
+                ...this.envEntries,
                 { binding: 0, resource: { buffer: this.renderUniformBuffer } },
                 { binding: 1, resource: depthView },
+                ...(this.alpine ? [{ binding: 17, resource: { buffer: this.cellMassBuffer } }] : []),
                 { binding: 2, resource: { buffer: this.smoothTileMaskBuf } },
                 { binding: 3, resource: bgColorView },
                 { binding: 4, resource: bgDepthView },
@@ -2454,6 +2529,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     }
 
     _bakeThickStaticDepth(commandEncoder) {
+        if (this.highQuality) { this.thickStaticDepthValid = true; return; }
         if (!this.fluidTargetsAllocated || !this.staticDownsampleBindGroup) return;
         const dPass = commandEncoder.beginRenderPass(this._downsampleStaticDepthPassDesc);
         dPass.setPipeline(this.downsampleStaticDepthPipeline);
@@ -2473,6 +2549,10 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             cPass.setPipeline(this.scenePipeline);
             cPass.setBindGroup(0, this.sceneBindGroup);
             cPass.draw(3);
+            if (this.alpine) {
+                cPass.setPipeline(this.forestPipeline);
+                cPass.draw(3 * 8 * 9, 24000);
+            }
             cPass.end();
 
             const bakePass = commandEncoder.beginComputePass();
@@ -2775,6 +2855,13 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             compPass.drawIndirect(this.smoothCompArgsBuf, 16);
             compPass.setPipeline(this.fluidCompositePipeline);
             compPass.drawIndirect(this.smoothCompArgsBuf, 32);
+            if (this.alpine) {
+                compPass.setPipeline(this.mistPipeline);
+                compPass.setBindGroup(0, this.ssfrSplatBindGroups[this.lastCullPosIdx]);
+                compPass.setBindGroup(1, this.mistDepth);
+                compPass.setVertexBuffer(0, visBuf);
+                for (let b = 0; b < this.depthBuckets; b++) compPass.drawIndirect(this.bucketArgsBuffer, b * 16);
+            }
             compPass.end();
             return;
         }

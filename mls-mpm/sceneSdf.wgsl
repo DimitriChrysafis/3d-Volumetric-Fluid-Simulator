@@ -142,6 +142,10 @@ fn aabbGapSq(amin: vec3f, amax: vec3f, bmin: vec3f, bmax: vec3f) -> f32 {
 
 // Exact rotated flume AABB workgroup pruning flags for world-space box [lo, hi]
 fn computeWgSdfFlagsAabb(lo: vec3f, hi: vec3f, max_move: f32, max_d: f32) -> u32 {
+    if (ALPINE) {
+        let d = gorge(0.5 * (lo + hi), blocks.top_y).x;
+        return select(0u, 0x100u, d < 0.8 * length(hi - lo) + max_move + max_d);
+    }
     let c = 0.5 * (lo + hi);
     let h = 0.5 * (hi - lo);
     let qc = toFlumeLocal(c);
@@ -262,6 +266,7 @@ fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
 }
 
 fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
+    if (ALPINE) { return gorgeHit(p, max_d); }
     var m = flags & 0xFFu;
     let has_wf = (flags & 0x400u) != 0u;
     if (m == 0u && !has_wf && ((q.y > 1.85 + max_d && q.z > -128.0) || q.y > 4.0)) {
@@ -381,4 +386,91 @@ fn sceneObstacleVelocity(p: vec3f) -> vec3f {
         }
     }
     return vec3f(0.0);
+}
+
+fn gorgeBed(z: f32) -> f32 {
+    return 76.0 - 0.32 * clamp(z - 116.0, 0.0, 116.0)
+        - 9.0 * smoothstep(133.0, 144.0, z) - 12.0 * smoothstep(182.0, 196.0, z);
+}
+
+fn basalt(p: vec3f, c: vec3f, b: vec3f, shear: f32) -> f32 {
+    var q = p - c;
+    q.x += shear * q.y;
+    q.y += 0.32 * q.z - 0.18 * q.x;
+    let a = abs(q);
+    let cut = max((a.x + a.z - (b.x + b.z) * 0.76) * 0.707, (a.x + q.y - b.x - b.y + 5.0) * 0.707);
+    let crest = max(0.73*a.x + q.y - b.y - 3.1, q.y - b.y + 0.62*a.z - 2.4);
+    let ledge = dot(q, vec3f(-0.81,0.19,0.47)) - 0.86*b.x;
+    return max(max(ledge,crest), max(cut, sdBox(q, b - 3.4) - 3.4));
+}
+
+fn fracture(p: vec3f) -> f32 {
+    let q = vec3f(p.x + 0.23*p.z, p.y + 0.37*p.x - 0.25*p.z, p.z + 0.17*p.y);
+    let a = sin(q*vec3f(0.33,0.41,0.29) + sin(q.yzx*0.22));
+    let b = sin(q.zxy*vec3f(0.61,0.92,0.39) - a);
+    return abs(dot(a,vec3f(1.13,1.54,0.87))) + 0.54*abs(b.x+b.y-b.z) - 1.85;
+}
+
+fn panelHeight(gate: f32, panel: f32) -> f32 {
+    let a = clamp((174.0 - gate) / 103.0, 0.0, 1.0);
+    return gate + (abs(panel) * 17.0 - 17.0 + panel * 3.0) * (4.0 * a * (1.0 - a));
+}
+
+fn gorge(p: vec3f, gate: f32) -> vec2f {
+    let x = abs(p.x - 114.0);
+    let bed = gorgeBed(p.z);
+    let drop = smoothstep(115.0, 183.0, p.z);
+    let bank = 80.0 - x - drop * (13.0 + 7.0 * sin(p.z * 0.054 + p.x * 0.016) + 3.0 * sin(p.z * 0.143));
+    let flare = min(24.0, max(0.0, p.y - bed - 92.0 + 17.0*drop) * 0.28);
+    let side = min(101.0 - x, bank + flare
+             + drop * (3.5*sin(0.19*p.z+p.y*0.066) + 2.7*sin(p.z*0.17-p.y*0.134)));
+    let cap = 183.0 + drop * (8.0 + 12.0*sin(p.z*0.043 + p.x*0.038));
+    let walls = max(side * 0.74, (p.y - cap) * 0.58);
+    let cirque = 10.5 * smoothstep(30.0, 80.0, x);
+    let ridge = 7.0 + 3.1*sin(p.x*0.14+p.y*0.05) + 2.7*cos(p.x*0.34-p.y*0.1);
+    let cliff = 8.0 + cirque + ridge*smoothstep(167.0,194.0,p.y);
+    let back = max((p.z - cliff)*0.61, p.y - 208.0 - 6.5*sin(p.x*0.084) - 3.5*cos(0.27*p.x));
+    let bend = 286.0 + 9.0*sin(p.x*0.056) + 3.1*cos(p.y*0.12+p.x*0.08);
+    let tail = max((bend + min(13.0,0.11*p.y) - p.z)*0.72, p.y - 176.0 - 8.0*sin(p.x*0.14));
+    var rock = min(min(walls, min(back, tail)), (p.y - bed) * 0.54);
+    if (p.z > 105.0) {
+        rock = min(rock, basalt(p, vec3f(85, 63, 163), vec3f(14, 43, 12), -0.17));
+        rock = min(rock, basalt(p, vec3f(71, 51, 174), vec3f(11, 34, 10), 0.09));
+        rock = min(rock, basalt(p, vec3f(144, 45, 207), vec3f(17, 39, 14), 0.18));
+        rock = min(rock, basalt(p, vec3f(127, 39, 213), vec3f(10, 21, 10), -0.08));
+        rock = min(rock, basalt(p, vec3f(98, 22, 248), vec3f(18, 19, 13), 0.22));
+        rock = min(rock, basalt(p, vec3f(166, 36, 263), vec3f(16, 33, 16), -0.24));
+    }
+    if (p.z > 126.0 && abs(rock) < 6.0) {
+        rock += fracture(p)*mix(0.61,0.16,smoothstep(40.0,62.0,x))*smoothstep(126.0,144.0,p.z)*(1.0-smoothstep(3.5,6.0,abs(rock)));
+    }
+    let footing = max(0.0, 164.0-p.y)*0.0565;
+    let pier = sdBox(vec3f(x - 69.0, p.y - 115.0, p.z - 117.0 - footing), vec3f(10.0, 67.0, 7.3 + footing)) - 0.6;
+    var top = p.y - panelHeight(gate, 0.0);
+    for (var i = -2; i <= 2; i++) {
+        if (i == 0) { continue; }
+        let panel = f32(i);
+        let edge = (abs(panel) - 0.5) * 29.0 - sign(panel) * (p.x - 114.0);
+        top = min(top, max(p.y - panelHeight(gate, panel), edge));
+    }
+    let lip = clamp(111.0 - p.z, 0.0, 3.0);
+    let tooth = 0.87*sin(p.x*0.42) + 0.47*cos(p.x*0.93) + 0.22*sin(p.x*1.59);
+    let dam = max(max(abs(p.z - 112.0) - 4.0, x - 85.0), top + lip*(0.78 + 0.43*tooth));
+    var hit = vec2f(rock, 1.0);
+    if (pier < hit.x) { hit = vec2f(pier, 2.0); }
+    if (dam < hit.x) { hit = vec2f(dam, 3.0); }
+    return hit;
+}
+
+fn gorgeNormal(p: vec3f, gate: f32, eps: f32) -> vec3f {
+    let e = vec2f(eps, -eps);
+    let g = e.xyy * gorge(p + e.xyy, gate).x + e.yyx * gorge(p + e.yyx, gate).x
+          + e.yxy * gorge(p + e.yxy, gate).x + e.xxx * gorge(p + e.xxx, gate).x;
+    return g * inverseSqrt(max(dot(g, g), 1e-12));
+}
+
+fn gorgeHit(p: vec3f, limit: f32) -> vec4f {
+    let d = gorge(p, blocks.top_y).x;
+    if (d >= limit) { return vec4f(limit, 0, 1, 0); }
+    return vec4f(d, gorgeNormal(p, blocks.top_y, 0.08));
 }

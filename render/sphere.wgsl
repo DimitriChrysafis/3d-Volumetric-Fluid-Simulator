@@ -167,8 +167,9 @@ fn mark_particle(pid: u32, alive_in: bool) {
 
     let base_r = uniforms.half_size;
     let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    let radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
+    var radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
     /*PACKED_MARK_POS*/let p_sim = unpackPos(particles[pid]);/*END_PACKED_MARK_POS*/
+    if (uniforms.scene_id == 8u) { radius = dropRadius(p_sim, radius); }
     let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
     let d = -view_pos.z;

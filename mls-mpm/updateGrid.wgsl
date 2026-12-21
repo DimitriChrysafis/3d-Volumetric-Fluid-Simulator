@@ -141,6 +141,16 @@ fn clampAndPack(v_in: vec3f, mass: i32) -> vec2<u32> {
 fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd: u32, ts: f32, grav: f32) -> vec2<u32> {
     var v = processCellCore(ci, mass, grav);
 
+    if (ALPINE && blocks.top_y < 174.0 && blocks.top_y > 71.0 && iz >= 103 && iz <= 114) {
+        let p = vec3f(f32(ix), f32(iy), f32(iz));
+        let level = panelHeight(blocks.top_y, clamp(round((p.x-114.0)/29.0),-2.0,2.0));
+        let offset = p.y - level;
+        let shear = (1.0 - smoothstep(2.0,7.0,abs(p.z-108.0))) * (1.0 - smoothstep(3.0,15.0,abs(offset-4.0)));
+        let eddy = sin(p.yzx*vec3f(0.74,0.48,0.63) + sin(p.zxy*0.45) + vec3f(0.1,0.03,0.08)*level);
+        let jet = smoothstep(0.08,0.93,cos(p.x*0.22 + p.y*0.079));
+        v += ts*shear*vec3f(eddy.x*0.42, eddy.y*0.31-0.19+0.26*jet, 0.25+eddy.z*0.31);
+    }
+
     if ((sdf_flags & 0x5FFu) != 0u || nd > 0u) {
         let p = vec3f(f32(ix), f32(iy), f32(iz));
         if ((sdf_flags & 0x5FFu) != 0u) {
@@ -216,7 +226,7 @@ fn updateGrid(
     let sdf_flags = wg_sdf_flags;
     let nd = select(0u, min(atomicLoad(&wg_duck_cnt), 16u), dcount > 1u);
     let ts = blocks.time_scale;
-    let grav = 0.34 * dt * ts;
+    let grav = select(0.34, 0.11, ALPINE) * dt * ts;
 
     let bx_i = i32(bx * 8u);
     let by_i = i32(by * 8u);

@@ -452,7 +452,14 @@ fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G
         if (spd2_post > 17.64) { velocity *= 4.2 * inverseSqrt(spd2_post); }
     }
 
-    if ((flags & 0x7FFu) != 0u) {
+    if (ALPINE && flags != 0u) {
+        let hit = gorgeHit(position, 0.42);
+        if (hit.x < 0.42) {
+            let n = hit.yzw;
+            position += n * (0.42 - hit.x);
+            velocity -= 1.12 * min(dot(n, velocity), 0.0) * n;
+        }
+    } else if (!ALPINE && (flags & 0x7FFu) != 0u) {
         var ql = toFlumeLocal(position);
         if ((flags & 0x5FFu) != 0u) {
             let hit = evalSceneSdfHit(position, ql, flags, 0.65);

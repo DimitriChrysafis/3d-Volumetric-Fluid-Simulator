@@ -19,6 +19,7 @@ export class MLSMPMSimulator {
     constructor(posBuffer, velCmatBuffer, obstacleBuffer, duckBuffer, renderDiameter, device, boxWidth, boxHeight, boxDepth, particleCapacity = numParticlesMax, gpuCaps = null, opts = null) {
         this.device = device;
         this.gpuCaps = gpuCaps || { subgroups: false, subgroupsMax32: false, subgroupsScan256: false, f16: false, transientAttachment: 0 };
+        this.alpine = !!opts?.alpine;
         this.particleCapacity = Math.min(numParticlesMax, Math.max(1, particleCapacity));
         this.packedPositions = opts?.packedPositions !== false;
         if (!this.packedPositions && posBuffer.size < 16 * this.particleCapacity) {
@@ -161,10 +162,10 @@ export class MLSMPMSimulator {
     }
 
     async initialize() {
-        const v = '20261216c';
+        const v = '20261220';
         const useSortSubgroups = !!(this.gpuCaps.subgroups && this.gpuCaps.subgroupsScan256);
         const useMaskSubgroups = !!this.gpuCaps.subgroups;
-        const [sceneSdf, emitSrc, sortB6, sortB6Sg, clearGrid, allocBricksSrc, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
+        const [sceneSource, emitSrc, sortB6, sortB6Sg, clearGrid, allocBricksSrc, p2g_1, p2g_2, updateGrid, g2p, ducksSrc] = await Promise.all([
             fetch(`mls-mpm/sceneSdf.wgsl?v=${v}`).then(r => r.text()),
             fetch(`mls-mpm/emit.wgsl?v=${v}`).then(r => r.text()),
             fetch(`mls-mpm/sortB6.wgsl?v=${v}`).then(r => r.text()),
@@ -178,6 +179,7 @@ export class MLSMPMSimulator {
             fetch(`mls-mpm/ducks.wgsl?v=${v}`).then(r => r.text()),
         ]);
 
+        const sceneSdf = `const ALPINE = ${this.alpine};\n` + sceneSource;
         const blockRe = (name) => new RegExp(`/\\*${name}\\*/[\\s\\S]*?/\\*END_${name}\\*/`, 'g');
         const markerRe = /\/\*(?:END_)?[A-Z][A-Z0-9_]*\*\//g;
         const finalize = (code) => code.replace(markerRe, '');
@@ -320,12 +322,12 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
         const ducksModule = this.device.createShaderModule({ label: 'ducks', code: sceneSdf + '\n' + ducksSrc });
 
         const particleScale = this.particleCapacity / 2000000;
-        const particleMass = 1.0 / particleScale;
+        const particleMass = this.alpine ? 0.5 : 1.0 / particleScale;
         const fp = particleMass > 1.0 ? Math.max(4096, Math.floor(FIXED_POINT_MULTIPLIER / particleMass)) : FIXED_POINT_MULTIPLIER;
         this.particleScale = particleScale;
         this.particleMass = particleMass;
         const constants = {
-            stiffness: 3.0,
+            stiffness: this.alpine ? 4.5 : 3.0,
             restDensity: 4.0,
             dynamic_viscosity: 0.1,
             dt: 0.20,
@@ -1000,7 +1002,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.cellMassBuffer = this.device.createBuffer({
             label: `sparse brick mass buffer (${this.brickPoolCap} cap)`,
             size: this.brickMassBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
         this.cellVelBuffer = this.device.createBuffer({
             label: `sparse brick momentum buffer (${this.brickPoolCap} cap)`,
@@ -1063,7 +1065,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.b6IndirectBuffer = this.device.createBuffer({
             label: 'b6 indirect args',
             size: 32,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         this.device.queue.writeBuffer(this.b6IndirectBuffer, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]));
         this.recycleBinsBuffer = this.device.createBuffer({
@@ -1559,7 +1561,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.simTime = 0;
         this.frameCounter = 0;
         this.targetParticles = Math.min(config.particles, this.particleCapacity);
-        this.recycleThreshold = Math.round(this.targetParticles * 0.45);
+        this.recycleThreshold = this.alpine ? Infinity : Math.round(this.targetParticles * 0.45);
         this.cannonPending = 0;
         this.cannonCarry = 0;
         this.emitRate = config.emitRate;

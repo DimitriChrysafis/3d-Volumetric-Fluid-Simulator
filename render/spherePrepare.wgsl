@@ -458,7 +458,7 @@ fn prepare(
                                             if (c > front_key) { continue; }
                                             let d_occ = bitcast<f32>(0x7f800000u - ((c & 0x00FFFFFFu) << 7u));
                                             let dz = d_m01 - d_occ;
-                                            if (dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
+                                            if ((!is_fluid || uniforms.scene_id == 8u) && dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
                                         }
                                         ox0 = min(ox0, px);
                                         ox1 = max(ox1, px);

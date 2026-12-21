@@ -1,6 +1,6 @@
 import { Camera } from './camera.js?v=20261216b';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261216b';
-import { FluidRenderer } from './render/fluidRender.js?v=20261216b';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261220';
+import { FluidRenderer } from './render/fluidRender.js?v=20261220';
 import { GpuProfiler } from './profiler.js?v=20261216b';
 import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261216b';
 import {
@@ -293,7 +293,8 @@ async function main() {
 
   try {
     const { canvas, device, presentationFormat, context, gpuCaps, urlParams, profileEnabled, initialRenderScale } = await init();
-    const demoMode = urlParams.get('demo') === '1';
+    const alpine = urlParams.get('scene') === 'alpine';
+    const demoMode = alpine || urlParams.get('demo') === '1';
     if (demoMode) document.body.classList.add('demo-mode');
     const fpsBadgeEl = document.getElementById('fps-badge');
     const profileHudEl = document.getElementById('profile-hud');
@@ -303,7 +304,7 @@ async function main() {
 
     const canvasElement = document.getElementById('fluidCanvas');
     let canvasRect = canvasElement.getBoundingClientRect();
-    const fov = 45 * Math.PI / 180;
+    const fov = (alpine ? 58 : 45) * Math.PI / 180;
 
     renderUniformsViews.texel_size.set([1.0 / canvas.width, 1.0 / canvas.height]);
     renderUniformsViews.fluid_params.set([1.0, 0.30, 1.0, 0.0]);
@@ -312,8 +313,9 @@ async function main() {
     const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16) & ~3);
     const minCap = Math.min(50000, gpuMaxCap) & ~3;
     const paramParticles = parseInt(urlParams.get('particles') || '', 10);
-    const requestedParticles = Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
+    const requestedParticles = alpine ? numParticlesMax : Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
     const finalParticles = Math.max(minCap, Math.min(gpuMaxCap, requestedParticles)) & ~3;
+    if (alpine && finalParticles < requestedParticles) throw new WebGPUUnavailableError('The alpine scene needs 256 MB storage buffers.');
     if (finalParticles !== requestedParticles) {
       console.warn(`Particle count ${requestedParticles.toLocaleString()} clamped to ${finalParticles.toLocaleString()} (GPU limit ${gpuMaxCap.toLocaleString()}).`);
     }
@@ -344,7 +346,7 @@ async function main() {
     renderUniformsViews.sphere_size[1] = particleRadius;
     renderUniformsViews.absorption[0] = Math.pow(densityScale, 1 / 6);
 
-    const packedPositions = urlParams.get('pos64') !== '0';
+    const packedPositions = alpine || urlParams.get('pos64') !== '0';
     const posStride = packedPositions ? 8 : 16;
     const posBuffer = device.createBuffer({
       label: `position + speed buffer (${posStride}B)`,
@@ -412,6 +414,7 @@ async function main() {
     const paramP2G2Run = parseInt(urlParams.get('p2g2Run') || '', 10);
     const paramP2G1Wg = parseInt(urlParams.get('p2g1Wg') || '', 10);
     const simOpts = {
+      alpine,
       maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048 || paramMaxChunk === 4096) ? paramMaxChunk : undefined,
       p2g2Quad: urlParams.has('p2g2Quad') ? (urlParams.get('p2g2Quad') !== '0') : undefined,
       p2g2Wg: (paramP2G2Wg === 128 || paramP2G2Wg === 256) ? paramP2G2Wg : undefined,
@@ -438,6 +441,8 @@ async function main() {
         particleCapacity: simulator.particleCapacity,
       },
       {
+        alpine,
+        highQuality: demoMode,
         depthCopy: urlParams.get('depthCopy') === '1',
         packedPositions: simulator.packedPositions ?? packedPositions,
         thickStride: parseInt(urlParams.get('thickStride') || '', 10) || 0,
@@ -449,6 +454,17 @@ async function main() {
     const paramSort = parseInt(urlParams.get('sortInterval') || '', 10);
     if (Number.isFinite(paramSort) && paramSort >= 1 && paramSort <= 6) {
       simulator.sortInterval = paramSort;
+    }
+
+    if (alpine) {
+      window.addEventListener('resize', () => {
+        const size = computeCanvasBackingSize(canvas, device, gpuCaps, initialRenderScale);
+        canvas.width = size.width;
+        canvas.height = size.height;
+        renderer.invalidateCull();
+      });
+      const { startAlpine } = await import('./alpine.js');
+      return await startAlpine({ simulator, renderer, canvas, context, blockBuffer, renderUniformBuffer, fov, urlParams });
     }
 
     const camera = new Camera(canvasElement);
@@ -570,7 +586,7 @@ async function main() {
       renderUniformsViews.box_size.set(boxSize);
       renderUniformsViews.box_anchor_z[0] = BOX_DEPTH;
       renderUniformsViews.render_z_offset[0] = -BOX_DEPTH * 0.5;
-      renderUniformsViews.scene_id[0] = 7;
+      renderUniformsViews.scene_id[0] = demoMode ? 9 : 7;
       renderUniformsViews.sim_time[0] = 0;
       renderUniformsDirty = true;
 
@@ -1573,11 +1589,11 @@ async function main() {
 
     requestAnimationFrame(frame);
   } catch (error) {
-    console.error(error);
     if (error instanceof WebGPUUnavailableError) {
       showFallback(error.message);
       return;
     }
+    console.error(error);
     document.getElementById('error-message').style.display = 'block';
     document.getElementById('error-reason').textContent = error.message || String(error);
   }

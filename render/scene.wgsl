@@ -604,6 +604,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         let diffuse_lit = albedo * (vec3f(0.20, 0.26, 0.36) * ao + vec3f(1.0, 0.90, 0.76) * diff_a * 1.12 * sh + vec3f(0.42, 0.60, 0.85) * diff_b * 0.34);
         color = mix(diffuse_lit, env, refl_mix) + vec3f(1.0, 0.94, 0.84) * spec;
 
+        if (best_bid > 0) { color = max(color, albedo * vec3f(0.43, 0.46, 0.51)); }
         let b_idx = best_bid - 1;
         if (b_idx >= 0 && u32(b_idx) < min(blocks.count, 8u)) {
             let blk = blocks.items[u32(b_idx)];
