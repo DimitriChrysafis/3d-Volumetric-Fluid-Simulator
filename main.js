@@ -983,10 +983,10 @@ async function main() {
         const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : initialRenderScale;
         profileHudEl.textContent = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
       }
-      if (renderer.drawArgsBuffer && (renderer.drawArgsBuffer.usage & GPUBufferUsage.COPY_SRC)) {
+      if (renderer.bucketArgsBuffer && (renderer.bucketArgsBuffer.usage & GPUBufferUsage.COPY_SRC)) {
         profileVisReadbackBuf = device.createBuffer({
           label: 'profile visible count readback',
-          size: 4,
+          size: renderer.bucketArgsBuffer.size,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
       }
@@ -1413,7 +1413,7 @@ async function main() {
       }
       let queuedVisReadback = false;
       if (profileVisReadbackBuf && !profileVisPending && (now - profileLastVisCopyMs) >= 250) {
-        commandEncoder.copyBufferToBuffer(renderer.drawArgsBuffer, 4, profileVisReadbackBuf, 0, 4);
+        commandEncoder.copyBufferToBuffer(renderer.bucketArgsBuffer, 0, profileVisReadbackBuf, 0, renderer.bucketArgsBuffer.size);
         profileVisPending = true;
         profileLastVisCopyMs = now;
         queuedVisReadback = true;
@@ -1448,7 +1448,9 @@ async function main() {
         }
         if (queuedVisReadback) {
           profileVisReadbackBuf.mapAsync(GPUMapMode.READ).then(() => {
-            const v = new Uint32Array(profileVisReadbackBuf.getMappedRange())[0];
+            const arr = new Uint32Array(profileVisReadbackBuf.getMappedRange());
+            let v = 0;
+            for (let i = 1; i < arr.length; i += 4) v += arr[i];
             profileVisReadbackBuf.unmap();
             profileState.visCount = v;
             profileVisPending = false;

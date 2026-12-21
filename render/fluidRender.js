@@ -257,7 +257,7 @@ export class FluidRenderer {
         this.bucketArgsBuffer = this.device.createBuffer({
             label: 'depth-bucket drawIndirect buffer',
             size: 16 * this.depthBuckets,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
         {
             const initArgs = new Uint32Array(4 * this.depthBuckets);
@@ -318,13 +318,6 @@ export class FluidRenderer {
             size: 16,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
-        // 16B drawIndirect buffer shared by the sphere and fluid depth passes
-        this.drawArgsBuffer = this.device.createBuffer({
-            label: 'sphere drawIndirect buffer',
-            size: 16,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-        });
-        this.device.queue.writeBuffer(this.drawArgsBuffer, 0, new Uint32Array([4, 0, 0, 0]));
         this.cullParamsBuffer = this.device.createBuffer({
             label: 'cull params buffer',
             size: 16,
@@ -482,7 +475,6 @@ export class FluidRenderer {
                 { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
                 { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
                 { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
                 { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
                 { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
                 { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
@@ -550,13 +542,11 @@ export class FluidRenderer {
                 if (hi != 0u) { atomicOr(&vis_bits[w0 + 1u], hi); }
             }
             sg_base = atomicAdd(&bucket_args[bucket * 4u + 1u], sg_cnt) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
-            atomicAdd(&draw_args[1], sg_cnt);
         }
     } else {
         if (is_visible) { atomicOr(&vis_bits[vis_pid >> 5u], 1u << (vis_pid & 31u)); }
         if (is_elect && sg_cnt > 0u) {
             sg_base = atomicAdd(&bucket_args[bucket * 4u + 1u], sg_cnt) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
-            atomicAdd(&draw_args[1], sg_cnt);
         }
     }
     if (is_visible) {${sgPackCode}
@@ -586,7 +576,6 @@ export class FluidRenderer {
         if (vw0 != 0xFFFFFFFFu) { atomicOr(&vis_bits[vw0], vo0); }
         if (vw1 != 0xFFFFFFFFu) { atomicOr(&vis_bits[vw1], vo1); }
         sg_base = atomicAdd(&bucket_args[bucket * 4u + 1u], sg_cnt) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
-        atomicAdd(&draw_args[1], sg_cnt);
     }
     if (vrem && !vm1) {
         atomicOr(&vis_bits[v_word], v_bit);
@@ -652,7 +641,6 @@ const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read> hiz: array<u32>;
 @group(0) @binding(4) var<storage, read_write> visible: array<VisibleInstance>;
-@group(0) @binding(5) var<storage, read_write> draw_args: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> cand_data: array<vec4<u32>>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
@@ -684,7 +672,7 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let chunk_lin = wg.x + wg.y * 32768u;
     var keep = false;
     var packed = vec4<u32>(0u);
-    let use_packed_fine = (cull_params.particle_count <= 0x007FFFFFu) && (hiz_params.w <= 4096u) && (hiz_params.h <= 4096u);
+    let use_packed_fine = (cull_params.particle_count <= 0x00FFFFFFu) && (hiz_params.w <= 4096u) && (hiz_params.h <= 4096u);
     if (chunk_lin < n_chunks) {
         let raw_span = surviving[1u + chunk_lin];
         let bucket = raw_span.y >> 27u;
@@ -715,7 +703,7 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                     if (!use_packed_fine) {
                         packed = vec4<u32>(pid | (bucket << 28u), spd8, 0u, 0u);
                     } else if (d <= radius + 0.2) {
-                        packed = vec4<u32>(pid | (bucket << 24u), spd8, 0u, 0u);
+                        packed = vec4<u32>(pid | (bucket << 25u), spd8, 0u, 0u);
                     } else {
                         let cx = (nx * 0.5 + 0.5) * wf;
                         let cy = (ny * 0.5 + 0.5) * hf;
@@ -811,13 +799,13 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                                 let cy_q15 = u32(clamp(floor((cy - f32(py0) + 16.0) * 1024.0 + 0.5), 0.0, 32767.0));
                                 let d_u24 = (bitcast<u32>(d) >> 7u) & 0x00FFFFFFu;
                                 packed = vec4<u32>(
-                                    pid | 0x00800000u | (bucket << 24u),
+                                    pid | 0x01000000u | (bucket << 25u),
                                     u32(px0) | (u32(py0) << 12u) | (dw << 24u) | ((dh & 7u) << 29u),
                                     d_u24 | (spd8 << 24u),
                                     cx_q15 | (cy_q15 << 15u) | ((dh >> 3u) << 30u),
                                 );
                             } else {
-                                packed = vec4<u32>(pid | (bucket << 24u), spd8, 0u, 0u);
+                                packed = vec4<u32>(pid | (bucket << 25u), spd8, 0u, 0u);
                             }
                         }
                     }
@@ -849,7 +837,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     var spd8 = 0u;
     var rect = 0x00FC0FC0u;
     if (idx < n_cand) {
-        let use_packed_fine = (cull_params.particle_count <= 0x007FFFFFu) && (hiz_params.w <= 4096u) && (hiz_params.h <= 4096u);
+        let use_packed_fine = (cull_params.particle_count <= 0x00FFFFFFu) && (hiz_params.w <= 4096u) && (hiz_params.h <= 4096u);
         let cd = cand_data[idx];
         let base_r = uniforms.half_size;
         let radius = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
@@ -864,9 +852,9 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         var cx = 0.0; var cy = 0.0; var rx_px = 0.0; var ry_px = 0.0; var d_m01 = 0.0; var front_key = 0u;
         is_visible = true;
         if (use_packed_fine) {
-            emit_pid = cd.x & 0x007FFFFFu;
-            bucket = (cd.x >> 24u) & 15u;
-            if ((cd.x & 0x00800000u) != 0u) {
+            emit_pid = cd.x & 0x00FFFFFFu;
+            bucket = (cd.x >> 25u) & 15u;
+            if ((cd.x & 0x01000000u) != 0u) {
                 do_fine = true;
                 px0 = i32(cd.y & 0xFFFu);
                 py0 = i32((cd.y >> 12u) & 0xFFFu);
@@ -999,20 +987,33 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     let sg_rank = countOneBits(m & ((1u << sg_lid) - 1u));
     let b_first = subgroupMin(select(0xFFFFFFFFu, bucket, is_visible));
     let same_b = subgroupAll(!is_visible || bucket == b_first);
+    let v_word = emit_pid >> 5u;
+    let v_bit = 1u << (emit_pid & 31u);
+    let vw0 = subgroupMin(select(0xFFFFFFFFu, v_word, is_visible));
+    let vm0 = is_visible && (v_word == vw0);
+    let vo0 = subgroupOr(select(0u, v_bit, vm0));
+    let vrem = is_visible && !vm0;
+    let vw1 = subgroupMin(select(0xFFFFFFFFu, v_word, vrem));
+    let vm1 = vrem && (v_word == vw1);
+    let vo1 = subgroupOr(select(0u, v_bit, vm1));
     let is_elect = subgroupElect();
     var sg_base = 0u;
-    if (is_elect && same_b && sg_cnt > 0u) {
-        sg_base = atomicAdd(&bucket_args[b_first * 4u + 1u], sg_cnt) + atomicLoad(&bucket_args[b_first * 4u + 3u]);
-        atomicAdd(&draw_args[1], sg_cnt);
+    if (is_elect) {
+        if (vw0 != 0xFFFFFFFFu) { atomicOr(&vis_bits[vw0], vo0); }
+        if (vw1 != 0xFFFFFFFFu) { atomicOr(&vis_bits[vw1], vo1); }
+        if (same_b && sg_cnt > 0u) {
+            sg_base = atomicAdd(&bucket_args[b_first * 4u + 1u], sg_cnt) + atomicLoad(&bucket_args[b_first * 4u + 3u]);
+        }
+    }
+    if (vrem && !vm1) {
+        atomicOr(&vis_bits[v_word], v_bit);
     }
     let base = subgroupBroadcastFirst(sg_base);
     if (is_visible) {
         var slot = base + sg_rank;
         if (!same_b) {
             slot = atomicAdd(&bucket_args[bucket * 4u + 1u], 1u) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
-            atomicAdd(&draw_args[1], 1u);
         }
-        atomicOr(&vis_bits[emit_pid >> 5u], 1u << (emit_pid & 31u));
         visible[slot] = VisibleInstance(emit_pid, rect | (spd8 << 24u));
     }
 }`;
@@ -2191,6 +2192,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 { binding: 8, resource: { buffer: this.cellMassBuffer } },
                 { binding: 9, resource: { buffer: this.hiZParamsBuffer } },
                 { binding: 10, resource: { buffer: this.visBitsBufs[vi] } },
+                { binding: 11, resource: { buffer: this.staticCoverBuffer } },
             ],
         })));
         this.markBinsBindGroups = [0, 1].map((idx) => [0, 1, 2].map((vi) => this.device.createBindGroup({
@@ -2205,6 +2207,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 { binding: 8, resource: { buffer: this.cellMassBuffer } },
                 { binding: 9, resource: { buffer: this.hiZParamsBuffer } },
                 { binding: 10, resource: { buffer: this.visBitsBufs[vi] } },
+                { binding: 11, resource: { buffer: this.staticCoverBuffer } },
             ],
         })));
         this.buildCoarseBindGroup = this.device.createBindGroup({
@@ -2270,7 +2273,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 { binding: 2, resource: { buffer: this.cullParamsBuffer } },
                 { binding: 3, resource: { buffer: this.hiZPyramidBuffer } },
                 { binding: 4, resource: { buffer: this.posBufs[idx ^ 1] } },
-                { binding: 5, resource: { buffer: this.drawArgsBuffer } },
                 { binding: 6, resource: { buffer: this.survSortedBuffer } },
                 { binding: 7, resource: { buffer: this.rectBuffer } },
                 { binding: 8, resource: { buffer: this.hiZParamsBuffer } },
@@ -2304,7 +2306,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                     { binding: 2, resource: { buffer: this.cullParamsBuffer } },
                     { binding: 3, resource: { buffer: this.hiZPyramidBuffer } },
                     { binding: 4, resource: { buffer: this.posBufs[idx ^ 1] } },
-                    { binding: 5, resource: { buffer: this.drawArgsBuffer } },
                     { binding: 7, resource: { buffer: this.rectBuffer } },
                     { binding: 8, resource: { buffer: this.hiZParamsBuffer } },
                     { binding: 11, resource: { buffer: this.visBitsBufs[vi] } },
@@ -2552,7 +2553,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             commandEncoder.clearBuffer(this.preSurvCountBuffer, 0, 4);
             commandEncoder.clearBuffer(this.candCountBuffer, 0, 4);
             commandEncoder.clearBuffer(this.bucketCountsBuffer);
-            commandEncoder.clearBuffer(this.drawArgsBuffer, 4, 4);
             if (!this.binsValid) {
                 commandEncoder.clearBuffer(this.bucketArgsBuffer);
             }

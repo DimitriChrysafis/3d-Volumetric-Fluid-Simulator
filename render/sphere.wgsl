@@ -66,6 +66,7 @@ struct HiZParams {
 @group(0) @binding(8) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(9) var<uniform> hiz_params: HiZParams;
 @group(0) @binding(10) var<storage, read> vis_bits: array<u32>;
+@group(0) @binding(11) var<storage, read> static_cover: array<u32>;
 
 /*PACKED_UNPACK_FNS*/
 fn unpackQ(p: vec2<u32>) -> vec3<u32> {
@@ -195,16 +196,21 @@ fn mark_particle(pid: u32, alive_in: bool) {
     let cx = (nx * 0.5 + 0.5) * wf;
     let cy = (ny * 0.5 + 0.5) * hf;
     let max_key = depth_key(max(0.01, d - radius * 0.99));
+    let px_i = i32(floor(cx));
+    let py_i = i32(floor(cy));
+
+    if (min_r < 2.0 && px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
+        let sc = static_cover[u32(py_i >> 1u) * hiz_params.fmin2_w + u32(px_i >> 1u)];
+        if (sc != 0u && (hiz_params.gen_base | sc) >= max_key) { return; }
+    }
 
     if (min_r < 0.50) {
-        let px = i32(floor(cx));
-        let py = i32(floor(cy));
-        if (px >= 0 && px < i32(hiz_params.w) && py >= 0 && py < i32(hiz_params.h)) {
-            let dx = (abs(f32(px) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
-            let dy = (abs(f32(py) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
+        if (px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
+            let dx = (abs(f32(px_i) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
+            let dy = (abs(f32(py_i) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
             let r2 = dx * dx + dy * dy;
             if (r2 < 0.985) {
-                let idx = u32(py) * pw + u32(px);
+                let idx = u32(py_i) * pw + u32(px_i);
                 let cur = atomicLoad(&hiz[idx]);
                 if (cur < max_key) {
                     let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.99));
@@ -345,8 +351,6 @@ fn mark_particle(pid: u32, alive_in: bool) {
         if (min_r >= 10.0) { return; }
     }
 
-    let px_i = i32(floor(cx));
-    let py_i = i32(floor(cy));
     let px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
     let px1 = min(i32(hiz_params.w) - 1, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
     let py0 = max(0, max(i32(ceil(cy - ry_px - 0.52)), py_i - 8));

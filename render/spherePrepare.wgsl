@@ -80,7 +80,6 @@ const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read> hiz: array<u32>;
 @group(0) @binding(4) var<storage, read_write> visible: array<VisibleInstance>;
-@group(0) @binding(5) var<storage, read_write> draw_args: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> rects: array<u32>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
@@ -527,7 +526,6 @@ fn prepare(
         }
         if (n > 0u) {
             wg_base = atomicAdd(&bucket_args[bucket * 4u + 1u], n) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
-            atomicAdd(&draw_args[1], n);
         }
     }
     workgroupBarrier();
