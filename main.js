@@ -8,7 +8,7 @@ import {
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
   FLUME_CENTER_X, FLUME_HALF_W, FLUME_MID_Y, FLUME_MID_Z,
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
-  RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocal, fromFlumeLocalInto,
+  RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
 } from './scenes.js?v=20261216b';
 
@@ -79,6 +79,30 @@ function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale 
   return { width, height };
 }
 
+class WebGPUUnavailableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'WebGPUUnavailableError';
+  }
+}
+
+function showFallback(reason) {
+  document.body.classList.add('fallback-mode');
+  const errEl = document.getElementById('error-message');
+  if (errEl) errEl.style.display = 'none';
+  const reasonEl = document.getElementById('fallback-reason');
+  if (reasonEl && reason) reasonEl.textContent = reason;
+  const video = document.getElementById('fallback-video');
+  if (video) {
+    if (!video.getAttribute('src') && video.dataset.src) {
+      video.setAttribute('src', video.dataset.src);
+    }
+    video.autoplay = true;
+    video.muted = true;
+    video.play().catch(() => {});
+  }
+}
+
 async function init() {
   const canvas = document.querySelector('canvas');
   const userAgent = navigator.userAgent.toLowerCase();
@@ -87,20 +111,20 @@ async function init() {
 
   if (!navigator.gpu) {
     if (isZen) {
-      throw new Error('Zen Browser does not expose WebGPU for this demo. Use Brave/Chrome, or a Firefox build with WebGPU support enabled.');
+      throw new WebGPUUnavailableError('Zen Browser does not expose WebGPU for this demo.');
     }
     if (isFirefoxFamily) {
-      throw new Error('This Firefox-based browser is not exposing WebGPU here. Try Brave/Chrome, or a compatible Firefox build with WebGPU enabled.');
+      throw new WebGPUUnavailableError('This Firefox-based browser is not exposing WebGPU.');
     }
-    throw new Error('WebGPU is not supported on your browser.');
+    throw new WebGPUUnavailableError('WebGPU is not supported in this browser.');
   }
 
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) throw new Error('WebGPU adapter is not available in this browser session.');
+  if (!adapter) throw new WebGPUUnavailableError('No WebGPU adapter is available in this session.');
 
   const minGridBytes = 63058416;
   if (adapter.limits.maxBufferSize < minGridBytes || adapter.limits.maxStorageBufferBindingSize < minGridBytes) {
-    throw new Error(`GPU adapter buffer limits are below the ${(minGridBytes / 1048576).toFixed(0)} MiB simulation grid requirement.`);
+    throw new WebGPUUnavailableError(`GPU buffer limits are below the ${(minGridBytes / 1048576).toFixed(0)} MiB grid requirement.`);
   }
 
   const urlParams = new URLSearchParams(window.location.search);
@@ -129,7 +153,7 @@ async function init() {
     }
   }
   if ((adapter.limits.maxStorageBuffersPerShaderStage ?? 8) < 9) {
-    throw new Error('WebGPU adapter requires at least 9 storage buffers per shader stage.');
+    throw new WebGPUUnavailableError('GPU adapter requires at least 9 storage buffers per shader stage.');
   }
 
   const device = await adapter.requestDevice({
@@ -165,7 +189,7 @@ async function init() {
   };
 
   const context = canvas.getContext('webgpu');
-  if (!context) throw new Error('WebGPU canvas context unavailable.');
+  if (!context) throw new WebGPUUnavailableError('WebGPU canvas context is unavailable.');
 
   const initialRenderScale = normalizeRenderScale(urlParams.get('scale'));
   const initSize = computeCanvasBackingSize(canvas, device, gpuCaps, initialRenderScale);
@@ -269,6 +293,8 @@ async function main() {
 
   try {
     const { canvas, device, presentationFormat, context, gpuCaps, urlParams, profileEnabled, initialRenderScale } = await init();
+    const demoMode = urlParams.get('demo') === '1';
+    if (demoMode) document.body.classList.add('demo-mode');
     const fpsBadgeEl = document.getElementById('fps-badge');
     const profileHudEl = document.getElementById('profile-hud');
     let fpsFrames = 0;
@@ -278,7 +304,6 @@ async function main() {
     const canvasElement = document.getElementById('fluidCanvas');
     let canvasRect = canvasElement.getBoundingClientRect();
     const fov = 45 * Math.PI / 180;
-    const zoomRate = 11.0;
 
     renderUniformsViews.texel_size.set([1.0 / canvas.width, 1.0 / canvas.height]);
     renderUniformsViews.fluid_params.set([1.0, 0.30, 1.0, 0.0]);
@@ -415,6 +440,7 @@ async function main() {
       {
         depthCopy: urlParams.get('depthCopy') === '1',
         packedPositions: simulator.packedPositions ?? packedPositions,
+        thickStride: parseInt(urlParams.get('thickStride') || '', 10) || 0,
       }
     );
     await renderer.initialize();
@@ -482,7 +508,9 @@ async function main() {
       lastCounterDucks = babyDucks;
       lastCounterUpdateMs = nowMs;
       if (particleCounterEl) {
-        particleCounterEl.textContent = `${p.toLocaleString()} particles · ${babyDucks} ducks`;
+        particleCounterEl.textContent = demoMode
+          ? `${p.toLocaleString()} particles · WebGPU MLS-MPM`
+          : `${p.toLocaleString()} particles · ${babyDucks} ducks`;
       }
     }
 
@@ -532,7 +560,7 @@ async function main() {
     function resetCameraView() {
       const cam = RIVER_CONFIG.camera;
       const target = [cam.target[0], cam.target[1], cam.target[2] + renderUniformsViews.render_z_offset[0]];
-      camera.reset(canvasElement, cam.distance, target, fov, zoomRate, cam.xTheta, cam.yTheta);
+      camera.reset(canvasElement, cam.distance, target, fov, cam.xTheta, cam.yTheta);
     }
 
     // Reset River (R) preserves all wood planks right where you built them
@@ -1303,6 +1331,7 @@ async function main() {
       camera,
       settings,
       get blocks() { return blocks; },
+      markBlocksDirty: () => { blocksDirty = true; sceneVisualDirty = true; renderer.invalidateCull(); },
       gpuCaps,
       profile: profileState,
       profiler: gpuProfiler,
@@ -1322,6 +1351,35 @@ async function main() {
       addParticles: (n = 1000000) => triggerAddParticles(n),
       resetRiver: () => resetRiverOnly(),
       setPaused: (p) => { settings.isPaused = !!p; if (p) cancelBlockInteraction(); else resetAutoGovernor(); if (pauseCtrl) pauseCtrl.updateDisplay(); },
+      setCaptureMode: (on) => { captureMode = !!on; if (captureMode) { settings.isPaused = true; cancelBlockInteraction(); } },
+      stepCaptureFrame: async (dt = 1 / 60, render = true) => {
+        if (simulator.motherBounce > 0) {
+          simulator.motherBounce = Math.max(0, simulator.motherBounce - dt * 2.2 * settings.timeScale);
+        }
+        if (blocksDirty) syncBlocksToGpu();
+        const enc = device.createCommandEncoder();
+        if (render) {
+          if (settings.fluidMode) renderUniformsViews.sim_time[0] = simulator.simTime;
+          const cameraChanged = camera.dirty;
+          frameCameraChanged = cameraChanged;
+          if (cameraChanged || renderUniformsDirty) {
+            device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformsValues);
+            camera.dirty = false;
+            renderUniformsDirty = false;
+          } else if (settings.fluidMode) {
+            device.queue.writeBuffer(renderUniformBuffer, 300, renderUniformsViews.sim_time);
+          }
+          const sceneDirty = cameraChanged || sceneVisualDirty;
+          sceneVisualDirty = false;
+          renderer.prepareSceneCache(enc, sceneDirty);
+        }
+        simulator.execute(enc, dt, render ? prepareCullHook : null, render ? appendCullHook : null, render ? probeCamHook : null, null);
+        if (render) renderer.executeRender(context, enc, simulator.numParticles, simulator.duckCount, false, null);
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        if (render) updateParticleCounter(performance.now(), true);
+        return { particles: simulator.numParticles, ducks: simulator.duckCount, simTime: simulator.simTime };
+      },
     };
 
     let frameCameraChanged = false;
@@ -1331,7 +1389,12 @@ async function main() {
 
     let lastTime = performance.now();
     let prevRawMs = lastTime;
+    let captureMode = false;
     function frame() {
+      if (captureMode) {
+        requestAnimationFrame(frame);
+        return;
+      }
       const now = performance.now();
       const rawDtMs = now - prevRawMs;
       prevRawMs = now;
@@ -1511,6 +1574,10 @@ async function main() {
     requestAnimationFrame(frame);
   } catch (error) {
     console.error(error);
+    if (error instanceof WebGPUUnavailableError) {
+      showFallback(error.message);
+      return;
+    }
     document.getElementById('error-message').style.display = 'block';
     document.getElementById('error-reason').textContent = error.message || String(error);
   }
