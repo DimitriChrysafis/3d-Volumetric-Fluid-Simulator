@@ -3,24 +3,6 @@
 // - Distance-only evalDuckDist with squared-distance dot() guards + guarded head smin + analytic eye normal
 // - Hoisted flat lights & body albedo + squaring-chain specular pow(48/64/180) + module-scope const cube tables
 
-struct RenderUniforms {
-    texel_size: vec2f,
-    sphere_size: f32,
-    _pad_s: f32,
-    inv_projection_matrix: mat4x4f,
-    projection_matrix: mat4x4f,
-    view_matrix: mat4x4f,
-    inv_view_matrix: mat4x4f,
-    box_size: vec3f,
-    render_z_offset: f32,
-    box_anchor_z: f32,
-    scene_id: u32,
-    fluid_style: u32,
-    sim_time: f32,
-    absorption: vec4f,
-    fluid_params: vec4f,
-}
-
 struct Duck {
     pos: vec3f,
     yaw: f32,
@@ -373,7 +355,7 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
         spec = (h32 * h16) * 0.55; // nh^48
     }
 
-    let om = 1.0 - max(dot(n_loc, view_dir), 0.0);
+    let om = 1.0 - clamp(dot(n_loc, view_dir), 0.0, 1.0);
     let fresnel = om * om * om * sqrt(om);
     let env = duckSkyY(dot(input.up_eps.xyz, reflect(rd_l, n_loc)));
 

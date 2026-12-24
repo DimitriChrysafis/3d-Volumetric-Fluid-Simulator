@@ -1,11 +1,23 @@
-import { mat4, vec3 } from 'https://unpkg.com/wgpu-matrix@3.4.0/dist/3.x/wgpu-matrix.module.js'
-import { renderUniformsViews } from './common.js?v=20261216b'
+import { renderUniformsViews } from './common.js?v=20261222a'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
 const DEFAULT_FLY_SPEED = 140.0;
 const MIN_FLY_SPEED = 10.0;
 const MAX_FLY_SPEED = 400.0;
 const FLY_BOOST_MULT = 3.0;
+const KEY_MAP = new Map([
+    ['ArrowUp', 'forward'],
+    ['ArrowDown', 'backward'],
+    ['ArrowLeft', 'left'],
+    ['ArrowRight', 'right'],
+    ['Space', 'up'],
+    ['PageUp', 'up'],
+    ['KeyC', 'down'],
+    ['PageDown', 'down'],
+    ['ShiftLeft', 'fast'],
+    ['ShiftRight', 'fast'],
+]);
+const NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'PageUp', 'PageDown']);
 
 export class Camera {
     constructor(canvasElement) {
@@ -13,7 +25,6 @@ export class Camera {
         this.mode = 'orbit';
         this.isLocked = false;
         this.onPointerDown = null;
-        this.onWheel = null;
         this.onStateChange = null;
         this.onLockError = null;
         this.onLockedClick = null;
@@ -22,12 +33,9 @@ export class Camera {
         this.isPanning = false;
         this.prevX = 0;
         this.prevY = 0;
-        this.fov = 45 * Math.PI / 180;
 
         this.currentXtheta = 0;
         this.currentYtheta = -0.5;
-        this.maxYTheta = MAX_PITCH;
-        this.minYTheta = -MAX_PITCH;
         this.orbitSensitivity = 0.0055;
         this.currentDistance = 300;
         this.minDistance = 28;
@@ -39,9 +47,6 @@ export class Camera {
         this.pitch = 0;
         this.mouseSensitivity = 0.0024;
         this.position = [0, 0, 0];
-        this.forward = [0, 0, -1];
-        this.right = [1, 0, 0];
-        this.up = [0, 1, 0];
         this.velocity = [0, 0, 0];
         this.flyBaseSpeed = DEFAULT_FLY_SPEED;
         this.orbitMoveSpeed = 120.0;
@@ -52,16 +57,10 @@ export class Camera {
         this._lockTimeMs = 0;
         this._lastErrorMs = 0;
 
-        this._mat = new Float32Array(16);
-        this._view = new Float32Array(16);
-        this._invView = new Float32Array(16);
-        this._proj = new Float32Array(16);
-        this._invProj = new Float32Array(16);
-        this._pos4 = new Float32Array(4);
-        this._target3 = new Float32Array(3);
-        this._home4 = [0, 0, 0, 1];
-        this._worldUp = [0, 1, 0];
-        this._distVec = [0, 0, 0];
+        this._view = renderUniformsViews.view_matrix;
+        this._invView = renderUniformsViews.inv_view_matrix;
+        this._proj = renderUniformsViews.projection_matrix;
+        this._invProj = renderUniformsViews.inv_projection_matrix;
 
         this.keys = {
             forward: false,
@@ -72,6 +71,8 @@ export class Camera {
             down: false,
             fast: false,
         };
+
+        canvasElement.style.touchAction = 'none';
 
         canvasElement.addEventListener('mousedown', (event) => {
             this.focusCanvas();
@@ -101,31 +102,17 @@ export class Camera {
             this.prevY = event.clientY;
 
             // Right-click, middle-click, or Shift+Left-click pans the camera freely in orbit mode
-            if (event.button === 2 || event.button === 1 || event.shiftKey) {
-                this.isPanning = true;
-                this.isDragging = false;
-                return;
-            }
-
-            this.isDragging = true;
-            this.isPanning = false;
+            this.isPanning = event.button === 2 || event.button === 1 || event.shiftKey;
+            this.isDragging = !this.isPanning;
         });
 
         canvasElement.addEventListener('wheel', (event) => {
-            if (this.onWheel && this.onWheel(event) === true) {
-                event.preventDefault();
-                return;
-            }
             event.preventDefault();
             const rawDy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
             const dy = Math.max(-120, Math.min(120, rawDy));
 
             if (this.mode === 'fly') {
-                this.flyBaseSpeed = Math.max(
-                    MIN_FLY_SPEED,
-                    Math.min(MAX_FLY_SPEED, this.flyBaseSpeed * Math.exp(-dy * 0.0013))
-                );
-                this._notifyState();
+                this.setFlySpeed(this.flyBaseSpeed * Math.exp(-dy * 0.0013));
             } else {
                 const factor = Math.exp(dy * 0.0013);
                 this.currentDistance = Math.max(this.minDistance, Math.min(this.maxDistance, this.currentDistance * factor));
@@ -133,11 +120,23 @@ export class Camera {
             }
         }, { passive: false });
 
+        const look = (dx, dy) => {
+            if (this.mode === 'fly') {
+                this.yaw -= dx * this.mouseSensitivity;
+                this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch - dy * this.mouseSensitivity));
+            } else {
+                this.currentXtheta -= this.orbitSensitivity * dx;
+                this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.currentYtheta - this.orbitSensitivity * dy));
+            }
+            this.recalculateView();
+        };
+
         window.addEventListener('mousemove', (event) => {
             if (this.mode === 'fly') {
+                let dx, dy;
                 if (this.isLocked) {
-                    const dx = event.movementX || 0;
-                    const dy = event.movementY || 0;
+                    dx = event.movementX || 0;
+                    dy = event.movementY || 0;
                     if (this._ignoreMoveEvents > 0) {
                         this._ignoreMoveEvents--;
                         return;
@@ -145,46 +144,31 @@ export class Camera {
                     if (performance.now() - this._lockTimeMs < 120 && (Math.abs(dx) > 250 || Math.abs(dy) > 250)) {
                         return;
                     }
-                    const cdx = Math.max(-200, Math.min(200, dx));
-                    const cdy = Math.max(-200, Math.min(200, dy));
-                    if (cdx === 0 && cdy === 0) return;
-                    this.yaw -= cdx * this.mouseSensitivity;
-                    this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch - cdy * this.mouseSensitivity));
-                    this.updateVectors();
-                    this.recalculateView();
+                    dx = Math.max(-200, Math.min(200, dx));
+                    dy = Math.max(-200, Math.min(200, dy));
+                    if (dx === 0 && dy === 0) return;
                 } else if (this.isDragging) {
-                    const dx = event.clientX - this.prevX;
-                    const dy = event.clientY - this.prevY;
+                    dx = event.clientX - this.prevX;
+                    dy = event.clientY - this.prevY;
                     this.prevX = event.clientX;
                     this.prevY = event.clientY;
-                    this.yaw -= dx * this.mouseSensitivity;
-                    this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch - dy * this.mouseSensitivity));
-                    this.updateVectors();
-                    this.recalculateView();
+                } else {
+                    return;
                 }
+                look(dx, dy);
                 return;
             }
 
-            if (this.isPanning) {
+            if (this.isPanning || this.isDragging) {
                 const dx = event.clientX - this.prevX;
                 const dy = event.clientY - this.prevY;
                 this.prevX = event.clientX;
                 this.prevY = event.clientY;
-                this.panByPixels(dx, dy);
-                return;
-            }
-
-            if (this.isDragging) {
-                const currentX = event.clientX;
-                const currentY = event.clientY;
-                const deltaX = this.prevX - currentX;
-                const deltaY = this.prevY - currentY;
-                this.prevX = currentX;
-                this.prevY = currentY;
-
-                this.currentXtheta += this.orbitSensitivity * deltaX;
-                this.currentYtheta = Math.max(this.minYTheta, Math.min(this.maxYTheta, this.currentYtheta + this.orbitSensitivity * deltaY));
-                this.recalculateView();
+                if (this.isPanning) {
+                    this.panByPixels(dx, dy);
+                } else {
+                    look(dx, dy);
+                }
             }
         });
 
@@ -193,8 +177,43 @@ export class Camera {
             this.isPanning = false;
         });
 
+        let touch = null, grabbed = false;
+        const readTouch = (t) => t.length === 1
+            ? { n: 1, x: t[0].clientX, y: t[0].clientY, d: 0 }
+            : { n: 2, x: (t[0].clientX + t[1].clientX) * 0.5, y: (t[0].clientY + t[1].clientY) * 0.5, d: Math.hypot(t[1].clientX - t[0].clientX, t[1].clientY - t[0].clientY) };
+        canvasElement.addEventListener('touchstart', (event) => {
+            if (!event.targetTouches.length) return;
+            event.preventDefault();
+            this.focusCanvas();
+            const first = event.targetTouches[0];
+            if (event.targetTouches.length === 1) {
+                grabbed = this.mode === 'orbit' && this.onPointerDown?.({ button: 0, clientX: first.clientX, clientY: first.clientY }) === true;
+            }
+            touch = grabbed ? null : readTouch(event.targetTouches);
+        }, { passive: false });
+        canvasElement.addEventListener('touchmove', (event) => {
+            if (!touch || !event.targetTouches.length) return;
+            event.preventDefault();
+            const next = readTouch(event.targetTouches);
+            if (next.n !== touch.n) { touch = next; return; }
+            const dx = next.x - touch.x, dy = next.y - touch.y;
+            if (next.n === 1) {
+                look(dx, dy);
+            } else if (this.mode !== 'fly') {
+                if (touch.d > 1 && next.d > 1) {
+                    this.currentDistance = Math.max(this.minDistance, Math.min(this.maxDistance, this.currentDistance * touch.d / next.d));
+                }
+                this.panByPixels(dx, dy);
+            }
+            touch = next;
+        }, { passive: false });
+        const endTouch = (event) => { touch = event.targetTouches.length && !grabbed ? readTouch(event.targetTouches) : null; };
+        canvasElement.addEventListener('touchend', endTouch);
+        canvasElement.addEventListener('touchcancel', endTouch);
+
         document.addEventListener('pointerlockchange', () => {
             const locked = document.pointerLockElement === canvasElement;
+            if (locked && this.mode !== 'fly') { this.exitFlyLock(); return; }
             if (locked === this.isLocked) return;
             this.isLocked = locked;
             this.isDragging = false;
@@ -217,72 +236,42 @@ export class Camera {
             event.preventDefault();
         });
 
+        const onControl = (event) => !this.isLocked && event.target?.closest?.('#scenes, button, input, a');
         document.addEventListener('keydown', (event) => {
+            if (event.metaKey || event.ctrlKey || event.altKey) return;
             const tgt = event.target;
             const isTextInput = tgt && tgt.tagName === 'INPUT' && tgt.type !== 'checkbox' && tgt.type !== 'button' && tgt.type !== 'range';
             const isSelect = tgt && tgt.tagName === 'SELECT';
 
-            if (!this.isLocked && (isTextInput || (isSelect && this.mode !== 'fly'))) return;
-            if (this.isLocked && (isTextInput || isSelect)) {
-                this.focusCanvas();
-            } else if (this.mode === 'fly' && isSelect) {
+            if (isTextInput || isSelect) {
+                if (!this.isLocked && (isTextInput || this.mode !== 'fly')) return;
                 this.focusCanvas();
             }
 
-            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'PageUp', 'PageDown'].includes(event.code)) {
+            if (NAV_KEYS.has(event.code) && onControl(event)) return;
+            if (NAV_KEYS.has(event.code)) {
                 event.preventDefault();
                 if (this.isLocked || this.mode === 'fly') {
                     event.stopPropagation();
                 }
             }
-            const prevFast = this.keys.fast;
-            switch (event.code) {
-                case 'ArrowUp':    this.keys.forward = true; break;
-                case 'ArrowDown':  this.keys.backward = true; break;
-                case 'ArrowLeft':  this.keys.left = true; break;
-                case 'ArrowRight': this.keys.right = true; break;
-                case 'Space':
-                case 'PageUp':     this.keys.up = true; break;
-                case 'KeyC':
-                case 'PageDown':   this.keys.down = true; break;
-                case 'ShiftLeft':
-                case 'ShiftRight': this.keys.fast = true; break;
-            }
-            if (this.mode === 'fly' && this.keys.fast !== prevFast) {
-                this._notifyState();
-            }
+            this._setKey(event.code, true);
         }, true);
 
         document.addEventListener('keyup', (event) => {
-            if ((this.isLocked || this.mode === 'fly') && event.code === 'Space') {
+            if ((this.isLocked || this.mode === 'fly') && event.code === 'Space' && !onControl(event)) {
                 event.preventDefault();
                 event.stopPropagation();
             }
-            const prevFast = this.keys.fast;
-            switch (event.code) {
-                case 'ArrowUp':    this.keys.forward = false; break;
-                case 'ArrowDown':  this.keys.backward = false; break;
-                case 'ArrowLeft':  this.keys.left = false; break;
-                case 'ArrowRight': this.keys.right = false; break;
-                case 'Space':
-                case 'PageUp':     this.keys.up = false; break;
-                case 'KeyC':
-                case 'PageDown':   this.keys.down = false; break;
-                case 'ShiftLeft':
-                case 'ShiftRight': this.keys.fast = false; break;
-            }
-            if (this.mode === 'fly' && this.keys.fast !== prevFast) {
-                this._notifyState();
-            }
+            this._setKey(event.code, false);
         }, true);
 
         const handleFocusLoss = () => {
             this.isDragging = false;
             this.isPanning = false;
+            touch = null;
             this.clearKeys();
-            this.velocity[0] = 0;
-            this.velocity[1] = 0;
-            this.velocity[2] = 0;
+            this.velocity.fill(0);
             if (this.mode === 'fly') this._notifyState();
         };
 
@@ -303,14 +292,18 @@ export class Camera {
         if (this.onLockError) this.onLockError();
     }
 
+    _setKey(code, pressed) {
+        const key = KEY_MAP.get(code);
+        if (!key) return;
+        const prevFast = this.keys.fast;
+        this.keys[key] = pressed;
+        if (this.mode === 'fly' && this.keys.fast !== prevFast) {
+            this._notifyState();
+        }
+    }
+
     clearKeys() {
-        this.keys.forward = false;
-        this.keys.backward = false;
-        this.keys.left = false;
-        this.keys.right = false;
-        this.keys.up = false;
-        this.keys.down = false;
-        this.keys.fast = false;
+        for (const k in this.keys) this.keys[k] = false;
     }
 
     getEffectiveFlySpeed() {
@@ -362,31 +355,24 @@ export class Camera {
     }
 
     syncFlyFromOrbit() {
-        // Ensure orbit position & _invView are fresh before reading camera basis
         const prev = this.mode;
         this.mode = 'orbit';
         this.recalculateView();
         this.mode = prev;
-
-        let fx = -this._invView[8];
-        let fy = -this._invView[9];
-        let fz = -this._invView[10];
-        const flen = Math.hypot(fx, fy, fz) || 1;
-        fx /= flen; fy /= flen; fz /= flen;
-
-        this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, Math.asin(Math.max(-1, Math.min(1, fy)))));
-        this.yaw = Math.atan2(-fx, -fz);
-        this.updateVectors();
+        this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.currentYtheta));
+        this.yaw = this.currentXtheta;
     }
 
     syncOrbitFromFly() {
         const dist = Math.max(this.minDistance, Math.min(this.maxDistance, this.currentDistance));
-        this.target[0] = this.position[0] + this.forward[0] * dist;
-        this.target[1] = this.position[1] + this.forward[1] * dist;
-        this.target[2] = this.position[2] + this.forward[2] * dist;
+        const pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch));
+        const cp = Math.cos(pitch);
+        this.target[0] = this.position[0] - Math.sin(this.yaw) * cp * dist;
+        this.target[1] = this.position[1] + Math.sin(pitch) * dist;
+        this.target[2] = this.position[2] - Math.cos(this.yaw) * cp * dist;
         this.currentDistance = dist;
         this.currentXtheta = this.yaw;
-        this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch));
+        this.currentYtheta = pitch;
     }
 
     setMode(mode, { lock = true } = {}) {
@@ -401,9 +387,7 @@ export class Camera {
             this.syncOrbitFromFly();
         }
         this.mode = next;
-        this.velocity[0] = 0;
-        this.velocity[1] = 0;
-        this.velocity[2] = 0;
+        this.velocity.fill(0);
         this.clearKeys();
         this.isDragging = false;
         this.isPanning = false;
@@ -418,7 +402,6 @@ export class Camera {
     }
 
     setProjection(canvasElement, fov) {
-        this.fov = fov;
         const aspect = Math.max(0.1, canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight));
         const near = 0.5;
         const fy = 1.0 / Math.tan(fov * 0.5);
@@ -429,8 +412,6 @@ export class Camera {
         const ip = this._invProj;
         ip.fill(0);
         ip[0] = 1.0 / fx; ip[5] = 1.0 / fy; ip[11] = 1.0 / near; ip[14] = -1.0;
-        renderUniformsViews.projection_matrix.set(p);
-        renderUniformsViews.inv_projection_matrix.set(ip);
         this.dirty = true;
     }
 
@@ -445,57 +426,20 @@ export class Camera {
     }
 
     reset(canvasElement, initDistance, target, fov, xTheta = 0.56 + Math.PI, yTheta = -0.52) {
-        const prevMode = this.mode;
-        this.fov = fov;
         this.target = [target[0], target[1], target[2]];
         this.currentXtheta = xTheta;
         this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, yTheta));
-        this.currentDistance = Math.max(28, Math.min(900, initDistance));
-        this.minDistance = 28;
-        this.maxDistance = 900;
-        this.velocity[0] = 0;
-        this.velocity[1] = 0;
-        this.velocity[2] = 0;
+        this.maxDistance = Math.max(900, initDistance);
+        this.flyRange = this.maxDistance + 250;
+        this.currentDistance = Math.max(this.minDistance, Math.min(this.maxDistance, initDistance));
+        this.velocity.fill(0);
         this.clearKeys();
         this.isDragging = false;
         this.isPanning = false;
 
         this.setProjection(canvasElement, fov);
-        this.mode = 'orbit';
-        this.recalculateView();
-
-        let dx = this.target[0] - this.position[0];
-        let dy = this.target[1] - this.position[1];
-        let dz = this.target[2] - this.position[2];
-        const dlen = Math.hypot(dx, dy, dz) || 1;
-        dx /= dlen; dy /= dlen; dz /= dlen;
-
-        this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, Math.asin(Math.max(-1, Math.min(1, dy)))));
-        this.yaw = Math.atan2(-dx, -dz);
-        this.updateVectors();
-
-        this.mode = prevMode;
-        this.recalculateView();
+        this.syncFlyFromOrbit();
         this._notifyState();
-    }
-
-    updateVectors() {
-        const cp = Math.cos(this.pitch);
-        const sp = Math.sin(this.pitch);
-        const cy = Math.cos(this.yaw);
-        const sy = Math.sin(this.yaw);
-
-        this.forward[0] = -sy * cp;
-        this.forward[1] =  sp;
-        this.forward[2] = -cy * cp;
-
-        this.right[0] =  cy;
-        this.right[1] =  0;
-        this.right[2] = -sy;
-
-        this.up[0] = sy * sp;
-        this.up[1] = cp;
-        this.up[2] = cy * sp;
     }
 
     update(deltaTime) {
@@ -509,9 +453,9 @@ export class Camera {
             const vMag = Math.hypot(this.velocity[0], this.velocity[1], this.velocity[2]);
             if (!hasInput && vMag === 0) return;
 
-            let wx = this.forward[0] * iF + this.right[0] * iR;
-            let wy = this.forward[1] * iF + iU;
-            let wz = this.forward[2] * iF + this.right[2] * iR;
+            let wx = -this._invView[8] * iF + this._invView[0] * iR;
+            let wy = -this._invView[9] * iF + iU;
+            let wz = -this._invView[10] * iF + this._invView[2] * iR;
             const wLen = Math.hypot(wx, wy, wz);
             if (wLen > 1) {
                 wx /= wLen; wy /= wLen; wz /= wLen;
@@ -529,15 +473,14 @@ export class Camera {
             this.velocity[2] += (tz - this.velocity[2]) * a;
 
             if (!hasInput && Math.hypot(this.velocity[0], this.velocity[1], this.velocity[2]) < 0.08) {
-                this.velocity[0] = 0;
-                this.velocity[1] = 0;
-                this.velocity[2] = 0;
+                this.velocity.fill(0);
                 return;
             }
 
-            this.position[0] = Math.max(-250, Math.min(478, this.position[0] + this.velocity[0] * dtC));
-            this.position[1] = Math.max(-200, Math.min(496, this.position[1] + this.velocity[1] * dtC));
-            this.position[2] = Math.max(-409, Math.min(409, this.position[2] + this.velocity[2] * dtC));
+            for (let i = 0; i < 3; i++) {
+                const moved = this.position[i] + this.velocity[i] * dtC;
+                this.position[i] = Math.max(this.target[i] - this.flyRange, Math.min(this.target[i] + this.flyRange, moved));
+            }
             this.recalculateView();
             return;
         }
@@ -545,16 +488,10 @@ export class Camera {
         if (!hasInput) return;
 
         const speed = (this.keys.fast ? this.orbitFastSpeed : this.orbitMoveSpeed) * dtC;
-        let fx = -this._invView[8], fz = -this._invView[10];
-        const flen = Math.hypot(fx, fz) || 1;
-        fx /= flen; fz /= flen;
-        let rx = this._invView[0], rz = this._invView[2];
-        const rlen = Math.hypot(rx, rz) || 1;
-        rx /= rlen; rz /= rlen;
-
-        let wx = fx * iF + rx * iR;
+        const rx = this._invView[0], rz = this._invView[2];
+        let wx = rz * iF + rx * iR;
         let wy = iU;
-        let wz = fz * iF + rz * iR;
+        let wz = -rx * iF + rz * iR;
         const wLen = Math.hypot(wx, wy, wz);
         if (wLen > 1) {
             wx /= wLen; wy /= wLen; wz /= wLen;
@@ -567,27 +504,33 @@ export class Camera {
     }
 
     recalculateView() {
-        if (this.mode === 'fly') {
-            vec3.add(this.position, this.forward, this._target3);
-            mat4.lookAt(this.position, this._target3, this.up, this._view);
-        } else {
-            const mat = mat4.identity(this._mat);
-            mat4.translate(mat, this.target, mat);
-            mat4.rotateY(mat, this.currentXtheta, mat);
-            mat4.rotateX(mat, this.currentYtheta, mat);
-            this._distVec[2] = this.currentDistance;
-            mat4.translate(mat, this._distVec, mat);
-            mat4.multiply(mat, this._home4, this._pos4);
-            this.position[0] = this._pos4[0];
-            this.position[1] = this._pos4[1];
-            this.position[2] = this._pos4[2];
-
-            mat4.lookAt(this.position, this.target, this._worldUp, this._view);
+        const p = this.position;
+        const fly = this.mode === 'fly';
+        const yaw = fly ? this.yaw : this.currentXtheta;
+        const pitch = fly ? this.pitch : this.currentYtheta;
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const bx = sy * cp, by = -sp, bz = cy * cp;
+        if (!fly) {
+            p[0] = this.target[0] + bx * this.currentDistance;
+            p[1] = this.target[1] + by * this.currentDistance;
+            p[2] = this.target[2] + bz * this.currentDistance;
         }
 
-        mat4.inverse(this._view, this._invView);
-        renderUniformsViews.view_matrix.set(this._view);
-        renderUniformsViews.inv_view_matrix.set(this._invView);
+        const rx = cy, rz = -sy;
+        const ux = sy * sp, uy = cp, uz = cy * sp;
+        const next = [rx, 0, rz, 0, ux, uy, uz, 0, bx, by, bz, 0, p[0], p[1], p[2], 1];
+        if (next.every((v, i) => Math.fround(v) === this._invView[i])) return;
+        this._invView.set(next);
+        this._view.set([
+            rx, ux, bx, 0,
+            0, uy, by, 0,
+            rz, uz, bz, 0,
+            -(rx * p[0] + rz * p[2]),
+            -(ux * p[0] + uy * p[1] + uz * p[2]),
+            -(bx * p[0] + by * p[1] + bz * p[2]),
+            1,
+        ]);
         this.dirty = true;
     }
 }

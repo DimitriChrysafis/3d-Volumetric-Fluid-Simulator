@@ -12,10 +12,10 @@ export const FLUME_CENTER_X = 114.0;
 export const FLUME_HALF_W = 96.0;      // inner river width = 192 units (x in [18, 210])
 export const FLUME_MID_Y = 112.0;
 export const FLUME_MID_Z = 169.0;
-export const FLUME_HALF_L = 138.0;     // river length along deck = 276 units (s in [-138, +138])
+const FLUME_HALF_L = 138.0;     // river length along deck = 276 units (s in [-138, +138])
 
-export const WATERFALL_MAX_H = 76.0;
-export const WATERFALL_MAX_LIP_Y = 228.0;
+const WATERFALL_MAX_H = 76.0;
+const WATERFALL_MAX_LIP_Y = 228.0;
 export const WATERFALL_BACK_WALL_H = 7.6;
 
 export function waterfallLipY(trig) {
@@ -39,7 +39,7 @@ export function slopeTrig(slopeDeg = DEFAULT_SLOPE_DEG) {
   };
 }
 
-export function fromFlumeLocal(x, qy, qz, trig) {
+function fromFlumeLocal(x, qy, qz, trig) {
   return [
     x,
     FLUME_MID_Y + qy * trig.cos - qz * trig.sin,
@@ -54,7 +54,7 @@ export function fromFlumeLocalInto(x, qy, qz, trig, out) {
   return out;
 }
 
-export function clampBlockLocal(x, s, halfX = 14.4, halfZ = 4.2) {
+function clampBlockLocal(x, s, halfX = 14.4, halfZ = 4.2) {
   const minX = FLUME_CENTER_X - FLUME_HALF_W + halfX;
   const maxX = FLUME_CENTER_X + FLUME_HALF_W - halfX;
   const cx = Math.max(minX, Math.min(maxX, x));
@@ -106,7 +106,7 @@ export function createDefaultBlocks(slopeDeg = DEFAULT_SLOPE_DEG) {
 }
 
 // Slot 0: Giant Mother Rubber Duck perched upright on the raised upper waterfall overlook!
-export function createMotherDuck(slopeDeg = DEFAULT_SLOPE_DEG) {
+function createMotherDuck(slopeDeg = DEFAULT_SLOPE_DEG) {
   const trig = slopeTrig(slopeDeg);
   const lipY = waterfallLipY(trig);
   return {

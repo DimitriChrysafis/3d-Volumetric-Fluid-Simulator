@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>River Rapids</title>
+    <link rel="icon" href="data:,">
     <style>
         html, body {
             margin: 0;
@@ -11,7 +12,7 @@
             width: 100%;
             height: 100%;
             overflow: hidden;
-            background: #0f1824;
+            background: #f8fafc;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             user-select: none;
         }
@@ -48,33 +49,33 @@
             z-index: 200;
             box-shadow: 0 12px 40px rgba(0,0,0,0.35);
         }
+        #error-message strong { font-size: 18px; }
+        #error-message p { margin: 6px 0 12px; color: #dbe5ee; }
+        #error-message a { color: #a5ece4; }
+        [hidden] { display: none !important; }
+        #film { width: 100%; height: 100%; }
+        #film:not([hidden]) ~ #back-link { top: 10px; bottom: auto; }
         .hud-pill {
             position: fixed;
-            left: 10px;
             padding: 5px 10px;
             border-radius: 7px;
             background: rgba(14, 22, 32, 0.76);
             color: #eef5fb;
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 11.5px;
-            font-weight: 600;
-            border: 1px solid rgba(255, 255, 255, 0.14);
+            font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
             pointer-events: none;
             z-index: 100;
         }
-        #fps-badge {
-            top: 10px;
-            color: #6ee7b7;
-        }
-        #particle-counter {
-            top: 42px;
+        .hud-pill:empty {
+            display: none;
         }
         #profile-hud {
-            top: 74px;
+            top: 10px;
+            left: 10px;
             display: none;
             color: #fcd34d;
         }
         #fly-speed {
+            left: 10px;
             bottom: 12px;
             display: none;
             color: #93c5fd;
@@ -102,9 +103,6 @@
             display: none;
             z-index: 120;
         }
-        .dg.ac {
-            z-index: 150 !important;
-        }
         #back-link {
             position: fixed;
             right: 12px;
@@ -125,199 +123,123 @@
             opacity: 1;
             background: rgba(14, 22, 32, 0.85);
         }
-        #fallback-showcase {
-            display: none;
-            min-height: 100vh;
-            min-height: 100dvh;
-            width: 100%;
-            box-sizing: border-box;
-            padding: 28px 20px;
-            align-items: center;
-            justify-content: center;
-            color: #e6edf5;
-            user-select: text;
-        }
-        .fallback-card {
-            width: 100%;
-            max-width: 920px;
+        #bar {
+            position: fixed;
+            top: 12px;
+            left: 50%;
+            transform: translateX(-50%);
             display: flex;
-            flex-direction: column;
-            gap: 14px;
+            background: #111;
+            color: #8d8a80;
+            font: 11px/16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            text-transform: uppercase;
+            white-space: nowrap;
+            z-index: 110;
         }
-        .fallback-header {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
+        #bar a, #bar summary { display: block; padding: 5px 10px; color: inherit; text-decoration: none; cursor: pointer; list-style: none; }
+        #bar summary { color: #e8e4d8; }
+        #bar summary::-webkit-details-marker { display: none; }
+        #bar summary::after { content: ' \25BE'; }
+        #bar :is(a, summary):hover { color: #fff; }
+        #bar a[aria-current] { background: #e8e4d8; color: #111; }
+        #bar :focus-visible { outline: 1px solid #e8e4d8; outline-offset: 2px; }
+        #bar details { position: relative; }
+        #bar details div { position: absolute; top: 26px; right: 0; min-width: 100%; background: #111; }
+        #bar details a { display: flex; }
+        #bar b { margin-left: auto; padding-left: 14px; font-weight: 400; }
+        #status {
+            position: fixed;
+            top: 42px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: #475569;
+            font: 10px/14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            text-transform: uppercase;
+            white-space: nowrap;
+            pointer-events: none;
+            z-index: 100;
         }
-        .fallback-title {
-            margin: 0;
-            font-size: clamp(22px, 3vw, 30px);
-            font-weight: 650;
-            letter-spacing: -0.02em;
-            color: #f4f8fc;
+        body.demo #status { color: #fff; text-shadow: 0 0 3px #000; }
+        #fps-badge:not(:empty) + #particle-counter:not(:empty)::before { content: ' / '; }
+        .dg.ac { z-index: 100 !important; }
+        body.demo .dg.ac { right: auto !important; }
+        body.demo .dg.main.a { float: left; margin: 0 0 0 15px; }
+        @media (max-width: 860px) {
+            .dg.ac { top: 64px !important; }
         }
-        .fallback-note {
-            margin: 0;
-            font-size: 14px;
-            line-height: 1.45;
-            color: #a9bacd;
-        }
-        .fallback-video-wrap {
-            width: 100%;
-            aspect-ratio: 16 / 9;
-            border-radius: 12px;
-            overflow: hidden;
-            background: #060a10;
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            box-shadow: 0 22px 64px rgba(0, 0, 0, 0.5);
-        }
-        #fallback-video {
-            width: 100%;
-            height: 100%;
-            display: block;
-            object-fit: cover;
-            background: #060a10;
-        }
-        .fallback-footer {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            gap: 10px 16px;
-        }
-        .fallback-actions {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-        }
-        .fallback-btn {
-            display: inline-flex;
-            align-items: center;
-            padding: 8px 14px;
-            border-radius: 8px;
-            font-size: 13px;
-            font-weight: 550;
-            text-decoration: none;
-            color: #eef5fb;
-            background: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.16);
-            transition: background 120ms ease, border-color 120ms ease;
-        }
-        .fallback-btn:hover {
-            background: rgba(255, 255, 255, 0.15);
-            border-color: rgba(255, 255, 255, 0.28);
-        }
-        .fallback-btn.primary {
-            background: #1f6feb;
-            border-color: rgba(121, 184, 255, 0.4);
-            color: #ffffff;
-        }
-        .fallback-btn.primary:hover {
-            background: #3178e8;
-        }
-        #fallback-reason {
-            margin: 0;
-            font-size: 12px;
-            color: #7c90a6;
-        }
-        body.fallback-mode {
-            overflow-y: auto;
-            overflow-x: hidden;
-            height: auto;
-            min-height: 100vh;
-            background: radial-gradient(circle at 50% 0%, #162436 0%, #0b111a 58%, #070b11 100%);
-            user-select: text;
-        }
-        body.fallback-mode #fallback-showcase {
-            display: flex;
-        }
-        body.fallback-mode canvas,
-        body.fallback-mode .hud-pill,
-        body.fallback-mode #back-link,
-        body.fallback-mode #crosshair,
-        body.fallback-mode #error-message,
-        body.fallback-mode .dg.ac {
-            display: none !important;
-        }
-        body.demo-mode #fps-badge,
-        body.demo-mode #profile-hud,
-        body.demo-mode #fly-speed,
-        body.demo-mode #fly-hint,
-        body.demo-mode #crosshair,
-        body.demo-mode #back-link,
-        body.demo-mode .dg.ac {
-            display: none !important;
-        }
-        body.demo-mode #particle-counter {
-            top: auto;
-            bottom: 28px;
-            left: 32px;
-            padding: 9px 18px;
-            border-radius: 999px;
-            background: rgba(8, 14, 24, 0.54);
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
-            color: rgba(238, 245, 253, 0.94);
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 16px;
-            font-weight: 550;
-            letter-spacing: 0.025em;
-            border: 1px solid rgba(255, 255, 255, 0.16);
-            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.30);
-        }
-        @media (max-width: 600px) {
-            #fallback-showcase {
-                padding: 18px 14px 24px;
-                align-items: flex-start;
-            }
-            .fallback-card {
-                gap: 12px;
-            }
-            .fallback-note {
-                font-size: 13px;
-            }
-            .fallback-actions {
-                width: 100%;
-            }
-            .fallback-btn {
-                flex: 1 1 auto;
-                justify-content: center;
-            }
-        }
+        body.bare :is(.hud-pill, #bar, #status, #back-link, #crosshair) { display: none !important; }
     </style>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/dat-gui/0.7.9/dat.gui.min.js"></script>
 </head>
 <body>
-    <div id="error-message">
-        <strong>WebGPU Error</strong>
+    <div id="error-message" role="alert">
+        <strong>Unable to start the scene</strong>
         <p id="error-reason"></p>
+        <a href="media/dambreak.mp4">Watch the Dam Break video</a>
     </div>
-    <main id="fallback-showcase" aria-live="polite">
-        <div class="fallback-card">
-            <div class="fallback-header">
-                <h1 class="fallback-title">Alpine Dam Break</h1>
-                <p class="fallback-note">The interactive river requires WebGPU. This video shows 16 million particles rendered offline at 1440p60.</p>
-            </div>
-            <div class="fallback-video-wrap">
-                <video id="fallback-video" data-src="media/demo_16m.mp4" poster="media/demo_16m_poster.jpg" preload="none" loop muted playsinline controls></video>
-            </div>
-            <div class="fallback-footer">
-                <div class="fallback-actions">
-                    <a class="fallback-btn primary" href="https://github.com/DimitriChrysafis/3d-Volumetric-Fluid-Simulator" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
-                    <a class="fallback-btn" href="https://dimitrichrysafis.github.io/">Back to Portfolio</a>
-                </div>
-                <p id="fallback-reason"></p>
-            </div>
-        </div>
-    </main>
-    <div id="fps-badge" class="hud-pill">-- FPS</div>
-    <div id="particle-counter" class="hud-pill"></div>
+    <video id="film" loop muted playsinline controls hidden></video>
     <div id="profile-hud" class="hud-pill"></div>
     <div id="fly-speed" class="hud-pill"></div>
     <div id="fly-hint" class="hud-pill"></div>
     <div id="crosshair"></div>
+    <nav id="bar">
+        <a href="./" data-scene="river">Live</a>
+        <a href="./?scene=dambreak&amp;size=40#menu" id="demos">Pre-simulated demos</a>
+        <details hidden>
+            <summary></summary>
+            <div>
+                <a href="./?scene=dambreak&amp;size=10" data-scene="dambreak10">Dam Break <b>10M</b></a>
+                <a href="./?scene=dambreak&amp;size=40" data-scene="dambreak40">Dam Break <b>40M</b></a>
+                <a href="./?scene=dambreak&amp;size=82" data-scene="dambreak82">Dam Break <b>82M</b></a>
+                <a href="./?scene=waves" data-scene="waves">Wave Tank <b>70M</b></a>
+            </div>
+        </details>
+    </nav>
+    <div id="status"><span id="fps-badge"></span><span id="particle-counter"></span></div>
     <a id="back-link" href="https://dimitrichrysafis.github.io/">Back</a>
     <canvas id="fluidCanvas" tabindex="0"></canvas>
-    <script type="module" src="main.js?v=20261220"></script>
+    <script defer src="vendor/dat.gui/dat.gui.min.js"></script>
+    <script type="module">
+        const params = new URLSearchParams(location.search);
+        const name = ['waves', 'dambreak'].find(v => v === params.get('scene'));
+        if (name) document.title = name === 'waves' ? 'Wave Tank' : 'Dam Break';
+        const size = ['10', '82'].find(v => v === params.get('size')) ?? '40';
+        const link = document.querySelector(`[data-scene="${name === 'dambreak' ? name + size : name ?? 'river'}"]`);
+        link.setAttribute('aria-current', 'page');
+        const menu = document.querySelector('#bar details');
+        document.body.classList.toggle('demo', !!name);
+        if (name) {
+            const demos = document.getElementById('demos');
+            demos.setAttribute('aria-current', 'true');
+            menu.hidden = false;
+            menu.firstElementChild.textContent = link.textContent;
+            menu.open = location.hash === '#menu';
+            history.replaceState(null, '', location.pathname + location.search);
+            demos.addEventListener('click', e => { e.preventDefault(); menu.open = !menu.open; });
+        }
+        document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
+        const river = !name && navigator.gpu && import('./main.js?v=20261223b');
+        const supported = name ? null : navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).then(adapter => {
+            const limits = adapter?.limits;
+            return limits?.maxStorageBuffersPerShaderStage >= 8 && limits.maxBufferSize >= 63058416 &&
+                limits.maxStorageBufferBindingSize >= 63058416 ? adapter : null;
+        }).catch(() => null);
+        const adapter = await supported;
+        const film = !name && !adapter;
+        if (params.get('hud') === '0' && !adapter) document.body.classList.add('bare');
+        const fail = reason => {
+            document.getElementById('error-message').style.display = 'block';
+            document.getElementById('error-reason').textContent = reason;
+        };
+        if (film) {
+            const video = document.getElementById('film');
+            video.hidden = false;
+            video.autoplay = true;
+            video.poster = 'media/dambreak.jpg';
+            video.src = 'media/dambreak.mp4';
+            document.getElementById('fluidCanvas').hidden = true;
+            document.getElementById('status').hidden = true;
+        } else (name ? import('./wave/main.js') : river.then(m => m.main(adapter))).catch(e => fail(e.message));
+    </script>
 </body>
 </html>

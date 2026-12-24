@@ -5,24 +5,6 @@
 // - Bit-exact flat-deck calcAO fast-out + plank pre-mask + flat-hoisted lights + squaring-chain pow()
 // Prepended with mls-mpm/sceneSdf.wgsl at pipeline creation.
 
-struct RenderUniforms {
-    texel_size: vec2f,
-    sphere_size: f32,
-    _pad_s: f32,
-    inv_projection_matrix: mat4x4f,
-    projection_matrix: mat4x4f,
-    view_matrix: mat4x4f,
-    inv_view_matrix: mat4x4f,
-    box_size: vec3f,
-    render_z_offset: f32,
-    box_anchor_z: f32,
-    scene_id: u32,
-    fluid_style: u32,
-    sim_time: f32,
-    absorption: vec4f,
-    fluid_params: vec4f,
-}
-
 const FULLSCREEN_VERTS = array<vec2f, 3>(
     vec2f(-1.0, -1.0),
     vec2f( 3.0, -1.0),
@@ -35,16 +17,9 @@ const BASE_LIGHT_B = vec3f(-0.6514, 0.4209, -0.6313);
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(1) var<uniform> blocks: BlockUniforms;
 
-struct BlitVsOut {
-    @builtin(position) pos: vec4f,
-    @location(0) uv: vec2f,
-}
-
 @vertex
-fn vs(@builtin(vertex_index) vid: u32) -> BlitVsOut {
-    let p = FULLSCREEN_VERTS[vid];
-    let uv = vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return BlitVsOut(vec4f(p, 0.0, 1.0), uv);
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+    return vec4f(FULLSCREEN_VERTS[vid], 0.0, 1.0);
 }
 
 struct SceneVsOut {
@@ -121,27 +96,9 @@ fn safeInvDir(d: vec3f) -> vec3f {
     return 1.0 / sd;
 }
 
-fn studioSky(rd: vec3f, sun_dir: vec3f) -> vec3f {
-    let y = clamp(rd.y, -1.0, 1.0);
-    let horizon = vec3f(0.36, 0.48, 0.62);
-    let zenith = vec3f(0.09, 0.16, 0.28);
-    let nadir = vec3f(0.08, 0.11, 0.16);
-    let y_curve = sqrt(max(y, 0.0));
-    var col = select(mix(horizon, nadir, sqrt(max(-y, 0.0))), mix(horizon, zenith, y_curve), y > 0.0);
-    let s = max(dot(rd, sun_dir), 0.0);
-    let s2 = s * s;
-    let s4 = s2 * s2;
-    let s8 = s4 * s4;
-    let s16 = s8 * s8;
-    let s28 = s16 * s8 * s4;
-    let s44 = s28 * s16;
-    let s45 = s44 * s;
-    let s90 = s45 * s45;
-    let s180 = s90 * s90;
-    let horiz_band = exp2(-abs(y) * 5.2);
-    col += vec3f(0.96, 0.68, 0.42) * (s4 * horiz_band * 0.34);
-    col += vec3f(1.0, 0.93, 0.80) * (s28 * 0.26 + s180 * 0.82);
-    return col;
+fn studioSky(rd: vec3f) -> vec3f {
+    let tint = vec3f(0.973, 0.98, 0.988);
+    return mix(vec3f(1.0), tint, smoothstep(0.0, 0.85, abs(rd.y)));
 }
 
 // Exact shifted-origin Voronoi-DDA ray vs axis-aligned rounded box (inner half-size b, corner radius r)
@@ -418,8 +375,8 @@ fn materialAlbedo(mat: f32, p: vec3f) -> vec4f {
     if (mat == MAT_SLATE) {
         let strata = 0.08 * sin(p.y * 0.34 + sin(p.z * 0.08 + p.x * 0.06) * 1.6);
         let micro = 0.04 * sin(p.x * 0.19 + p.z * 0.17) + 0.025 * sin(p.y * 1.35 + p.x * 0.09);
-        let subtle = 0.96 + strata + micro;
-        return vec4f(vec3f(0.14, 0.17, 0.22) * subtle, 0.16);
+        let subtle = 0.98 + 0.25 * (strata + micro);
+        return vec4f(vec3f(0.62, 0.62, 0.60) * subtle, 0.10);
     }
     if (mat == MAT_TRIM) {
         return vec4f(vec3f(0.60, 0.59, 0.56), 0.08);
@@ -550,7 +507,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
 
     let light_a = input.light_a;
     if (!hit_scene && !hit_floor) {
-        return SceneOut(vec4f(studioSky(rd, light_a), 1.0), 0.0);
+        return SceneOut(vec4f(studioSky(rd), 1.0), 0.0);
     }
 
     let p = ro + rd * best_t;
@@ -558,10 +515,10 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
 
     var color: vec3f;
     if (hit_floor) {
-        let sky = studioSky(rd, light_a);
+        let sky = studioSky(rd);
         let sh = calcSoftShadow(p + vec3f(0.0, 0.3, 0.0), light_a, input.q_light_a, input.q_light_inv, input.w_light_inv, input.plank_r0, input.plank_r1);
-        let floor_base = vec3f(0.11, 0.14, 0.19);
-        let lit = floor_base * (0.48 + 0.56 * sh) + vec3f(0.032, 0.026, 0.018) * sh;
+        let floor_base = vec3f(0.973, 0.98, 0.988);
+        let lit = floor_base - vec3f(0.24, 0.21, 0.18) * (1.0 - sh);
         let fog = 1.0 - exp2(-best_t * 0.0022);
         color = mix(lit, sky, clamp(fog, 0.0, 0.94));
     } else {
@@ -595,8 +552,8 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         let nh32 = nh16 * nh16;
         let spec = (nh32 * nh8) * mix(0.22, 0.95, metallic) * sh;
 
-        let env = studioSky(reflect(rd, nor), light_a);
-        let om = 1.0 - max(dot(nor, view_dir), 0.0);
+        let env = studioSky(reflect(rd, nor));
+        let om = 1.0 - clamp(dot(nor, view_dir), 0.0, 1.0);
         let om2 = om * om;
         let fresnel = om2 * om2;
         let refl_mix = mix(0.03 + 0.12 * fresnel, 0.40 + 0.42 * fresnel, metallic);
@@ -633,8 +590,8 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
 @group(0) @binding(1) var cached_depth_tex: texture_depth_2d;
 
 @fragment
-fn fs_blit(input: BlitVsOut) -> SceneOut {
-    let pix = vec2i(input.pos.xy);
+fn fs_blit(@builtin(position) pos: vec4f) -> SceneOut {
+    let pix = vec2i(pos.xy);
     let col = textureLoad(cached_color_tex, pix, 0);
     let dep = textureLoad(cached_depth_tex, pix, 0);
     return SceneOut(col, dep);

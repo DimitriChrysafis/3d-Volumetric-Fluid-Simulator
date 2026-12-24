@@ -4,6 +4,6 @@
   "description": "WebGPU Ocean Fluid Simulation - Pure JavaScript Version",
   "type": "module",
   "scripts": {
-    "serve": "python3 -m http.server 8000 || python3 -m http.server 8000 || npx serve -l 8000 ."
+    "serve": "python3 -c \"import http.server as h; h.ThreadingHTTPServer.request_queue_size = 128; h.test(h.SimpleHTTPRequestHandler, h.ThreadingHTTPServer, port=8000, bind='127.0.0.1')\""
   }
 }

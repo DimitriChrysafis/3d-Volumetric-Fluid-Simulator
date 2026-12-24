@@ -4,7 +4,6 @@
 // - build_coarse          : Single-pass 16x16 Push-Down + Pull-Up pyramid inside ONE unified hiz buffer
 //                           (cover -> coarse -> super -> mega) + pure 4x4 coarse_fmin + pure 2x2 fmin2 + 2D bin_cull args
 // - finalize_survive_args : surviving[0] header + 2D prepare dispatch args from the bin_cull survivor count
-// - finalize_thick_args   : GPU-written stride-32/64 thickness drawIndirect args (0 instances underwater)
 // - bake_foam_lut         : One-time 512x512 rgba8unorm periodic tileable foam LUT (Lw=30, Lf=20, exact HNF lattice wrap)
 
 override box_x: i32 = 228;
@@ -13,44 +12,6 @@ override box_z: i32 = 318;
 override blocks_y: u32 = 31u;
 override blocks_z: u32 = 40u;
 override inv_rest_mass_fp: f32 = 0.25;
-override thick_stride_shift: u32 = 1u;
-
-struct RenderUniforms {
-    texel_size: vec2f,
-    sphere_size: f32,
-    half_size: f32,
-    inv_projection_matrix: mat4x4f,
-    projection_matrix: mat4x4f,
-    view_matrix: mat4x4f,
-    inv_view_matrix: mat4x4f,
-    box_size: vec3f,
-    render_z_offset: f32,
-    box_anchor_z: f32,
-    scene_id: u32,
-    fluid_style: u32,
-    sim_time: f32,
-    absorption: vec4f,
-    fluid_params: vec4f,
-}
-
-struct HiZParams {
-    w: u32,
-    h: u32,
-    pad_w: u32,
-    pad_h: u32,
-    coarse_w: u32,
-    coarse_h: u32,
-    super_w: u32,
-    super_h: u32,
-    mega_w: u32,
-    mega_h: u32,
-    off_coarse: u32,
-    off_super: u32,
-    off_mega: u32,
-    gen_base: u32,
-    off_fmin2: u32,
-    fmin2_w: u32,
-}
 
 // --- 1. Static Scene Depth -> 2x2 fmin2W x fmin2H staticCoverBuffer (baked ONLY when sceneDirty) ---
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
@@ -91,11 +52,6 @@ fn bake_static_cover(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // --- 2. 1-Thread Camera Water Submergence Probe from Live MLS-MPM brick_mass ---
-struct BrickVelF16 {
-    map: array<u32, 35964>,
-    cells: array<vec2<u32>>,
-}
-
 @group(0) @binding(10) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(11) var<storage, read_write> cam_water_out: array<vec4f>;
 
@@ -279,29 +235,7 @@ fn finalize_cand_args() {
     }
 }
 
-// --- 3c. Stride-32/64 thickness drawIndirect args (after prepare): strided records, none underwater ---
 override depth_bucket_count: u32 = 16u;
-@group(0) @binding(16) var<uniform> cam_water_u: vec4f;
-@group(0) @binding(17) var<storage, read_write> thick_args: array<u32>;
-@group(0) @binding(18) var<storage, read_write> smooth_tile_indirect: array<u32, 4>;
-@group(0) @binding(19) var<storage, read> bucket_args_in: array<u32>;
-
-@compute @workgroup_size(1)
-fn finalize_thick_args() {
-    let min_rho_pix = cam_water_u.x - length(cam_water_u.yzw) * 0.45;
-    let uw = min_rho_pix > 0.42;
-    let step_mask = (1u << thick_stride_shift) - 1u;
-    for (var b = 0u; b < depth_bucket_count; b++) {
-        let n_b = bucket_args_in[b * 4u + 1u];
-        let first_b = bucket_args_in[b * 4u + 3u];
-        thick_args[b * 4u + 0u] = 4u;
-        thick_args[b * 4u + 1u] = select((n_b + step_mask) >> thick_stride_shift, 0u, uw);
-        thick_args[b * 4u + 2u] = 0u;
-        thick_args[b * 4u + 3u] = first_b >> thick_stride_shift;
-    }
-    smooth_tile_indirect[0] = 0u;
-}
-
 @group(0) @binding(20) var<storage, read> bs_cnts_in: array<u32>;
 @group(0) @binding(21) var<storage, read_write> bs_surv_out: array<vec2<u32>>;
 @group(0) @binding(22) var<storage, read_write> bs_bucket_args: array<u32>;

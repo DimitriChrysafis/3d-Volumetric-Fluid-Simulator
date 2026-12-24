@@ -27,7 +27,6 @@ fn clearMap(@builtin(global_invocation_id) id: vec3<u32>) {
     let gid = id.x;
     if (gid == 0u) {
         brick_mass.hdr[0] = 0u;
-        brick_mass.hdr[1] = 0u;
         next_indirect[0] = 0u;
     }
     let n = prev_indirect[0];

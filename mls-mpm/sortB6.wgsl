@@ -1,4 +1,4 @@
-// Portable high-throughput B6 spatial sort for split particles (8B 18/18/19/9 packed pos or 16B vec4f pos + 16B unified vel+C vec4<u32>):
+// Portable high-throughput B6 spatial sort for split particles (8B 18/18/19/9 packed pos + 16B unified vel+C vec4<u32>):
 // - Emits packed active_bins vec4<u32>(bin_id, start, end, packed_origin) eliminating div/mods in P2G/G2P
 // - Block-strided fused emit_histogram matching emit.wgsl + per-warp 3x3x3 anchors + 108-lane parallel flush
 
@@ -11,7 +11,6 @@ struct SortParams {
 
 struct EmitParams {
     old_count: u32,
-    new_count: u32,
     slice_stride: u32,
     frame_seed: u32,
     max_recycle: u32,
@@ -31,9 +30,6 @@ override max_x: i32 = 227;
 override max_y: i32 = 245;
 override max_z: i32 = 317;
 
-/*POS_PACK_FNS*//*END_POS_PACK_FNS*/
-
-/*POS_FNS*/
 alias PosRaw = vec2<u32>;
 fn rawBinCoord(raw: PosRaw) -> vec3<u32> {
     let c = min(unpackQ(raw) >> vec3<u32>(10u), vec3<u32>(u32(max_x), u32(max_y), u32(max_z)));
@@ -49,9 +45,7 @@ fn scatterWrite(dst: u32, pid: u32, raw: PosRaw) {
     pos_out[dst] = raw;
     sort_pid.pid[dst] = pid;
 }
-/*END_POS_FNS*/
 
-/*POS_DECL*/
 struct SortPidScratch {
     map: array<u32, 35964>,
     pid: array<u32>,
@@ -59,7 +53,6 @@ struct SortPidScratch {
 @group(0) @binding(0) var<storage, read> pos_in: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read_write> pos_out: array<vec2<u32>>;
 @group(0) @binding(13) var<storage, read_write> sort_pid: SortPidScratch;
-/*END_POS_DECL*/
 @group(0) @binding(3) var<storage, read_write> vel_cmat_out: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> group_sums: array<vec4<u32>>;
@@ -470,7 +463,6 @@ fn finalize_bins(
     let local_total = gs.x;
     let l_base = acc.y + pref.z;
     if (wg.x == 0u && lid == 0u) {
-        group_sums[ng] = vec4<u32>(acc, 0u);
         let n = acc.y + acc.z;
         let n4 = (n + 3u) >> 2u;
         atomicStore(&b6_indirect[0], min(n, 32768u));

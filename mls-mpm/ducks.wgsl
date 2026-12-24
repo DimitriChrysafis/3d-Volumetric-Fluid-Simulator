@@ -35,6 +35,7 @@ override blocks_z: u32 = 40u;
 
 @group(0) @binding(0) var<storage, read_write> ducks: array<Duck>;
 @group(0) @binding(1) var<storage, read> brick_vel_f16: BrickVelF16;
+@group(0) @binding(2) var<storage, read> previous: array<Duck>;
 @group(0) @binding(3) var<uniform> blocks: BlockUniforms;
 @group(0) @binding(4) var<uniform> dparams: DuckSimParams;
 @group(0) @binding(5) var<storage, read_write> duck_stats: array<atomic<u32>, 1>;
@@ -55,7 +56,7 @@ fn updateDucks(
     if (idx >= dparams.duck_count) { return; }
 
     let lid = lid_v.x;
-    var d = ducks[idx];
+    var d = previous[idx];
 
     if (idx == 0u) {
         if (lid == 0u) {
@@ -313,7 +314,7 @@ fn updateDucks(
         if (is_alive) {
             for (var j = 1u + lid; j < dcount; j += 64u) {
                 if (j == idx) { continue; }
-                let other = ducks[j];
+                let other = previous[j];
                 if (other.scale <= 0.0) { continue; }
                 let diff = my_ps.xyz - other.pos;
                 let min_dist = (my_ps.w + other.scale) * 0.96;

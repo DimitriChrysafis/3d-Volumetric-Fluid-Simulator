@@ -1,63 +1,10 @@
-override box_x: i32 = 228;
-override box_y: i32 = 246;
-override box_z: i32 = 318;
-override blocks_y: u32 = 31u;
-override blocks_z: u32 = 40u;
-override submerge_thr: u32 = 0x3B33u;
-override submerge_center_thr: u32 = 0x3D9Au;
-
-struct BrickVelF16 {
-    map: array<u32, 35964>,
-    cells: array<vec2<u32>>,
-}
-
-struct RenderUniforms {
-    texel_size: vec2f,
-    sphere_size: f32,
-    half_size: f32,
-    inv_projection_matrix: mat4x4f,
-    projection_matrix: mat4x4f,
-    view_matrix: mat4x4f,
-    inv_view_matrix: mat4x4f,
-    box_size: vec3f,
-    render_z_offset: f32,
-    box_anchor_z: f32,
-    scene_id: u32,
-    fluid_style: u32,
-    sim_time: f32,
-    absorption: vec4f,
-    fluid_params: vec4f,
-}
-
 struct CullParams {
     particle_count: u32,
-    pad0: u32,
-    pad1: u32,
     vis_ctrl: u32,
 }
 
-struct HiZParams {
-    w: u32,
-    h: u32,
-    pad_w: u32,
-    pad_h: u32,
-    coarse_w: u32,
-    coarse_h: u32,
-    super_w: u32,
-    super_h: u32,
-    mega_w: u32,
-    mega_h: u32,
-    off_coarse: u32,
-    off_super: u32,
-    off_mega: u32,
-    gen_base: u32,
-    off_fmin2: u32,
-    fmin2_w: u32,
-}
 
-/*PACKED_PARTICLES_DECL*/
 @group(0) @binding(0) var<storage, read> particles: array<vec2<u32>>;
-/*END_PACKED_PARTICLES_DECL*/
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read_write> hiz: array<atomic<u32>>;
@@ -68,43 +15,8 @@ struct HiZParams {
 @group(0) @binding(10) var<storage, read> vis_bits: array<u32>;
 @group(0) @binding(11) var<storage, read> static_cover: array<u32>;
 
-/*PACKED_UNPACK_FNS*/
-fn unpackQ(p: vec2<u32>) -> vec3<u32> {
-    return vec3<u32>(
-        p.x & 0x3FFFFu,
-        (p.x >> 18u) | ((p.y & 15u) << 14u),
-        (p.y >> 4u) & 0x7FFFFu
-    );
-}
-fn unpackPos(p: vec2<u32>) -> vec3f {
-    return vec3f(unpackQ(p)) * (1.0 / 1024.0);
-}
-/*END_PACKED_UNPACK_FNS*/
-
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | ((0x7f800000u - bitcast<u32>(dist)) >> 7u);
-}
-
-fn load_mass(gx: i32, gy: i32, gz: i32) -> u32 {
-    let bi = ((u32(gx) >> 3u) * blocks_y + (u32(gy) >> 3u)) * blocks_z + (u32(gz) >> 3u);
-    let s1 = brick_vel_f16.map[bi];
-    if (s1 == 0u) { return 0u; }
-    let ci = ((s1 - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
-    return brick_vel_f16.cells[ci].y >> 16u;
-}
-
-fn is_submerged_interior(pos_sim: vec3f) -> bool {
-    let gc = vec3i(floor(pos_sim));
-    if (gc.x < 1 || gc.x >= box_x - 1 || gc.y < 1 || gc.y >= box_y - 1 || gc.z < 1 || gc.z >= box_z - 1) {
-        return false;
-    }
-    let thr = submerge_thr;
-    return load_mass(gc.x, gc.y, gc.z) >= submerge_center_thr
-        && load_mass(gc.x, gc.y + 1, gc.z) >= thr
-        && load_mass(gc.x, gc.y, gc.z + 1) >= thr
-        && load_mass(gc.x, gc.y, gc.z - 1) >= thr
-        && load_mass(gc.x + 1, gc.y, gc.z) >= thr
-        && load_mass(gc.x - 1, gc.y, gc.z) >= thr;
 }
 
 // Camera-aware F2B traversal over B6-sorted particles (X > Y > Z priority)
@@ -118,19 +30,7 @@ fn f2b_reversed() -> bool {
     );
 }
 
-@compute @workgroup_size(256)
-fn mark(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>,
-) {
-    let idx_lin = (wg.x + wg.y * 32768u) * 256u + lid_v.x;
-    let count = cull_params.particle_count;
-    let alive = idx_lin < count;
-    let pid = select(idx_lin, count - 1u - idx_lin, f2b_reversed());
-    mark_particle(pid, alive);
-}
-
-// Same Hi-Z mark, only over the surviving sub-chunks from bin_pre_cull (2D indirect grid, one workgroup per sub-chunk)
+// Hi-Z mark over the surviving sub-chunks from bin_pre_cull (2D indirect grid, one workgroup per sub-chunk)
 @compute @workgroup_size(256)
 fn mark_bins(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -148,11 +48,7 @@ fn mark_bins(
         pid = select(span.x + lid, span.y - 1u - lid, rev);
         alive = lid < cnt && pid < cull_params.particle_count;
     }
-    mark_particle(pid, alive);
-}
-
-fn mark_particle(pid: u32, alive_in: bool) {
-    if (!alive_in) { return; }
+    if (!alive) { return; }
 
     let vc = cull_params.vis_ctrl;
     if ((vc & 1u) == 0u && (((pid >> 5u) + (vc >> 1u)) & 15u) != 0u) {
@@ -167,9 +63,8 @@ fn mark_particle(pid: u32, alive_in: bool) {
 
     let base_r = uniforms.half_size;
     let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    var radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
-    /*PACKED_MARK_POS*/let p_sim = unpackPos(particles[pid]);/*END_PACKED_MARK_POS*/
-    if (uniforms.scene_id == 8u) { radius = dropRadius(p_sim, radius); }
+    let radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
+    let p_sim = unpackPos(particles[pid]);
     let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
     let d = -view_pos.z;
@@ -223,124 +118,57 @@ fn mark_particle(pid: u32, alive_in: bool) {
     }
 
     if (min_r >= 4.0) {
-        if (min_r >= 16.0) {
-            let cmx_c = u32(clamp(i32(floor(cx * 0.015625)), 0, i32(hiz_params.mega_w) - 1));
-            let cmy_c = u32(clamp(i32(floor(cy * 0.015625)), 0, i32(hiz_params.mega_h) - 1));
-            if (atomicLoad(&hiz[hiz_params.off_mega + cmy_c * hiz_params.mega_w + cmx_c]) >= max_key) { return; }
-
-            let csx_c = u32(clamp(i32(floor(cx * 0.0625)), 0, i32(hiz_params.super_w) - 1));
-            let csy_c = u32(clamp(i32(floor(cy * 0.0625)), 0, i32(hiz_params.super_h) - 1));
-            if (atomicLoad(&hiz[hiz_params.off_super + csy_c * hiz_params.super_w + csx_c]) >= max_key) { return; }
+        var scale = 0.25;
+        var tw = cw;
+        var th = hiz_params.coarse_h;
+        var t_off = c_off;
+        if (min_r >= 96.0) {
+            scale = 0.015625;
+            tw = hiz_params.mega_w;
+            th = hiz_params.mega_h;
+            t_off = hiz_params.off_mega;
+        } else if (min_r >= 24.0) {
+            scale = 0.0625;
+            tw = hiz_params.super_w;
+            th = hiz_params.super_h;
+            t_off = hiz_params.off_super;
         }
-
-        let cu = cx * 0.25;
-        let cv = cy * 0.25;
-        let cr_x = rx_px * 0.25;
-        let cr_y = ry_px * 0.25;
-        let ccx4 = clamp(i32(floor(cu)), 0, i32(cw) - 1);
-        let ccy4 = clamp(i32(floor(cv)), 0, i32(hiz_params.coarse_h) - 1);
-        let cidx4 = c_off + u32(ccy4) * cw + u32(ccx4);
-        if (atomicLoad(&hiz[cidx4]) >= max_key) { return; }
-
-        if (min_r >= 64.0) {
-            let mu = cx * 0.015625;
-            let mv = cy * 0.015625;
-            let mr_x = rx_px * 0.015625;
-            let mr_y = ry_px * 0.015625;
-            let mw = hiz_params.mega_w;
-            let mx0 = max(0, i32(ceil(mu - mr_x)));
-            let mx1 = min(i32(mw) - 1, i32(floor(mu + mr_x)) - 1);
-            let my0 = max(0, i32(ceil(mv - mr_y)));
-            let my1 = min(i32(hiz_params.mega_h) - 1, i32(floor(mv + mr_y)) - 1);
-            if (mx0 <= mx1 && my0 <= my1) {
-                let inv_mrx = 1.0 / mr_x;
-                let inv_mry = 1.0 / mr_y;
-                let m_off = hiz_params.off_mega;
-                for (var my = my0; my <= my1; my++) {
-                    let dy_far = (abs(f32(my) + 0.5 - mv) + 0.5) * inv_mry;
-                    let dy2 = dy_far * dy_far;
-                    if (dy2 >= 0.96) { continue; }
-                    let x_span = sqrt(0.96 - dy2) * mr_x - 0.5;
-                    if (x_span <= 0.0) { continue; }
-                    let rx0 = max(mx0, i32(ceil(mu - x_span - 0.5)));
-                    let rx1 = min(mx1, i32(floor(mu + x_span - 0.5)));
-                    let row = m_off + u32(my) * mw;
-                    for (var mx = rx0; mx <= rx1; mx++) {
-                        let dx_far = (abs(f32(mx) + 0.5 - mu) + 0.5) * inv_mrx;
-                        let r2_far = dx_far * dx_far + dy2;
-                        if (r2_far >= 0.96) { continue; }
-                        let idx = row + u32(mx);
-                        let cur = atomicLoad(&hiz[idx]);
-                        if (cur < max_key) {
-                            let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
-                            if (cur < key) { atomicMax(&hiz[idx], key); }
-                        }
-                    }
-                }
+        let u = cx * scale;
+        let v = cy * scale;
+        let tr_x = rx_px * scale;
+        let tr_y = ry_px * scale;
+        let tx_c = u32(clamp(i32(floor(u)), 0, i32(tw) - 1));
+        let ty_c = u32(clamp(i32(floor(v)), 0, i32(th) - 1));
+        if (atomicLoad(&hiz[t_off + ty_c * tw + tx_c]) >= max_key) { return; }
+        if (min_r >= 10.0) {
+            if (min_r < 24.0) {
+                if (atomicLoad(&hiz[hiz_params.off_super + (ty_c >> 2u) * hiz_params.super_w + (tx_c >> 2u)]) >= max_key) { return; }
+                if (atomicLoad(&hiz[hiz_params.off_mega + (ty_c >> 4u) * hiz_params.mega_w + (tx_c >> 4u)]) >= max_key) { return; }
+            } else if (min_r < 96.0) {
+                if (atomicLoad(&hiz[hiz_params.off_mega + (ty_c >> 2u) * hiz_params.mega_w + (tx_c >> 2u)]) >= max_key) { return; }
             }
-            if (min_r >= 96.0) { return; }
         }
-
-        if (min_r >= 16.0) {
-            let su = cx * 0.0625;
-            let sv = cy * 0.0625;
-            let sr_x = rx_px * 0.0625;
-            let sr_y = ry_px * 0.0625;
-            let sw = hiz_params.super_w;
-            let sx0 = max(0, i32(ceil(su - sr_x)));
-            let sx1 = min(i32(sw) - 1, i32(floor(su + sr_x)) - 1);
-            let sy0 = max(0, i32(ceil(sv - sr_y)));
-            let sy1 = min(i32(hiz_params.super_h) - 1, i32(floor(sv + sr_y)) - 1);
-            if (sx0 <= sx1 && sy0 <= sy1) {
-                let inv_srx = 1.0 / sr_x;
-                let inv_sry = 1.0 / sr_y;
-                let s_off = hiz_params.off_super;
-                for (var sy = sy0; sy <= sy1; sy++) {
-                    let dy_far = (abs(f32(sy) + 0.5 - sv) + 0.5) * inv_sry;
-                    let dy2 = dy_far * dy_far;
-                    if (dy2 >= 0.96) { continue; }
-                    let x_span = sqrt(0.96 - dy2) * sr_x - 0.5;
-                    if (x_span <= 0.0) { continue; }
-                    let rx0 = max(sx0, i32(ceil(su - x_span - 0.5)));
-                    let rx1 = min(sx1, i32(floor(su + x_span - 0.5)));
-                    let row = s_off + u32(sy) * sw;
-                    for (var sx = rx0; sx <= rx1; sx++) {
-                        let dx_far = (abs(f32(sx) + 0.5 - su) + 0.5) * inv_srx;
-                        let r2_far = dx_far * dx_far + dy2;
-                        if (r2_far >= 0.96) { continue; }
-                        let idx = row + u32(sx);
-                        let cur = atomicLoad(&hiz[idx]);
-                        if (cur < max_key) {
-                            let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
-                            if (cur < key) { atomicMax(&hiz[idx], key); }
-                        }
-                    }
-                }
-            }
-            if (min_r >= 24.0) { return; }
-        }
-
-        let cx0 = max(0, i32(ceil(cu - cr_x)));
-        let cx1 = min(i32(cw) - 1, i32(floor(cu + cr_x)) - 1);
-        let cy0 = max(0, i32(ceil(cv - cr_y)));
-        let cy1 = min(i32(hiz_params.coarse_h) - 1, i32(floor(cv + cr_y)) - 1);
-        if (cx0 <= cx1 && cy0 <= cy1) {
-            let inv_crx = 1.0 / cr_x;
-            let inv_cry = 1.0 / cr_y;
-            for (var cy_i = cy0; cy_i <= cy1; cy_i++) {
-                let dy_far = (abs(f32(cy_i) + 0.5 - cv) + 0.5) * inv_cry;
+        let x0 = max(0, i32(ceil(u - tr_x)));
+        let x1 = min(i32(tw) - 1, i32(floor(u + tr_x)) - 1);
+        let y0 = max(0, i32(ceil(v - tr_y)));
+        let y1 = min(i32(th) - 1, i32(floor(v + tr_y)) - 1);
+        if (x0 <= x1 && y0 <= y1) {
+            let inv_trx = 1.0 / tr_x;
+            let inv_try = 1.0 / tr_y;
+            for (var ty = y0; ty <= y1; ty++) {
+                let dy_far = (abs(f32(ty) + 0.5 - v) + 0.5) * inv_try;
                 let dy2 = dy_far * dy_far;
                 if (dy2 >= 0.96) { continue; }
-                let x_span = sqrt(0.96 - dy2) * cr_x - 0.5;
+                let x_span = sqrt(0.96 - dy2) * tr_x - 0.5;
                 if (x_span <= 0.0) { continue; }
-                let rx0 = max(cx0, i32(ceil(cu - x_span - 0.5)));
-                let rx1 = min(cx1, i32(floor(cu + x_span - 0.5)));
-                let row = c_off + u32(cy_i) * cw;
-                for (var cx_i = rx0; cx_i <= rx1; cx_i++) {
-                    let dx_far = (abs(f32(cx_i) + 0.5 - cu) + 0.5) * inv_crx;
+                let rx0 = max(x0, i32(ceil(u - x_span - 0.5)));
+                let rx1 = min(x1, i32(floor(u + x_span - 0.5)));
+                let row = t_off + u32(ty) * tw;
+                for (var tx = rx0; tx <= rx1; tx++) {
+                    let dx_far = (abs(f32(tx) + 0.5 - u) + 0.5) * inv_trx;
                     let r2_far = dx_far * dx_far + dy2;
                     if (r2_far >= 0.96) { continue; }
-                    let idx = row + u32(cx_i);
+                    let idx = row + u32(tx);
                     let cur = atomicLoad(&hiz[idx]);
                     if (cur < max_key) {
                         let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
@@ -409,14 +237,12 @@ const L3_Z = 0.13416408;
 @vertex
 fn vs(
     @builtin(vertex_index) vertex_index: u32,
-    /*PACKED_VS_IN*/@location(0) pid: u32,/*END_PACKED_VS_IN*/
+    @location(0) pid: u32,
     @location(1) color_rim: vec4f,
     @location(2) rect: vec4f,
 ) -> VertexOutput {
-    /*PACKED_VS_POS*/
     let world_pos = unpackPos(particles[pid]) + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_position = (uniforms.view_matrix * vec4f(world_pos, 1.0)).xyz;
-    /*END_PACKED_VS_POS*/
     let k = QUAD_CORNERS[vertex_index];
     let b = rect * 2.0 - 1.0;
     let c = select(b.xz, b.yw, k > vec2f(0.0));

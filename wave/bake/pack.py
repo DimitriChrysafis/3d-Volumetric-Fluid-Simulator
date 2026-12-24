@@ -1,0 +1,194 @@
+import ctypes, json, struct, subprocess, sys, tempfile, zlib
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+import numpy as np
+from scipy.fft import dctn, idctn
+from scipy.ndimage import convolve, map_coordinates
+
+source, target = Path(sys.argv[1]), Path(sys.argv[2])
+step = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+born = int(sys.argv[4]) if len(sys.argv) > 4 else 1500
+wide, total, bend, brisk, tilt, calm = 10, 140, 8, 5, 0, .15
+meta = json.loads((source/'meta.json').read_text())
+index = [tuple(map(int, l.split())) for l in (source/'frames.txt').read_text().splitlines()]
+coarse = np.array(meta['field'])//8
+span = max(meta['cells'])
+star = np.array([[[abs(x)+abs(y)+abs(z) < 2 for x in (-1, 0, 1)] for y in (-1, 0, 1)] for z in (-1, 0, 1)], 'f')
+order = sorted(range(512), key=lambda i: (i & 7)+(i >> 3 & 7)+(i >> 6))
+level = np.array([(i & 7)+(i >> 3 & 7)+(i >> 6) for i in order[:total]], 'f')[:, None]
+factor = 12
+scales = [step*np.where(level < 3, calm*f, 1+tilt*level) for f in (1, factor)]
+ramp = dctn(np.arange(8.)-3.5, norm='ortho')
+ramp /= ramp[1]
+slope = np.eye(total, dtype='f')
+for a in (1, 8, 64):
+    for k in (3, 5, 7):
+        slope[order.index(k*a), order.index(a)] = ramp[k]
+harmonics, axes = np.nonzero(slope[4:, 1:4])
+harmonics += 4
+axes += 1
+weights = slope[harmonics, axes, None]
+nodes = np.stack(np.meshgrid(*[np.linspace(0, 11, bend)]*3, indexing='ij'))
+
+
+def spread(v):
+    v = v.reshape(*coarse[::-1], 3).astype('f')
+    known = (v != 0).any(-1)
+    for _ in range(3):
+        n = convolve(known.astype('f'), star, mode='constant')
+        fill = ~known & (n > 0)
+        for a in range(3):
+            sums = convolve(v[..., a]*known, star, mode='constant')
+            v[..., a][fill] = (sums/np.maximum(n, 1))[fill]
+        known |= fill
+    v = np.clip(np.rint(v/1000*brisk), -127, 127).astype('i2').transpose(1, 0, 2, 3)
+    x = np.zeros_like(v); x[:, :, 1:] = v[:, :, :-1]
+    z = np.zeros_like(v); z[:, 1:] = v[:, :-1]
+    xz = np.zeros_like(v); xz[:, 1:] = x[:, :-1]
+    d = (v-np.clip(x+z-xz, np.minimum(x, z), np.maximum(x, z))).astype('i1')
+    a = zigzag(d.astype('i4'))
+    tags = np.minimum(a, 5).astype('u1') @ np.array([1, 6, 36], 'u1')
+    return tags.tobytes()+d[a >= 5].tobytes()
+
+
+def inverse(c):
+    full = np.zeros((c.shape[1], 512), 'f')
+    full[:, order[:len(c)]] = c.T
+    return idctn(full.reshape(-1, 8, 8, 8), axes=(1, 2, 3), norm='ortho').reshape(-1, 512)
+
+
+def setup(lib):
+    global refine, basis
+    refine = ctypes.CDLL(lib).refine
+    refine.restype = None
+    basis = [inverse(slope*s.T) for s in scales]
+
+
+def quantize(c, i):
+    scale = scales[i]
+    phi = inverse(c)
+    r = c[:total].copy()
+    r[harmonics] -= weights*(np.rint(r[axes]/scale[axes])*scale[axes])
+    r /= scale
+    q = np.rint(r)
+    q[4:] = np.sign(r[4:])*np.floor(np.abs(r[4:])+.26)
+    q[wide:, np.min(np.abs(phi), axis=1)>.45] = 0
+    q = q.T.copy()
+    penalty = (.12 if i else .1125)*step**2
+    refine(len(q), total, 4 if i else 2, ctypes.c_float(penalty), *[ctypes.c_void_p(x.ctypes.data) for x in (basis[i], phi, q)])
+    if np.abs(q[:, wide:]).max(initial=0) > 127 or np.abs(q[:, :wide]).max(initial=0) > (32767//factor if i else 32767):
+        raise ValueError('Coefficient overflow, use a larger step')
+    return q.T.astype('i4')
+
+
+def sparse(q):
+    v = q.T.ravel().astype('i1')
+    i = np.flatnonzero(v)
+    gaps = np.diff(i, prepend=-1)-1
+    at = np.arange(len(i))+np.cumsum(gaps//255)
+    runs = np.full(len(i)+(gaps//255).sum(), 255, 'u1')
+    runs[at] = gaps%255
+    return runs.tobytes(), v[i].tobytes()
+
+
+def zigzag(v):
+    return ((v << 1) ^ (v >> 31)).astype('u4')
+
+
+def planes(v, n):
+    return b''.join((v >> 8*i & 255).astype('u1').tobytes() for i in range(n))
+
+
+def interleave(v):
+    v = v.astype('u4')
+    for s, m in ((16, 0x030000ff), (8, 0x0300f00f), (4, 0x030c30c3), (2, 0x09249249)):
+        v = (v | v << s) & m
+    return v
+
+
+def compress(data):
+    def encode(strategy):
+        z = zlib.compressobj(9, zlib.DEFLATED, 15, 6, strategy)
+        return z.compress(data)+z.flush()
+    return min(encode(zlib.Z_FILTERED), encode(zlib.Z_RLE), zlib.compress(data, 9), key=len)
+
+
+def roughness(c):
+    residual = c[:total].copy()
+    residual[harmonics] -= weights*c[axes]
+    return np.sum(residual[4:]**2, axis=0) > 4**2
+
+
+def pack(k):
+    with open(source/'frames.raw', 'rb') as f:
+        f.seek(index[k][0])
+        raw = zlib.decompress(f.read(index[k][1])[8:])
+    nb, births, bricks, lattice, bodies = struct.unpack('5I', raw[:20])
+    at = 24
+    sign = raw[at:at+bricks]; at += bricks
+    vel = np.frombuffer(raw, '<i2', bricks*3, at).reshape(-1, 3); at += bricks*6
+    birth = np.frombuffer(raw, '<f4', births*8, at).reshape(-1, 8); at += births*32
+    pose, soft = b'', []
+    for _ in range(bodies):
+        pose += raw[at:at+60]; at += 60
+        e = np.frombuffer(raw, '<i2', lattice**3*3, at).reshape(lattice, lattice, lattice, 3); at += lattice**3*6
+        soft.append(np.stack([map_coordinates(e[..., a].astype('f'), nodes, order=1) for a in range(3)]))
+    soft = zigzag(np.rint(np.array(soft)/40).astype('i4').ravel())
+    ids = np.frombuffer(raw, '<u4', nb, at); at += nb*4
+    if not np.array_equal(ids, np.flatnonzero(np.frombuffer(sign, 'i1') == 0)):
+        raise ValueError('Inconsistent brick order')
+    c = np.frombuffer(raw, '<i2', nb*512, at).reshape(512, nb).astype('f')*meta['step']
+    rough = roughness(c)
+    sign = np.frombuffer(sign, 'i1').copy()
+    sign[ids[rough]] = 2
+    q = np.empty((total, nb), 'i4')
+    for i, mask in enumerate((~rough, rough)):
+        if mask.any():
+            q[:, mask] = quantize(c[:, mask], i)
+    runs, high = sparse(q[wide:])
+    birth = birth[np.random.default_rng(k).choice(births, min(births, born), replace=False)]
+    x = np.clip(birth[:, :3]/span*1024, 0, 1023).astype('u4')
+    code = interleave(x[:, 0]) | interleave(x[:, 1]) << 1 | interleave(x[:, 2]) << 2
+    o = np.argsort(code)
+    speed = np.clip(np.rint(birth[o, 4:7]*4), -127, 127).astype('i1').T
+    speed = np.diff(speed, axis=1, prepend=0).astype('i1')
+    parts = [
+        struct.pack('<3I', nb, len(birth), births)+raw[20:24]+pose,
+        planes(soft, 2),
+        runs,
+        planes(np.diff(code[o], prepend=0).astype('u4'), 4)+speed.tobytes()+birth[o, 3].astype('u1').tobytes(),
+        planes(zigzag(q[:wide]), 2),
+        high,
+        spread(vel),
+        sign,
+    ]
+    return [compress(p) for p in parts], [len(p) for p in parts], nb
+
+
+def build(lib):
+    target.mkdir(parents=True, exist_ok=True)
+    for old in target.glob('*.wave'):
+        old.unlink()
+    group = 30
+    table, blob, names, share, many = [], b'', [], np.zeros(8), 0
+    with ProcessPoolExecutor(6, initializer=setup, initargs=(lib,)) as pool:
+        for k, (data, sizes, nb) in enumerate(pool.map(pack, range(len(index)), chunksize=4)):
+            table.append([len(names), len(blob), [len(d) for d in data], sizes])
+            share += table[-1][2]
+            many += nb
+            blob += b''.join(data)
+            if k % group == group-1 or k == len(index)-1:
+                (target/f'{len(names):03}.wave').write_bytes(blob)
+                names.append(len(blob))
+                blob = b''
+    meta.update({'step': step, 'tilt': tilt, 'calm': calm, 'factor': factor, 'wide': wide, 'total': total, 'bend': bend, 'brisk': brisk, 'frames': len(index), 'table': table, 'chunks': names})
+    (target/'wave.json').write_text(json.dumps(meta, separators=(',', ':')))
+    print(len(index), 'frames', sum(names)/1e6, 'MB', many/len(index), 'bricks')
+    print(dict(zip(['pose', 'bend', 'runs', 'births', 'low', 'high', 'flow', 'sign'], (share/len(index)/1e3).round(2))), 'KB per frame')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        lib = str(Path(tmp)/'refine.so')
+        subprocess.run(['c++', '-std=c++17', '-O3', '-ffast-math', '-shared', Path(__file__).with_name('refine.cpp'), '-o', lib], check=True)
+        build(lib)

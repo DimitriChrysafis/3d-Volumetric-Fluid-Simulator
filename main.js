@@ -1,8 +1,8 @@
-import { Camera } from './camera.js?v=20261216b';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261220';
-import { FluidRenderer } from './render/fluidRender.js?v=20261220';
+import { Camera } from './camera.js?v=20261222a';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261222a';
+import { FluidRenderer } from './render/fluidRender.js?v=20261222a';
 import { GpuProfiler } from './profiler.js?v=20261216b';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261216b';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261222a';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -21,49 +21,47 @@ const AUTO_LEVELS = [
 ];
 
 function normalizeRenderScale(raw) {
-  if (raw === null || raw === undefined || raw === '') return '1.0x';
   const s = String(raw).trim().toLowerCase();
   if (s === 'auto') return 'Auto';
   if (s === '0.5' || s === '0.5x') return '0.5x';
   if (s === '0.75' || s === '0.75x') return '0.75x';
-  if (s === '1' || s === '1.0' || s === '1.0x') return '1.0x';
   return '1.0x';
 }
 
-function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale = 1.0) {
-  const rawDpr = window.devicePixelRatio || 2.0;
+function canvasLimits(device, gpuCaps) {
   const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
   const maxDim = device.limits.maxTextureDimension2D || 8192;
+  const isDesktopReal = !gpuCaps.isFallback && !gpuCaps.isMobile;
+  const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal)
+    ? 'High'
+    : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal ? 'Mid' : 'Compact');
+  return { maxSingleBuf, maxDim, vramTier, isMobile: gpuCaps.isMobile };
+}
+
+function computeCanvasBackingSize(canvas, limits, scaleMode, autoScale = 1.0) {
+  const { maxSingleBuf, maxDim, vramTier, isMobile } = limits;
+  const rawDpr = window.devicePixelRatio || 2.0;
   const cssW = Math.max(1, canvas.clientWidth || window.innerWidth || 1);
   const cssH = Math.max(1, canvas.clientHeight || window.innerHeight || 1);
-  let width, height;
+  let effDpr = Math.min(rawDpr, 3.0);
+  let scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
   if (scaleMode === 'Auto') {
-    const isDesktopReal = !gpuCaps.isFallback && !gpuCaps.isMobile;
-    let effDpr, tierPx;
-    if (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal) {
-      effDpr = Math.min(rawDpr, 3.0);
-      tierPx = 16.0e6;
-    } else if (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal) {
+    let tierPx = 16.0e6;
+    if (vramTier === 'Mid') {
       effDpr = Math.min(rawDpr, 2.0);
       tierPx = 4.5e6;
-    } else {
+    } else if (vramTier === 'Compact') {
       effDpr = Math.min(rawDpr, 1.5);
-      tierPx = gpuCaps.isMobile ? 1.5e6 : 2.5e6;
+      tierPx = isMobile ? 1.5e6 : 2.5e6;
     }
-    let scale = 1.0;
     const uncappedPx = (effDpr * cssW) * (effDpr * cssH);
     if (uncappedPx > tierPx) scale = Math.sqrt(tierPx / uncappedPx);
-    width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
-    height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
-    if (autoScale < 1.0) {
-      width = Math.max(Math.min(width, 256), Math.round(width * autoScale));
-      height = Math.max(Math.min(height, 256), Math.round(height * autoScale));
-    }
-  } else {
-    const effDpr = Math.min(rawDpr, 3.0);
-    const scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
-    width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
-    height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
+  }
+  let width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
+  let height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
+  if (scaleMode === 'Auto' && autoScale < 1.0) {
+    width = Math.max(Math.min(width, 256), Math.round(width * autoScale));
+    height = Math.max(Math.min(height, 256), Math.round(height * autoScale));
   }
   const hiZBudget = maxSingleBuf * 0.5;
   const hiZBytes = (w, h) => Math.max(64, Math.ceil(w / 64) * 64) * Math.max(64, Math.ceil(h / 64) * 64) * 5.4;
@@ -79,54 +77,8 @@ function computeCanvasBackingSize(canvas, device, gpuCaps, scaleMode, autoScale 
   return { width, height };
 }
 
-class WebGPUUnavailableError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'WebGPUUnavailableError';
-  }
-}
-
-function showFallback(reason) {
-  document.body.classList.add('fallback-mode');
-  const errEl = document.getElementById('error-message');
-  if (errEl) errEl.style.display = 'none';
-  const reasonEl = document.getElementById('fallback-reason');
-  if (reasonEl && reason) reasonEl.textContent = reason;
-  const video = document.getElementById('fallback-video');
-  if (video) {
-    if (!video.getAttribute('src') && video.dataset.src) {
-      video.setAttribute('src', video.dataset.src);
-    }
-    video.autoplay = true;
-    video.muted = true;
-    video.play().catch(() => {});
-  }
-}
-
-async function init() {
-  const canvas = document.querySelector('canvas');
-  const userAgent = navigator.userAgent.toLowerCase();
-  const isZen = userAgent.includes('zen');
-  const isFirefoxFamily = userAgent.includes('firefox') || isZen;
-
-  if (!navigator.gpu) {
-    if (isZen) {
-      throw new WebGPUUnavailableError('Zen Browser does not expose WebGPU for this demo.');
-    }
-    if (isFirefoxFamily) {
-      throw new WebGPUUnavailableError('This Firefox-based browser is not exposing WebGPU.');
-    }
-    throw new WebGPUUnavailableError('WebGPU is not supported in this browser.');
-  }
-
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) throw new WebGPUUnavailableError('No WebGPU adapter is available in this session.');
-
-  const minGridBytes = 63058416;
-  if (adapter.limits.maxBufferSize < minGridBytes || adapter.limits.maxStorageBufferBindingSize < minGridBytes) {
-    throw new WebGPUUnavailableError(`GPU buffer limits are below the ${(minGridBytes / 1048576).toFixed(0)} MiB grid requirement.`);
-  }
-
+async function init(adapter) {
+  const canvas = document.getElementById('fluidCanvas');
   const urlParams = new URLSearchParams(window.location.search);
   const allowSubgroups = urlParams.get('subgroups') !== '0';
   const allowF16 = urlParams.get('f16') !== '0';
@@ -152,14 +104,11 @@ async function init() {
       requiredLimits[key] = key === 'maxComputeWorkgroupStorageSize' ? Math.min(adapterVal, 32768) : adapterVal;
     }
   }
-  if ((adapter.limits.maxStorageBuffersPerShaderStage ?? 8) < 9) {
-    throw new WebGPUUnavailableError('GPU adapter requires at least 9 storage buffers per shader stage.');
-  }
-
   const device = await adapter.requestDevice({
     requiredFeatures,
     requiredLimits,
-  });
+  }).catch(() => null);
+  if (!device) throw new Error('Could not initialize the WebGPU device.');
   device.addEventListener('uncapturederror', (ev) => {
     const msg = ev.error?.message || String(ev.error);
     console.error('[WebGPU]', msg);
@@ -172,13 +121,9 @@ async function init() {
   const hasSubgroups = device.features.has('subgroups');
   const wgslLang = navigator.gpu.wgslLanguageFeatures;
   const hasSubgroupId = hasSubgroups && (wgslLang?.has('subgroup_id') ?? false);
-  const hasSubgroupUniformity = hasSubgroups && (wgslLang?.has('subgroup_uniformity') ?? false);
   const gpuCaps = {
     subgroups: hasSubgroups && sgMin >= 4 && sgMax <= 128,
-    subgroupsMax32: hasSubgroups && sgMin >= 4 && sgMax <= 32,
     subgroupsScan256: hasSubgroupId && sgMin >= 16 && sgMax <= 128,
-    hasSubgroupId,
-    hasSubgroupUniformity,
     f16: device.features.has('shader-f16'),
     timestampQuery: device.features.has('timestamp-query'),
     transientAttachment: 'TRANSIENT_ATTACHMENT' in GPUTextureUsage ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0,
@@ -189,27 +134,25 @@ async function init() {
   };
 
   const context = canvas.getContext('webgpu');
-  if (!context) throw new WebGPUUnavailableError('WebGPU canvas context is unavailable.');
+  if (!context) throw new Error('WebGPU canvas context is unavailable.');
 
   const initialRenderScale = normalizeRenderScale(urlParams.get('scale'));
-  const initSize = computeCanvasBackingSize(canvas, device, gpuCaps, initialRenderScale);
+  const limits = canvasLimits(device, gpuCaps);
+  const initSize = computeCanvasBackingSize(canvas, limits, initialRenderScale);
   canvas.width = initSize.width;
   canvas.height = initSize.height;
 
   const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format: presentationFormat, alphaMode: 'opaque' });
 
-  return { canvas, device, presentationFormat, context, gpuCaps, urlParams, profileEnabled, initialRenderScale };
+  return { canvas, device, presentationFormat, context, gpuCaps, limits, urlParams, profileEnabled, initialRenderScale };
 }
 
 // Reusable scratch buffers for zero-GC raycasting
 const _rayRo = [0, 0, 0];
 const _rayRd = [0, 0, 0];
-const _motherCenter = [0, 0, 0];
-const _hitPos = [0, 0, 0];
 const _planeOut = { x: 0, s: 0 };
 const _pickOut = { idx: -1, hitMother: false };
-const _snapOut = { x: 0, s: 0, pos: [0, 0, 0] };
 
 function computeSimRayInto(rect, clientX, clientY, outRo, outRd) {
   const u = (clientX - rect.left) / rect.width;
@@ -239,18 +182,6 @@ function computeSimRayInto(rect, clientX, clientY, outRo, outRd) {
   outRd[0] = rdx;
   outRd[1] = rdy;
   outRd[2] = rdz;
-}
-
-function raySphereIntersect(ro, rd, center, radius) {
-  const ocx = ro[0] - center[0];
-  const ocy = ro[1] - center[1];
-  const ocz = ro[2] - center[2];
-  const b = ocx * rd[0] + ocy * rd[1] + ocz * rd[2];
-  const c = ocx * ocx + ocy * ocy + ocz * ocz - radius * radius;
-  const disc = b * b - c;
-  if (disc < 0) return -1;
-  const t = -b - Math.sqrt(disc);
-  return t > 0 ? t : (-b + Math.sqrt(disc));
 }
 
 function rayWoodBlockIntersect(ro, rd, blk, trig) {
@@ -285,37 +216,33 @@ function rayWoodBlockIntersect(ro, rd, blk, trig) {
   return tmin > 0 ? tmin : tmax;
 }
 
-async function main() {
-  const waitStart = performance.now();
-  while (!window.dat && performance.now() - waitStart < 3000) {
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
+function fail(error) {
+  console.error(error);
+  document.getElementById('error-message').style.display = 'block';
+  document.getElementById('error-reason').textContent = error.message || String(error);
+}
 
+export async function main(adapter) {
   try {
-    const { canvas, device, presentationFormat, context, gpuCaps, urlParams, profileEnabled, initialRenderScale } = await init();
-    const alpine = urlParams.get('scene') === 'alpine';
-    const demoMode = alpine || urlParams.get('demo') === '1';
-    if (demoMode) document.body.classList.add('demo-mode');
+    const { canvas, device, presentationFormat, context, gpuCaps, limits, urlParams, profileEnabled, initialRenderScale } = await init(adapter);
     const fpsBadgeEl = document.getElementById('fps-badge');
     const profileHudEl = document.getElementById('profile-hud');
     let fpsFrames = 0;
     let fpsLastSampleMs = performance.now();
     let lastFpsShown = -1;
 
-    const canvasElement = document.getElementById('fluidCanvas');
-    let canvasRect = canvasElement.getBoundingClientRect();
-    const fov = (alpine ? 58 : 45) * Math.PI / 180;
+    let canvasRect = canvas.getBoundingClientRect();
+    const fov = 45 * Math.PI / 180;
 
     renderUniformsViews.texel_size.set([1.0 / canvas.width, 1.0 / canvas.height]);
     renderUniformsViews.fluid_params.set([1.0, 0.30, 1.0, 0.0]);
 
-    const maxSingleBuf = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+    const { maxSingleBuf, vramTier } = limits;
     const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16) & ~3);
     const minCap = Math.min(50000, gpuMaxCap) & ~3;
     const paramParticles = parseInt(urlParams.get('particles') || '', 10);
-    const requestedParticles = alpine ? numParticlesMax : Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
+    const requestedParticles = Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
     const finalParticles = Math.max(minCap, Math.min(gpuMaxCap, requestedParticles)) & ~3;
-    if (alpine && finalParticles < requestedParticles) throw new WebGPUUnavailableError('The alpine scene needs 256 MB storage buffers.');
     if (finalParticles !== requestedParticles) {
       console.warn(`Particle count ${requestedParticles.toLocaleString()} clamped to ${finalParticles.toLocaleString()} (GPU limit ${gpuMaxCap.toLocaleString()}).`);
     }
@@ -336,28 +263,12 @@ async function main() {
     // 0.68 @ 3M, 0.62 @ 4M, 0.57 @ 5M, 0.54 @ 6M, 0.49 @ 8M, 0.46 @ 10M, 0.43 @ 12M, 0.39 @ 16M), per-splat thickness ~ density^(1/6)
     const densityScale = particleCapacity / 2000000;
     const densityInvCbrt = Math.pow(densityScale, -1 / 3);
-    const paramRadius = parseFloat(urlParams.get('radius') || '');
-    const particleRadius = Number.isFinite(paramRadius) && paramRadius > 0
-      ? Math.max(0.25, Math.min(1.8, paramRadius))
-      : Math.max(0.25, Math.min(1.8, Math.round(0.78 * densityInvCbrt * 100) / 100));
-    const particleDiameter = 2 * particleRadius;
+    const particleRadius = Math.max(0.25, Math.min(1.8, Math.round(0.78 * densityInvCbrt * 100) / 100));
     const fluidRadius = Math.max(0.80 * densityInvCbrt, particleRadius * 1.50);
     renderUniformsViews.sphere_size[0] = fluidRadius;
     renderUniformsViews.sphere_size[1] = particleRadius;
-    renderUniformsViews.absorption[0] = Math.pow(densityScale, 1 / 6);
+    renderUniformsViews.thick_scale[0] = Math.pow(densityScale, 1 / 6);
 
-    const packedPositions = alpine || urlParams.get('pos64') !== '0';
-    const posStride = packedPositions ? 8 : 16;
-    const posBuffer = device.createBuffer({
-      label: `position + speed buffer (${posStride}B)`,
-      size: posStride * particleCapacity,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    });
-    const velCmatBuffer = device.createBuffer({
-      label: 'unified packed vel + APIC C buffer (16B)',
-      size: 16 * particleCapacity,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    });
     const renderUniformBuffer = device.createBuffer({
       label: 'render uniform buffer',
       size: renderUniformsValues.byteLength,
@@ -409,67 +320,14 @@ async function main() {
       return true;
     }
 
-    const paramMaxChunk = parseInt(urlParams.get('maxChunk') || '', 10);
-    const paramP2G2Wg = parseInt(urlParams.get('p2g2Wg') || '', 10);
-    const paramP2G2Run = parseInt(urlParams.get('p2g2Run') || '', 10);
-    const paramP2G1Wg = parseInt(urlParams.get('p2g1Wg') || '', 10);
-    const simOpts = {
-      alpine,
-      maxChunkParticles: (paramMaxChunk === 1024 || paramMaxChunk === 2048 || paramMaxChunk === 4096) ? paramMaxChunk : undefined,
-      p2g2Quad: urlParams.has('p2g2Quad') ? (urlParams.get('p2g2Quad') !== '0') : undefined,
-      p2g2Wg: (paramP2G2Wg === 128 || paramP2G2Wg === 256) ? paramP2G2Wg : undefined,
-      p2g2Run: [0, 8, 16, 32].includes(paramP2G2Run) ? paramP2G2Run : undefined,
-      p2g1Wg: (paramP2G1Wg === 128 || paramP2G1Wg === 256) ? paramP2G1Wg : undefined,
-      packedPositions,
-    };
-    const simulator = new MLSMPMSimulator(
-      posBuffer, velCmatBuffer, blockBuffer, duckBuffer,
-      particleDiameter, device, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH, particleCapacity, gpuCaps, simOpts
-    );
-    await simulator.initialize();
-
-    const renderer = new FluidRenderer(
-      device, canvas, presentationFormat, particleRadius, fov,
-      simulator.posBufs, renderUniformBuffer, blockBuffer, duckBuffer, gpuCaps,
-      simulator.cellVelF16Buffer, BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
-      {
-        activeBinsBuffer: simulator.activeBinsBuffer,
-        renderBinBoundsBuffer: simulator.renderBinBoundsBuffer,
-        b6IndirectBuffer: simulator.b6IndirectBuffer,
-        maxActiveBins: simulator.maxActiveBins,
-        groupPermBuffer: simulator.groupPermBuffer,
-        particleCapacity: simulator.particleCapacity,
-      },
-      {
-        alpine,
-        highQuality: demoMode,
-        depthCopy: urlParams.get('depthCopy') === '1',
-        packedPositions: simulator.packedPositions ?? packedPositions,
-        thickStride: parseInt(urlParams.get('thickStride') || '', 10) || 0,
-      }
-    );
-    await renderer.initialize();
+    const boxSize = [BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH];
+    const simulator = new MLSMPMSimulator(device, blockBuffer, duckBuffer, boxSize, finalParticles, gpuCaps);
+    const renderer = new FluidRenderer(device, canvas, presentationFormat, renderUniformBuffer, blockBuffer, duckBuffer, gpuCaps, simulator);
+    await Promise.all([simulator.initialize(), renderer.initialize()]);
     simulator.setVisBuffers(renderer.visBitsBufs);
 
-    const paramSort = parseInt(urlParams.get('sortInterval') || '', 10);
-    if (Number.isFinite(paramSort) && paramSort >= 1 && paramSort <= 6) {
-      simulator.sortInterval = paramSort;
-    }
+    const camera = new Camera(canvas);
 
-    if (alpine) {
-      window.addEventListener('resize', () => {
-        const size = computeCanvasBackingSize(canvas, device, gpuCaps, initialRenderScale);
-        canvas.width = size.width;
-        canvas.height = size.height;
-        renderer.invalidateCull();
-      });
-      const { startAlpine } = await import('./alpine.js');
-      return await startAlpine({ simulator, renderer, canvas, context, blockBuffer, renderUniformBuffer, fov, urlParams });
-    }
-
-    const camera = new Camera(canvasElement);
-
-    const boxSize = [BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH];
     let slopeDeg = DEFAULT_SLOPE_DEG;
     let flumeTrig = slopeTrig(slopeDeg);
 
@@ -524,14 +382,16 @@ async function main() {
       lastCounterDucks = babyDucks;
       lastCounterUpdateMs = nowMs;
       if (particleCounterEl) {
-        particleCounterEl.textContent = demoMode
-          ? `${p.toLocaleString()} particles · WebGPU MLS-MPM`
-          : `${p.toLocaleString()} particles · ${babyDucks} ducks`;
+        particleCounterEl.textContent = `${p.toLocaleString()} particles · ${babyDucks} ducks`;
       }
     }
 
     function applySlope(newDeg) {
-      slopeDeg = Math.max(MIN_SLOPE_DEG, Math.min(MAX_SLOPE_DEG, newDeg));
+      const clamped = Math.max(MIN_SLOPE_DEG, Math.min(MAX_SLOPE_DEG, newDeg));
+      settings.slope = clamped;
+      slopeCtrl?.updateDisplay();
+      if (clamped === slopeDeg) return;
+      slopeDeg = clamped;
       flumeTrig = slopeTrig(slopeDeg);
       simulator.flumeCos = flumeTrig.cos;
       simulator.flumeSin = flumeTrig.sin;
@@ -576,7 +436,7 @@ async function main() {
     function resetCameraView() {
       const cam = RIVER_CONFIG.camera;
       const target = [cam.target[0], cam.target[1], cam.target[2] + renderUniformsViews.render_z_offset[0]];
-      camera.reset(canvasElement, cam.distance, target, fov, cam.xTheta, cam.yTheta);
+      camera.reset(canvas, cam.distance, target, fov, cam.xTheta, cam.yTheta);
     }
 
     // Reset River (R) preserves all wood planks right where you built them
@@ -584,22 +444,18 @@ async function main() {
       duckSpawnCounter = 12;
 
       renderUniformsViews.box_size.set(boxSize);
-      renderUniformsViews.box_anchor_z[0] = BOX_DEPTH;
       renderUniformsViews.render_z_offset[0] = -BOX_DEPTH * 0.5;
-      renderUniformsViews.scene_id[0] = demoMode ? 9 : 7;
       renderUniformsViews.sim_time[0] = 0;
       renderUniformsDirty = true;
 
-      for (const b of blocks) {
-        b.vel[0] = 0; b.vel[1] = 0; b.vel[2] = 0;
-      }
+      for (const b of blocks) b.vel.fill(0);
 
       simulator.flumeCos = flumeTrig.cos;
       simulator.flumeSin = flumeTrig.sin;
       simulator.resetRiver(RIVER_CONFIG, boxSize);
       simulator.uploadDucks(createInitialDucks(12, slopeDeg));
       renderer.invalidateCull();
-      renderer.invalidateBins();
+      renderer.invalidateDucks();
       syncBlocksToGpu();
       resetAutoGovernor();
       updateAddParticlesLabel();
@@ -657,31 +513,13 @@ async function main() {
       }
       const needed = simulator.targetParticles + add;
       if (needed > simulator.particleCapacity) {
-        if (!simulator.growCapacity(needed)) {
-          updateAddParticlesLabel();
-          return 0;
-        }
-        renderer.setParticleBuffers(
-          simulator.posBufs,
-          simulator.cellVelF16Buffer,
-          {
-            activeBinsBuffer: simulator.activeBinsBuffer,
-            renderBinBoundsBuffer: simulator.renderBinBoundsBuffer,
-            b6IndirectBuffer: simulator.b6IndirectBuffer,
-            maxActiveBins: simulator.maxActiveBins,
-            groupPermBuffer: simulator.groupPermBuffer,
-            particleCapacity: simulator.particleCapacity,
-          },
-          simulator.particleCapacity,
-        );
+        simulator.growCapacity(needed);
+        renderer.setParticleBuffers();
         simulator.setVisBuffers(renderer.visBitsBufs);
       }
       const added = simulator.queueCannonBurst(add);
-      if (added > 0) resetAutoGovernor();
-      if (settings.isPaused) {
-        settings.isPaused = false;
-        pauseCtrl?.updateDisplay();
-      }
+      if (settings.isPaused) applyPaused(false);
+      else if (added > 0) resetAutoGovernor();
       updateAddParticlesLabel();
       updateParticleCounter(performance.now(), true);
       return added;
@@ -696,60 +534,36 @@ async function main() {
       let snappedPartner = -1;
       let bestSnapDist = 14.0;
 
-      for (let j = 0; j < blocks.length; j++) {
-        if (j === idx) continue;
-        const b = blocks[j];
-
-        const dsEnd = Math.abs(rawS - b.s);
-        if (dsEnd < 11.5) {
-          const rightSnapX = b.x + b.halfX + a.halfX;
-          const dRight = Math.hypot(rawX - rightSnapX, dsEnd);
-          if (dRight < bestSnapDist) {
-            bestSnapDist = dRight;
-            x = rightSnapX;
-            s = b.s;
-            snappedPartner = j;
-          }
-          const leftSnapX = b.x - b.halfX - a.halfX;
-          const dLeft = Math.hypot(rawX - leftSnapX, dsEnd);
-          if (dLeft < bestSnapDist) {
-            bestSnapDist = dLeft;
-            x = leftSnapX;
-            s = b.s;
-            snappedPartner = j;
-          }
-        }
-
-        const dxAlign = Math.abs(rawX - b.x);
-        if (dxAlign < 8.0) {
-          const backSnapS = b.s - b.halfZ - a.halfZ;
-          const dBack = Math.hypot(dxAlign, rawS - backSnapS);
-          if (dBack < bestSnapDist * 0.85) {
-            bestSnapDist = dBack;
-            x = b.x;
-            s = backSnapS;
-            snappedPartner = j;
-          }
-          const frontSnapS = b.s + b.halfZ + a.halfZ;
-          const dFront = Math.hypot(dxAlign, rawS - frontSnapS);
-          if (dFront < bestSnapDist * 0.85) {
-            bestSnapDist = dFront;
-            x = b.x;
-            s = frontSnapS;
-            snappedPartner = j;
-          }
+      function trySnap(partner, targetX, targetS, bias = 1) {
+        const dist = Math.hypot(rawX - targetX, rawS - targetS);
+        if (dist < bestSnapDist * bias) {
+          bestSnapDist = dist;
+          x = targetX;
+          s = targetS;
+          snappedPartner = partner;
         }
       }
 
-      const leftEdgeX = FLUME_CENTER_X - FLUME_HALF_W + a.halfX;
-      const rightEdgeX = FLUME_CENTER_X + FLUME_HALF_W - a.halfX;
-      if (snappedPartner < 0) {
-        if (Math.abs(x - leftEdgeX) < 6.0) x = leftEdgeX;
-        else if (Math.abs(x - rightEdgeX) < 6.0) x = rightEdgeX;
+      for (let j = 0; j < blocks.length; j++) {
+        if (j === idx) continue;
+        const b = blocks[j];
+        if (Math.abs(rawS - b.s) < 11.5) {
+          trySnap(j, b.x + b.halfX + a.halfX, b.s);
+          trySnap(j, b.x - b.halfX - a.halfX, b.s);
+        }
+        if (Math.abs(rawX - b.x) < 8.0) {
+          trySnap(j, b.x, b.s - b.halfZ - a.halfZ, 0.85);
+          trySnap(j, b.x, b.s + b.halfZ + a.halfZ, 0.85);
+        }
       }
 
       const minX = FLUME_CENTER_X - FLUME_HALF_W + a.halfX;
       const maxX = FLUME_CENTER_X + FLUME_HALF_W - a.halfX;
+      if (snappedPartner < 0) {
+        if (Math.abs(x - minX) < 6.0) x = minX;
+        else if (Math.abs(x - maxX) < 6.0) x = maxX;
+      }
+
       const minS = -108.0 + a.halfZ;
       const maxS = 120.0 - a.halfZ;
       x = Math.max(minX, Math.min(maxX, x));
@@ -787,20 +601,26 @@ async function main() {
         }
       }
 
-      _snapOut.x = x;
-      _snapOut.s = s;
-      _snapOut.pos[0] = x;
-      _snapOut.pos[1] = FLUME_MID_Y - s * flumeTrig.sin;
-      _snapOut.pos[2] = FLUME_MID_Z + s * flumeTrig.cos;
-      return _snapOut;
+      a.x = x;
+      a.s = s;
+      fromFlumeLocalInto(x, 0.0, s, flumeTrig, a.pos);
+    }
+
+    function rayToMother(clientX, clientY) {
+      computeSimRayInto(canvasRect, clientX, clientY, _rayRo, _rayRd);
+      const dx = _rayRo[0] - FLUME_CENTER_X;
+      const dy = _rayRo[1] - (waterfallLipY(flumeTrig) + WATERFALL_BACK_WALL_H + 12.2);
+      const dz = _rayRo[2] - (flumeTrig.topZ - 21.0);
+      const b = dx * _rayRd[0] + dy * _rayRd[1] + dz * _rayRd[2];
+      const c = dx * dx + dy * dy + dz * dz - 17.0 * 17.0;
+      const disc = b * b - c;
+      if (disc < 0) return -1;
+      const root = Math.sqrt(disc);
+      return -b - root > 0 ? -b - root : -b + root;
     }
 
     function pickTargetInto(clientX, clientY) {
-      computeSimRayInto(canvasRect, clientX, clientY, _rayRo, _rayRd);
-      _motherCenter[0] = FLUME_CENTER_X;
-      _motherCenter[1] = waterfallLipY(flumeTrig) + WATERFALL_BACK_WALL_H + 12.2;
-      _motherCenter[2] = flumeTrig.topZ - 21.0;
-      const tMother = raySphereIntersect(_rayRo, _rayRd, _motherCenter, 17.0);
+      const tMother = rayToMother(clientX, clientY);
 
       let bestIdx = -1;
       if (settings.movableBlocks) {
@@ -824,37 +644,33 @@ async function main() {
       const curQy = (ro[1] - FLUME_MID_Y) * flumeTrig.cos + (ro[2] - FLUME_MID_Z) * flumeTrig.sin;
       const t = (planeOffset - curQy) / denom;
       if (t <= 0) return null;
-      _hitPos[0] = ro[0] + rd[0] * t;
-      _hitPos[1] = ro[1] + rd[1] * t;
-      _hitPos[2] = ro[2] + rd[2] * t;
-      const dy = _hitPos[1] - FLUME_MID_Y;
-      const dz = _hitPos[2] - FLUME_MID_Z;
-      _planeOut.x = _hitPos[0];
+      const dy = ro[1] + rd[1] * t - FLUME_MID_Y;
+      const dz = ro[2] + rd[2] * t - FLUME_MID_Z;
+      _planeOut.x = ro[0] + rd[0] * t;
       _planeOut.s = -dy * flumeTrig.sin + dz * flumeTrig.cos;
       return _planeOut;
     }
 
-    function cancelBlockInteraction() {
+    function releaseBlock() {
       pendingMove = false;
-      let blockVisualChanged = false;
-      if (selectedIdx >= 0) {
-        blocks[selectedIdx].vel[0] = 0;
-        blocks[selectedIdx].vel[1] = 0;
-        blocks[selectedIdx].vel[2] = 0;
-        for (const b of blocks) b.snapped = 0;
-        selectedIdx = -1;
-        blockVisualChanged = true;
-      }
+      canvas.classList.remove('dragging-cam', 'dragging-ob');
+      if (selectedIdx < 0) return;
+      blocks[selectedIdx].vel.fill(0);
+      for (const b of blocks) b.snapped = 0;
+      selectedIdx = -1;
+      blocksDirty = true;
+      sceneVisualDirty = true;
+    }
+
+    function cancelBlockInteraction() {
+      releaseBlock();
       if (hoveredIdx >= 0) {
         hoveredIdx = -1;
-        blockVisualChanged = true;
-      }
-      hoveringMother = false;
-      canvasElement.classList.remove('dragging-cam', 'dragging-ob', 'hover-ob');
-      if (blockVisualChanged) {
         blocksDirty = true;
         sceneVisualDirty = true;
       }
+      hoveringMother = false;
+      canvas.classList.remove('hover-ob');
     }
 
     function processPendingPointerMove() {
@@ -873,16 +689,11 @@ async function main() {
           const hadVel = b.vel[0] !== 0 || b.vel[1] !== 0 || b.vel[2] !== 0;
           let oldSnapMask = 0;
           for (let j = 0; j < blocks.length; j++) if (blocks[j].snapped) oldSnapMask |= (1 << j);
-          const res = snapAndPlaceBlock(selectedIdx, hit.x + dragOffsetX, hit.s + dragOffsetS);
+          snapAndPlaceBlock(selectedIdx, hit.x + dragOffsetX, hit.s + dragOffsetS);
           let newSnapMask = 0;
           for (let j = 0; j < blocks.length; j++) if (blocks[j].snapped) newSnapMask |= (1 << j);
-          const posChanged = res.pos[0] !== ox || res.pos[1] !== oy || res.pos[2] !== oz;
+          const posChanged = b.pos[0] !== ox || b.pos[1] !== oy || b.pos[2] !== oz;
           const snapChanged = newSnapMask !== oldSnapMask;
-          b.x = res.x;
-          b.s = res.s;
-          b.pos[0] = res.pos[0];
-          b.pos[1] = res.pos[1];
-          b.pos[2] = res.pos[2];
           b.vel[0] = Math.max(-2.6, Math.min(2.6, (b.pos[0] - ox) * 0.55));
           b.vel[1] = Math.max(-2.6, Math.min(2.6, (b.pos[1] - oy) * 0.55));
           b.vel[2] = Math.max(-2.6, Math.min(2.6, (b.pos[2] - oz) * 0.55));
@@ -898,7 +709,7 @@ async function main() {
           const blockHoverChanged = pick.idx !== hoveredIdx;
           hoveredIdx = pick.idx;
           hoveringMother = pick.hitMother;
-          canvasElement.classList.toggle('hover-ob', pick.idx >= 0 || pick.hitMother);
+          canvas.classList.toggle('hover-ob', pick.idx >= 0 || pick.hitMother);
           if (blockHoverChanged) {
             blocksDirty = true;
             sceneVisualDirty = true;
@@ -911,7 +722,7 @@ async function main() {
       if (event.button !== 0 || camera.mode !== 'orbit') return false;
       pendingMove = false;
       if (settings.isPaused) {
-        canvasElement.classList.add('dragging-cam');
+        canvas.classList.add('dragging-cam');
         return false;
       }
       const pick = pickTargetInto(event.clientX, event.clientY);
@@ -935,50 +746,31 @@ async function main() {
           dragOffsetX = 0;
           dragOffsetS = 0;
         }
-        canvasElement.classList.add('dragging-ob');
-        canvasElement.classList.remove('hover-ob');
+        canvas.classList.add('dragging-ob');
+        canvas.classList.remove('hover-ob');
         blocksDirty = true;
         sceneVisualDirty = true;
         syncBlocksToGpu();
         return true;
       }
-      canvasElement.classList.add('dragging-cam');
+      canvas.classList.add('dragging-cam');
       return false;
     };
 
-    canvasElement.addEventListener('mousemove', (event) => {
+    canvas.addEventListener('pointermove', (event) => {
       pendingClientX = event.clientX;
       pendingClientY = event.clientY;
       pendingMove = true;
     });
 
-    window.addEventListener('mouseup', () => {
-      pendingMove = false;
-      canvasElement.classList.remove('dragging-cam', 'dragging-ob');
-      if (selectedIdx >= 0) {
-        blocks[selectedIdx].vel[0] = 0;
-        blocks[selectedIdx].vel[1] = 0;
-        blocks[selectedIdx].vel[2] = 0;
-        for (const b of blocks) b.snapped = 0;
-        selectedIdx = -1;
-        blocksDirty = true;
-        sceneVisualDirty = true;
-      }
-    });
-
+    window.addEventListener('pointerup', releaseBlock);
+    window.addEventListener('pointercancel', releaseBlock);
     window.addEventListener('blur', cancelBlockInteraction);
 
     let savedNormalScale = 1.0;
-    let timeScaleCtrl = null;
-    let fluidModeCtrl = null;
-    let renderScaleCtrl = null;
-    let fastSmoothCtrl = null;
-    let particleRadiusCtrl = null;
+    let timeScaleCtrl, fluidModeCtrl, renderScaleCtrl, fastSmoothCtrl, particleRadiusCtrl;
+    let pauseCtrl, movableBlocksCtrl, slopeCtrl, cameraModeCtrl, flySpeedCtrl;
 
-    const isDesktopReal = !gpuCaps.isFallback && !gpuCaps.isMobile;
-    const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal)
-      ? 'High'
-      : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal ? 'Mid' : 'Compact');
     const maxBufLabel = maxSingleBuf >= 1073741824
       ? `${(maxSingleBuf / 1073741824).toFixed(1)}G`
       : `${Math.round(maxSingleBuf / 1048576)}M`;
@@ -1027,18 +819,24 @@ async function main() {
         const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : initialRenderScale;
         profileHudEl.textContent = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
       }
-      if (renderer.bucketArgsBuffer && (renderer.bucketArgsBuffer.usage & GPUBufferUsage.COPY_SRC)) {
-        profileVisReadbackBuf = device.createBuffer({
-          label: 'profile visible count readback',
-          size: renderer.bucketArgsBuffer.size,
-          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-      }
+      profileVisReadbackBuf = device.createBuffer({
+        label: 'profile visible count readback',
+        size: renderer.bucketArgsBuffer.size,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+    }
+
+    function applyPaused(on) {
+      settings.isPaused = !!on;
+      if (settings.isPaused) cancelBlockInteraction();
+      else resetAutoGovernor();
+      pauseCtrl?.updateDisplay();
     }
 
     function applyFluidMode(on) {
       const enabled = !!on;
       settings.fluidMode = enabled;
+      fluidModeCtrl?.updateDisplay();
       renderer.setRenderMode(enabled ? 'fluid' : 'particles');
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
@@ -1050,14 +848,14 @@ async function main() {
     }
 
     function applyCanvasResolution() {
-      canvasRect = canvasElement.getBoundingClientRect();
+      canvasRect = canvas.getBoundingClientRect();
       const autoScale = settings.renderScale === 'Auto' ? AUTO_LEVELS[autoLevel].scale : 1.0;
-      const { width: newW, height: newH } = computeCanvasBackingSize(canvas, device, gpuCaps, settings.renderScale, autoScale);
+      const { width: newW, height: newH } = computeCanvasBackingSize(canvas, limits, settings.renderScale, autoScale);
       if (newW !== canvas.width || newH !== canvas.height) {
         canvas.width = newW;
         canvas.height = newH;
         renderUniformsViews.texel_size.set([1.0 / newW, 1.0 / newH]);
-        camera.setProjection(canvasElement, fov);
+        camera.setProjection(canvas, fov);
         renderUniformsDirty = true;
         sceneVisualDirty = true;
         renderer.invalidateCull();
@@ -1073,42 +871,43 @@ async function main() {
       profileState.autoScale = lvl.scale;
       if (!userTouchedFastSmooth && settings.fastSmooth !== lvl.fastSmooth) {
         applyFastSmooth(lvl.fastSmooth);
-        if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay();
       }
       applyCanvasResolution();
-      slowWindows = 0;
-      fastWindows = 0;
-      frameMsEma = -1;
-      autoWarmupFrames = 0;
-      skipNextRawSample = true;
+      resetAutoGovernor();
       lastAutoStepMs = nowMs;
     }
 
     function applyRenderScale(mode) {
       const next = normalizeRenderScale(mode);
       settings.renderScale = next;
+      renderScaleCtrl?.updateDisplay();
       profileState.renderScale = next;
       autoLevel = 0;
       profileState.autoLevel = 0;
       profileState.autoScale = AUTO_LEVELS[0].scale;
       resetAutoGovernor();
-      if (!userTouchedFastSmooth) {
-        applyFastSmooth(false);
-        if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay();
-      }
+      if (!userTouchedFastSmooth) applyFastSmooth(false);
       applyCanvasResolution();
+    }
+
+    function setFastSmooth(on) {
+      userTouchedFastSmooth = true;
+      applyFastSmooth(on);
     }
 
     function applyFastSmooth(on) {
       const enabled = !!on;
       settings.fastSmooth = enabled;
-      renderer.setFastSmooth?.(enabled);
+      fastSmoothCtrl?.updateDisplay();
+      renderer.setFastSmooth(enabled);
       pausedRenderDirty = true;
     }
 
     function applyTimeScale(val) {
       const clamped = Math.max(0.05, Math.min(1.0, val));
       settings.timeScale = clamped;
+      timeScaleCtrl?.updateDisplay();
+      if (clamped === simulator.timeScale) return;
       simulator.timeScale = clamped;
       blocksDirty = true;
     }
@@ -1116,31 +915,25 @@ async function main() {
     function applyParticleRadius(r) {
       const clamped = Math.max(0.25, Math.min(1.8, r));
       settings.particleRadius = clamped;
+      particleRadiusCtrl?.updateDisplay();
       const fluidRadius = Math.max(0.80 * densityInvCbrt, clamped * 1.50);
-      renderUniformsViews.sphere_size[0] = fluidRadius;
-      renderUniformsViews.sphere_size[1] = clamped;
+      const size = renderUniformsViews.sphere_size;
+      if (size[0] === Math.fround(fluidRadius) && size[1] === Math.fround(clamped)) return;
+      size[0] = fluidRadius;
+      size[1] = clamped;
       renderUniformsDirty = true;
       renderer.invalidateCull();
     }
 
-    let lastLightCos = NaN;
-    let lastLightSin = NaN;
     function applyLighting() {
       const rad = settings.lightAngle * Math.PI / 180.0;
-      const ca = Math.cos(rad);
-      const sa = Math.sin(rad);
-      renderUniformsViews.fluid_params.set([
-        settings.lightIntensity,
-        settings.rimGlow,
-        ca,
-        sa,
-      ]);
+      const ca = Math.fround(Math.cos(rad));
+      const sa = Math.fround(Math.sin(rad));
+      const light = renderUniformsViews.fluid_params;
+      if (ca !== light[2] || sa !== light[3]) sceneVisualDirty = true;
+      else if (light[0] === Math.fround(settings.lightIntensity) && light[1] === Math.fround(settings.rimGlow)) return;
+      light.set([settings.lightIntensity, settings.rimGlow, ca, sa]);
       renderUniformsDirty = true;
-      if (ca !== lastLightCos || sa !== lastLightSin) {
-        lastLightCos = ca;
-        lastLightSin = sa;
-        sceneVisualDirty = true;
-      }
     }
 
     const startFluidMode = urlParams.get('mode') === 'fluid';
@@ -1158,21 +951,16 @@ async function main() {
       rimGlow: 0.30,
       lightAngle: 0,
       spawnDucks: () => triggerDropDuckFlock(),
-      resetRiver: () => resetRiverOnly(),
-      resetBlocks: () => resetBlocksOnly(),
+      resetRiver: resetRiverOnly,
+      resetBlocks: resetBlocksOnly,
       isPaused: false,
       cameraMode: 'orbit',
       flySpeed: camera.flyBaseSpeed,
-      resetView: () => resetCameraView(),
+      resetView: resetCameraView,
     };
     if (startFluidMode) applyFluidMode(true);
     if (startFastSmooth) applyFastSmooth(true);
 
-    let pauseCtrl = null;
-    let movableBlocksCtrl = null;
-    let slopeCtrl = null;
-    let cameraModeCtrl = null;
-    let flySpeedCtrl = null;
     const flySpeedEl = document.getElementById('fly-speed');
     const flyHintEl = document.getElementById('fly-hint');
     const crosshairEl = document.getElementById('crosshair');
@@ -1182,8 +970,8 @@ async function main() {
     function syncFlyHud() {
       const inFly = camera.mode === 'fly';
       const locked = inFly && camera.isLocked;
-      canvasElement.classList.toggle('fly-unlocked', inFly && !locked);
-      canvasElement.classList.toggle('fly-locked', locked);
+      canvas.classList.toggle('fly-unlocked', inFly && !locked);
+      canvas.classList.toggle('fly-locked', locked);
       if (crosshairEl) crosshairEl.style.display = locked ? 'block' : 'none';
       if (flySpeedEl) {
         if (inFly) {
@@ -1215,13 +1003,14 @@ async function main() {
       if (next === 'orbit') {
         resetCameraView();
       }
-      if (cameraModeCtrl) cameraModeCtrl.updateDisplay();
+      cameraModeCtrl?.updateDisplay();
       syncFlyHud();
       requestAnimationFrame(() => camera.focusCanvas());
     }
 
     function applyMovableBlocks(on) {
       settings.movableBlocks = !!on;
+      movableBlocksCtrl?.updateDisplay();
       if (settings.movableBlocks && camera.mode === 'fly') {
         applyCameraMode('orbit');
       }
@@ -1231,7 +1020,7 @@ async function main() {
     camera.onStateChange = () => {
       if (camera.isLocked) flyLockErrorText = '';
       settings.flySpeed = Math.round(camera.flyBaseSpeed);
-      if (flySpeedCtrl) flySpeedCtrl.updateDisplay();
+      flySpeedCtrl?.updateDisplay();
       syncFlyHud();
     };
     camera.onLockError = () => {
@@ -1247,96 +1036,68 @@ async function main() {
       if (settings.isPaused) return;
       const cx = canvasRect.left + canvasRect.width * 0.5;
       const cy = canvasRect.top + canvasRect.height * 0.5;
-      computeSimRayInto(canvasRect, cx, cy, _rayRo, _rayRd);
-      _motherCenter[0] = FLUME_CENTER_X;
-      _motherCenter[1] = waterfallLipY(flumeTrig) + WATERFALL_BACK_WALL_H + 12.2;
-      _motherCenter[2] = flumeTrig.topZ - 21.0;
-      if (raySphereIntersect(_rayRo, _rayRd, _motherCenter, 17.0) > 0) {
+      if (rayToMother(cx, cy) > 0) {
         simulator.motherBounce = 1.0;
         triggerDropDuckFlock(8);
       }
     };
 
     if (window.dat) {
+      const focusAfter = apply => value => {
+        apply(value);
+        camera.focusCanvas();
+      };
       const gui = new window.dat.GUI({ width: 235 });
-      fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(v => { applyFluidMode(v); camera.focusCanvas(); });
+      fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(focusAfter(applyFluidMode));
       addParticlesCtrl = gui.add(settings, 'addParticles').name('Add 1M Particles (A)');
-      renderScaleCtrl = gui.add(settings, 'renderScale', ['1.0x', 'Auto', '0.75x', '0.5x']).name('Render Scale').onChange(v => { applyRenderScale(v); camera.focusCanvas(); });
-      fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(v => { userTouchedFastSmooth = true; applyFastSmooth(v); camera.focusCanvas(); });
-      movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(v => { applyMovableBlocks(v); camera.focusCanvas(); });
-      slopeCtrl = gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(v => applySlope(v));
-      timeScaleCtrl = gui.add(settings, 'timeScale', 0.05, 1.0, 0.05).name('Slow Mode (S)').onChange(v => applyTimeScale(v));
-      particleRadiusCtrl = gui.add(settings, 'particleRadius', 0.30, 1.60, 0.01).name('Particle Radius').onChange(v => applyParticleRadius(v));
-      gui.add(settings, 'lightIntensity', 0.30, 2.00, 0.05).name('Light Intensity').onChange(() => applyLighting());
-      gui.add(settings, 'rimGlow', 0.00, 1.50, 0.05).name('Rim Glow').onChange(() => applyLighting());
-      gui.add(settings, 'lightAngle', -180, 180, 5).name('Light Angle (°)').onChange(() => applyLighting());
+      renderScaleCtrl = gui.add(settings, 'renderScale', ['1.0x', 'Auto', '0.75x', '0.5x']).name('Render Scale').onChange(focusAfter(applyRenderScale));
+      fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(focusAfter(setFastSmooth));
+      movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(focusAfter(applyMovableBlocks));
+      slopeCtrl = gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(applySlope);
+      timeScaleCtrl = gui.add(settings, 'timeScale', 0.05, 1.0, 0.05).name('Slow Mode (S)').onChange(applyTimeScale);
+      particleRadiusCtrl = gui.add(settings, 'particleRadius', 0.30, 1.60, 0.01).name('Particle Radius').onChange(applyParticleRadius);
+      gui.add(settings, 'lightIntensity', 0.30, 2.00, 0.05).name('Light Intensity').onChange(applyLighting);
+      gui.add(settings, 'rimGlow', 0.00, 1.50, 0.05).name('Rim Glow').onChange(applyLighting);
+      gui.add(settings, 'lightAngle', -180, 180, 5).name('Light Angle (°)').onChange(applyLighting);
       gui.add(settings, 'spawnDucks').name('Spawn Ducks (U)');
       gui.add(settings, 'resetRiver').name('Reset River (R)');
       gui.add(settings, 'resetBlocks').name('Reset Wood Planks');
-      pauseCtrl = gui.add(settings, 'isPaused').name('Pause (P)').onChange((paused) => {
-        if (paused) cancelBlockInteraction();
-        else resetAutoGovernor();
-        camera.focusCanvas();
-      });
-      cameraModeCtrl = gui.add(settings, 'cameraMode', { 'Orbit': 'orbit', 'Free Fly': 'fly' }).name('Camera (V)').onChange(v => applyCameraMode(v));
-      flySpeedCtrl = gui.add(settings, 'flySpeed', 10, 400, 5).name('Fly Speed').onChange(v => {
-        camera.setFlySpeed(v);
-        camera.focusCanvas();
-      });
+      pauseCtrl = gui.add(settings, 'isPaused').name('Pause (P)').onChange(focusAfter(applyPaused));
+      cameraModeCtrl = gui.add(settings, 'cameraMode', { 'Orbit': 'orbit', 'Free Fly': 'fly' }).name('Camera (V)').onChange(applyCameraMode);
+      flySpeedCtrl = gui.add(settings, 'flySpeed', 10, 400, 5).name('Fly Speed').onChange(focusAfter(v => camera.setFlySpeed(v)));
       gui.add(settings, 'resetView').name('Reset View');
+      if (matchMedia('(max-width:768px),(max-height:500px),(pointer:coarse)').matches) gui.close();
     }
 
     document.addEventListener('keydown', (event) => {
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       const tgt = event.target;
       const isTextInput = tgt && tgt.tagName === 'INPUT' && tgt.type !== 'checkbox' && tgt.type !== 'button' && tgt.type !== 'range';
-      if (!camera.isLocked && isTextInput) return;
-      if (event.code === 'KeyF') {
-        if (event.repeat) return;
-        applyFluidMode(!settings.fluidMode);
-        if (fluidModeCtrl) fluidModeCtrl.updateDisplay();
-      } else if (event.code === 'KeyM') {
-        if (event.repeat) return;
-        applyMovableBlocks(!settings.movableBlocks);
-        if (movableBlocksCtrl) movableBlocksCtrl.updateDisplay();
-      } else if (event.code === 'KeyV') {
-        if (event.repeat) return;
-        applyCameraMode(camera.mode === 'fly' ? 'orbit' : 'fly');
-      } else if (event.code === 'KeyP') {
-        if (event.repeat) return;
-        settings.isPaused = !settings.isPaused;
-        if (settings.isPaused) cancelBlockInteraction();
-        else resetAutoGovernor();
-        if (pauseCtrl) pauseCtrl.updateDisplay();
-      } else if (event.code === 'KeyS') {
-        if (event.repeat) return;
+      if (!camera.isLocked && (isTextInput || tgt?.tagName === 'SELECT')) return;
+      if (event.code === 'KeyF') applyFluidMode(!settings.fluidMode);
+      else if (event.code === 'KeyM') applyMovableBlocks(!settings.movableBlocks);
+      else if (event.code === 'KeyV') applyCameraMode(camera.mode === 'fly' ? 'orbit' : 'fly');
+      else if (event.code === 'KeyP') applyPaused(!settings.isPaused);
+      else if (event.code === 'KeyA') triggerAddParticles();
+      else if (event.code === 'KeyU') triggerDropDuckFlock();
+      else if (event.code === 'KeyR') resetRiverOnly();
+      else if (event.code === 'KeyS') {
         if (settings.timeScale > 0.25) {
           savedNormalScale = settings.timeScale;
           applyTimeScale(0.15);
         } else {
           applyTimeScale(savedNormalScale > 0.25 ? savedNormalScale : 1.0);
         }
-        if (timeScaleCtrl) timeScaleCtrl.updateDisplay();
-      } else if (event.code === 'KeyA') {
-        if (event.repeat) return;
-        triggerAddParticles(1000000);
-      }
-      else if (event.code === 'KeyU') {
-        if (event.repeat) return;
-        triggerDropDuckFlock();
-      }
-      else if (event.code === 'KeyR') {
-        if (event.repeat) return;
-        resetRiverOnly();
       }
     });
 
+    let resizeTimer;
     window.addEventListener('resize', () => {
       resetAutoGovernor();
-      applyCanvasResolution();
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(applyCanvasResolution, 80);
     });
-    document.addEventListener('visibilitychange', () => {
-      resetAutoGovernor();
-    });
+    document.addEventListener('visibilitychange', resetAutoGovernor);
 
     resetRiverOnly();
     resetCameraView();
@@ -1352,21 +1113,21 @@ async function main() {
       profile: profileState,
       profiler: gpuProfiler,
       resetProfileStats: () => { if (gpuProfiler) { gpuProfiler.resetStats(); profileState.passes = gpuProfiler.passes; } },
-      setFluidMode: (on) => { applyFluidMode(on); if (fluidModeCtrl) fluidModeCtrl.updateDisplay(); },
-      setRenderScale: (v) => { applyRenderScale(v); if (renderScaleCtrl) renderScaleCtrl.updateDisplay(); },
-      setFastSmooth: (on) => { userTouchedFastSmooth = true; applyFastSmooth(on); if (fastSmoothCtrl) fastSmoothCtrl.updateDisplay(); },
-      setMovableBlocks: (on) => { applyMovableBlocks(on); if (movableBlocksCtrl) movableBlocksCtrl.updateDisplay(); },
-      setCameraMode: (mode, opts) => applyCameraMode(mode, opts),
+      setFluidMode: applyFluidMode,
+      setRenderScale: applyRenderScale,
+      setFastSmooth,
+      setMovableBlocks: applyMovableBlocks,
+      setCameraMode: applyCameraMode,
       setFlySpeed: (v) => camera.setFlySpeed(v),
-      setSlope: (deg) => { settings.slope = deg; applySlope(deg); if (slopeCtrl) slopeCtrl.updateDisplay(); },
-      setTimeScale: (v) => { applyTimeScale(v); if (timeScaleCtrl) timeScaleCtrl.updateDisplay(); },
-      setRadius: (r) => { applyParticleRadius(r); if (particleRadiusCtrl) particleRadiusCtrl.updateDisplay(); },
-      setThickScale: (v) => { renderUniformsViews.absorption[0] = v; renderUniformsDirty = true; },
+      setSlope: applySlope,
+      setTimeScale: applyTimeScale,
+      setRadius: applyParticleRadius,
+      setThickScale: (v) => { renderUniformsViews.thick_scale[0] = v; renderUniformsDirty = true; },
       setLighting: (i, rim, ang) => { settings.lightIntensity = i; settings.rimGlow = rim; settings.lightAngle = ang; applyLighting(); },
       spawnDucks: (n) => triggerDropDuckFlock(n || 8),
-      addParticles: (n = 1000000) => triggerAddParticles(n),
-      resetRiver: () => resetRiverOnly(),
-      setPaused: (p) => { settings.isPaused = !!p; if (p) cancelBlockInteraction(); else resetAutoGovernor(); if (pauseCtrl) pauseCtrl.updateDisplay(); },
+      addParticles: triggerAddParticles,
+      resetRiver: resetRiverOnly,
+      setPaused: applyPaused,
       setCaptureMode: (on) => { captureMode = !!on; if (captureMode) { settings.isPaused = true; cancelBlockInteraction(); } },
       stepCaptureFrame: async (dt = 1 / 60, render = true) => {
         if (simulator.motherBounce > 0) {
@@ -1375,22 +1136,10 @@ async function main() {
         if (blocksDirty) syncBlocksToGpu();
         const enc = device.createCommandEncoder();
         if (render) {
-          if (settings.fluidMode) renderUniformsViews.sim_time[0] = simulator.simTime;
-          const cameraChanged = camera.dirty;
-          frameCameraChanged = cameraChanged;
-          if (cameraChanged || renderUniformsDirty) {
-            device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformsValues);
-            camera.dirty = false;
-            renderUniformsDirty = false;
-          } else if (settings.fluidMode) {
-            device.queue.writeBuffer(renderUniformBuffer, 300, renderUniformsViews.sim_time);
-          }
-          const sceneDirty = cameraChanged || sceneVisualDirty;
-          sceneVisualDirty = false;
-          renderer.prepareSceneCache(enc, sceneDirty);
+          renderer.prepareSceneCache(enc, uploadRenderUniforms(settings.fluidMode));
         }
-        simulator.execute(enc, dt, render ? prepareCullHook : null, render ? appendCullHook : null, render ? probeCamHook : null, null);
-        if (render) renderer.executeRender(context, enc, simulator.numParticles, simulator.duckCount, false, null);
+        simulator.execute(enc, render ? prepareCullHook : null, render ? appendCullHook : null, render ? probeCamHook : null, null);
+        if (render) renderer.executeRender(context, enc, simulator.numParticles, simulator.duckCount, null);
         device.queue.submit([enc.finish()]);
         await device.queue.onSubmittedWorkDone();
         if (render) updateParticleCounter(performance.now(), true);
@@ -1399,15 +1148,36 @@ async function main() {
     };
 
     let frameCameraChanged = false;
+    function uploadRenderUniforms(animate) {
+      if (animate) renderUniformsViews.sim_time[0] = simulator.simTime;
+      frameCameraChanged = camera.dirty;
+      if (camera.dirty || renderUniformsDirty) {
+        device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformsValues);
+        camera.dirty = false;
+        renderUniformsDirty = false;
+      } else if (animate) {
+        device.queue.writeBuffer(renderUniformBuffer, renderUniformsViews.sim_time.byteOffset, renderUniformsViews.sim_time);
+      }
+      const sceneDirty = frameCameraChanged || sceneVisualDirty;
+      sceneVisualDirty = false;
+      return sceneDirty;
+    }
     const prepareCullHook = (enc, count, willSort) => renderer.prepareCull(enc, count, willSort, frameCameraChanged);
     const probeCamHook = (pass) => renderer.appendCamWaterProbe(pass);
-    const appendCullHook = (pass, count, posIdx, enc, prof) => renderer.appendCull(pass, count, posIdx, true, true, enc, prof);
+    const appendCullHook = (pass, count, posIdx, enc, prof) => renderer.appendCull(pass, count, posIdx, enc, prof);
 
     let lastTime = performance.now();
     let prevRawMs = lastTime;
     let captureMode = false;
+    let framesInFlight = 0;
+    let lost = false;
+    device.lost.then((info) => {
+      lost = true;
+      fail(new Error(`The GPU stopped (${info.message || info.reason}). Reload the page.`));
+    });
     function frame() {
-      if (captureMode) {
+      if (lost) return;
+      if (captureMode || framesInFlight >= 2) {
         requestAnimationFrame(frame);
         return;
       }
@@ -1448,23 +1218,8 @@ async function main() {
       const hadBlocksDirty = blocksDirty;
       if (blocksDirty) syncBlocksToGpu();
 
-      if (settings.fluidMode && !settings.isPaused) {
-        renderUniformsViews.sim_time[0] = simulator.simTime;
-      }
-
-      const cameraChanged = camera.dirty;
-      frameCameraChanged = cameraChanged;
       const hadUniformsDirty = renderUniformsDirty;
-      if (cameraChanged || renderUniformsDirty) {
-        device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformsValues);
-        camera.dirty = false;
-        renderUniformsDirty = false;
-      } else if (settings.fluidMode && !settings.isPaused) {
-        device.queue.writeBuffer(renderUniformBuffer, 300, renderUniformsViews.sim_time);
-      }
-
-      const sceneDirty = cameraChanged || sceneVisualDirty;
-      sceneVisualDirty = false;
+      const sceneDirty = uploadRenderUniforms(settings.fluidMode && !settings.isPaused);
 
       const needsFrame = !settings.isPaused
         || pausedRenderDirty
@@ -1486,9 +1241,9 @@ async function main() {
       const commandEncoder = device.createCommandEncoder();
       renderer.prepareSceneCache(commandEncoder, sceneDirty);
       if (!settings.isPaused) {
-        simulator.execute(commandEncoder, deltaTime, prepareCullHook, appendCullHook, probeCamHook, gpuProfiler);
-      } else if (simulator.numParticles > 0 && (cameraChanged || !renderer.cullValid)) {
-        renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx, cameraChanged);
+        simulator.execute(commandEncoder, prepareCullHook, appendCullHook, probeCamHook, gpuProfiler);
+      } else if (simulator.numParticles > 0 && (frameCameraChanged || !renderer.cullValid)) {
+        renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx, frameCameraChanged);
       }
       let queuedVisReadback = false;
       if (profileVisReadbackBuf && !profileVisPending && (now - profileLastVisCopyMs) >= 250) {
@@ -1497,9 +1252,12 @@ async function main() {
         profileLastVisCopyMs = now;
         queuedVisReadback = true;
       }
-      renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, false, gpuProfiler);
+      renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, gpuProfiler);
       if (gpuProfiler) gpuProfiler.resolve(commandEncoder);
       device.queue.submit([commandEncoder.finish()]);
+      framesInFlight++;
+      const submitted = device.queue.onSubmittedWorkDone();
+      submitted.then(() => { framesInFlight--; });
       if (gpuProfiler) {
         gpuProfiler.afterSubmit();
         profileState.hwGpuMs = gpuProfiler.totalMs;
@@ -1515,7 +1273,7 @@ async function main() {
         profileState.cpuMsEma = profileState.cpuMsEma < 0 ? cpuMs : (profileState.cpuMsEma * 0.85 + cpuMs * 0.15);
         if (!profileGpuPending) {
           profileGpuPending = true;
-          device.queue.onSubmittedWorkDone().then(() => {
+          submitted.then(() => {
             const gpuMs = performance.now() - tSubmit;
             profileGpuPending = false;
             profileState.gpuMs = gpuMs;
@@ -1587,16 +1345,9 @@ async function main() {
       requestAnimationFrame(frame);
     }
 
+    applyCanvasResolution();
     requestAnimationFrame(frame);
   } catch (error) {
-    if (error instanceof WebGPUUnavailableError) {
-      showFallback(error.message);
-      return;
-    }
-    console.error(error);
-    document.getElementById('error-message').style.display = 'block';
-    document.getElementById('error-reason').textContent = error.message || String(error);
+    fail(error);
   }
 }
-
-main();

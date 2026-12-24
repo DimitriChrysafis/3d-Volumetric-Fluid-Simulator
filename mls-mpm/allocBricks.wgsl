@@ -42,7 +42,6 @@ fn claimBrick(bx: u32, by: u32, bz: u32) {
                 atomicAdd(&cur_indirect[0], 1u);
             } else {
                 atomicStore(&brick_mass.map[bi], 0);
-                atomicAdd(&brick_mass.hdr[1], 1u);
             }
             break;
         }

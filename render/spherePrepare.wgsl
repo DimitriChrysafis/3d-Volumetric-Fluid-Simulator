@@ -5,77 +5,23 @@
 // - Pixel-center exact fine scan with fmin2 2x2-min open bbox + circle-span + interior px-skip emitting a per-splat rect (unorm8x4)
 // - Zero-barrier subgroupBallot compaction (subgroups) or portable workgroup atomic compaction
 
-override box_x: i32 = 228;
-override box_y: i32 = 246;
-override box_z: i32 = 318;
-override blocks_y: u32 = 31u;
-override blocks_z: u32 = 40u;
-override submerge_thr: u32 = 0x3B33u;
-override submerge_center_thr: u32 = 0x3D9Au;
 override is_fluid: bool = false;
 
-struct BrickVelF16 {
-    map: array<u32, 35964>,
-    cells: array<vec2<u32>>,
-}
-
-struct RenderUniforms {
-    texel_size: vec2f,
-    sphere_size: f32,
-    half_size: f32,
-    inv_projection_matrix: mat4x4f,
-    projection_matrix: mat4x4f,
-    view_matrix: mat4x4f,
-    inv_view_matrix: mat4x4f,
-    box_size: vec3f,
-    render_z_offset: f32,
-    box_anchor_z: f32,
-    scene_id: u32,
-    fluid_style: u32,
-    sim_time: f32,
-    absorption: vec4f,
-    fluid_params: vec4f,
-}
-
-/*PACKED_VIS_STRUCT*/
 struct VisibleInstance {
     pid: u32,
     packed_color_rim: u32,
 }
-/*END_PACKED_VIS_STRUCT*/
 
 struct CullParams {
     particle_count: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
-}
-
-struct HiZParams {
-    w: u32,
-    h: u32,
-    pad_w: u32,
-    pad_h: u32,
-    coarse_w: u32,
-    coarse_h: u32,
-    super_w: u32,
-    super_h: u32,
-    mega_w: u32,
-    mega_h: u32,
-    off_coarse: u32,
-    off_super: u32,
-    off_mega: u32,
-    gen_base: u32,
-    off_fmin2: u32,
-    fmin2_w: u32,
+    vis_ctrl: u32,
 }
 
 // Rect edges sit 1/16 px past the open pixel box so rasterizer vertex snapping never drops a covered pixel
 const RECT_PAD_PX: f32 = 0.0625;
 
-/*PACKED_PARTICLES_DECL*/
 @group(0) @binding(0) var<storage, read> particles: array<vec2<u32>>;
-/*END_PACKED_PARTICLES_DECL*/
+
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read> hiz: array<u32>;
@@ -88,46 +34,8 @@ const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(11) var<storage, read_write> vis_bits: array<atomic<u32>>;
 @group(0) @binding(12) var<storage, read_write> bucket_args: array<atomic<u32>>;
 
-/*PACKED_UNPACK_FNS*/
-fn unpackQ(p: vec2<u32>) -> vec3<u32> {
-    return vec3<u32>(
-        p.x & 0x3FFFFu,
-        (p.x >> 18u) | ((p.y & 15u) << 14u),
-        (p.y >> 4u) & 0x7FFFFu
-    );
-}
-fn unpackPos(p: vec2<u32>) -> vec3f {
-    return vec3f(unpackQ(p)) * (1.0 / 1024.0);
-}
-fn unpackSpeed9(p: vec2<u32>) -> u32 {
-    return p.y >> 23u;
-}
-/*END_PACKED_UNPACK_FNS*/
-
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
-}
-
-fn load_mass(gx: i32, gy: i32, gz: i32) -> u32 {
-    let bi = ((u32(gx) >> 3u) * blocks_y + (u32(gy) >> 3u)) * blocks_z + (u32(gz) >> 3u);
-    let s1 = brick_vel_f16.map[bi];
-    if (s1 == 0u) { return 0u; }
-    let ci = ((s1 - 1u) << 9u) | ((u32(gx) & 7u) << 6u) | ((u32(gy) & 7u) << 3u) | (u32(gz) & 7u);
-    return brick_vel_f16.cells[ci].y >> 16u;
-}
-
-fn is_submerged_interior(pos_sim: vec3f) -> bool {
-    let gc = vec3i(floor(pos_sim));
-    if (gc.x < 1 || gc.x >= box_x - 1 || gc.y < 1 || gc.y >= box_y - 1 || gc.z < 1 || gc.z >= box_z - 1) {
-        return false;
-    }
-    let thr = submerge_thr;
-    return load_mass(gc.x, gc.y, gc.z) >= submerge_center_thr
-        && load_mass(gc.x, gc.y + 1, gc.z) >= thr
-        && load_mass(gc.x, gc.y, gc.z + 1) >= thr
-        && load_mass(gc.x, gc.y, gc.z - 1) >= thr
-        && load_mass(gc.x + 1, gc.y, gc.z) >= thr
-        && load_mass(gc.x - 1, gc.y, gc.z) >= thr;
 }
 
 fn value_to_color(value: f32) -> vec3<f32> {
@@ -161,6 +69,15 @@ fn value_to_color(value: f32) -> vec3<f32> {
     return base_color;
 }
 
+fn pack_visible(rect: u32, speed9: u32) -> u32 {
+    if (is_fluid) {
+        return rect | (min(speed9, 255u) << 24u);
+    }
+    let speed = f32(speed9) * (1.0 / 89.25);
+    let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
+    return pack4x8unorm(vec4f(color, speed * 0.35));
+}
+
 /*WG_DECLS*/
 var<workgroup> wg_base: u32;
 var<workgroup> wg_vis: array<atomic<u32>, 9>;
@@ -180,8 +97,7 @@ fn prepare(
 
     let base_r = uniforms.half_size;
     let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    let radius = select(base_r, fluid_r, is_fluid);
-    let r2_sq = radius * radius * 1.0002;
+    let splat = select(base_r, fluid_r, is_fluid);
     let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), is_fluid);
     let near_cull = mix(0.5, 2.8, submerge);
     let fx = uniforms.projection_matrix[0][0];
@@ -194,11 +110,7 @@ fn prepare(
     var vis_pid = 0u;
     var vis_base_pid = 0u;
     var vis_end_pid = 0u;
-    /*PACKED_PREP_VARS*/
-    var emit_pid = 0u;
     var speed9 = 0u;
-    /*END_PACKED_PREP_VARS*/
-    var emit_packed = 0u;
     var rect = select(0xFF00FF00u, 0x00FC0FC0u, is_fluid);
     var bucket = 0u;
 
@@ -213,15 +125,14 @@ fn prepare(
         if (lid < cnt && pid < cull_params.particle_count) {
             is_visible = true;
             vis_pid = pid;
-            /*PACKED_PREP_LOAD*/
-            emit_pid = pid;
             let raw = particles[pid];
             let pos_sim = unpackPos(raw);
             speed9 = unpackSpeed9(raw);
             let real_position = pos_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
             let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
-            /*END_PACKED_PREP_LOAD*/
             let d = -view_pos.z;
+            let radius = splat;
+            let r2_sq = radius * radius * 1.0002;
 
             if (!(d > near_cull && d - radius <= 50000.0)) {
                 is_visible = false;
@@ -458,7 +369,7 @@ fn prepare(
                                             if (c > front_key) { continue; }
                                             let d_occ = bitcast<f32>(0x7f800000u - ((c & 0x00FFFFFFu) << 7u));
                                             let dz = d_m01 - d_occ;
-                                            if ((!is_fluid || uniforms.scene_id == 8u) && dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
+                                            if (!is_fluid && dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
                                         }
                                         ox0 = min(ox0, px);
                                         ox1 = max(ox1, px);
@@ -521,20 +432,8 @@ fn prepare(
     workgroupBarrier();
 
     if (is_visible) {
-        /*PACKED_PREP_PACK*/
-        if (is_fluid) {
-            let spd8 = min(speed9, 255u);
-            emit_packed = rect | (spd8 << 24u);
-        } else {
-            let speed = f32(speed9) * (1.0 / 89.25);
-            let color = value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0));
-            emit_packed = pack4x8unorm(vec4f(color, speed * 0.35));
-        }
-        /*END_PACKED_PREP_PACK*/
         let slot = wg_base + wg_warp_base[warp_id] + local_slot;
-        /*PACKED_PREP_EMIT*/
-        visible[slot] = VisibleInstance(emit_pid, emit_packed);
-        /*END_PACKED_PREP_EMIT*/
+        visible[slot] = VisibleInstance(vis_pid, pack_visible(rect, speed9));
         if (!is_fluid) {
             rects[slot] = rect;
         }
