@@ -1,6 +1,6 @@
 import * as code from './shaders.js?v=20261224a';
 
-const {UNIFORM,STORAGE,COPY_DST,COPY_SRC}=GPUBufferUsage;
+const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
 const transient='TRANSIENT_ATTACHMENT' in GPUTextureUsage?GPUTextureUsage.TRANSIENT_ATTACHMENT:0;
 
@@ -95,14 +95,14 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const f16Head=f16?'enable f16;\nalias hf=f16;\nalias h3=vec3<f16>;':'alias hf=f32;\nalias h3=vec3f;';
   const mBlend=module(code.blend(half)),mMain=module(f16Head,shared,code.main),mFoam=module(shared,code.foam),mSettle=module(code.settle),mBloom=module(code.bloom),mShrink=module(code.shrink);
   const hdr={format:'rgba16float'};
-  const pShrinkP=dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}});
-  const skyUp=Promise.resolve(sky).then(img=>{
+  let pShrinkP=dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}});
+  let skyUp=Promise.resolve(sky).then(img=>{
     if(dead) {img?.close?.();return;}
     const skyT=dev.createTexture({size:[img.width,img.height],format:'rgba8unorm-srgb',mipLevelCount:levels,usage:T|D|R});
     try {dev.queue.copyExternalImageToTexture({source:img},{texture:skyT},[img.width,img.height]);} finally {img?.close?.();}
     return skyT;
   });
-  const skyReady=Promise.all([pShrinkP,skyUp]).then(([pShrink,skyT])=>{
+  let skyReady=Promise.all([pShrinkP,skyUp]).then(([pShrink,skyT])=>{
     if(dead||!skyT) return;
     const enc=dev.createCommandEncoder(),view=baseMipLevel=>skyT.createView({baseMipLevel,mipLevelCount:1});
     for(let i=1;i<levels;i++) {
@@ -114,7 +114,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     dev.queue.submit([enc.finish()]); return skyT;
   });
   const shapeExt=[];
-  const shapeReady=Promise.resolve(shapes).then(s=>{
+  let shapeReady=Promise.resolve(shapes).then(s=>{
     if(dead) return;
     const bn=meta.grain,nS=s.length/bn**3,shapeT=tex([bn,bn,s.length/bn/bn],'r16float',T|D);
     dev.queue.writeTexture({texture:shapeT},s,{bytesPerRow:bn*2,rowsPerImage:bn},[bn,bn,s.length/bn/bn]);
@@ -148,6 +148,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     draw(module(code.show),'auto',[{format}]),
     skyReady,shapeReady,
   ]).catch(e=>{cleanup();throw e;});
+  pShrinkP=skyUp=skyReady=shapeReady=sky=shapes=adapter=null;
   const group=(layout,...r)=>dev.createBindGroup({layout,entries:r.map((v,binding)=>({binding,resource:v}))});
   const buf=buffer=>({buffer});
   const farView=far.createView(),shapeView=shapeT.createView(),bendView=bendT.createView();
@@ -170,7 +171,11 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const activeB=buffer((bricks+1)*4,STORAGE|COPY_DST),fillB=buffer((bricks+1)*4,STORAGE|COPY_DST);
   const activeArr=new Uint32Array(bricks),fillArr=new Uint32Array(bricks);
   const farBuf=new Uint8Array(bricks),phiState=new Int8Array(bricks);
-  const flowWG=blocks.map(v=>Math.ceil(v/4));
+  const flowWG=blocks.map(v=>Math.ceil(v/4)),fineWG=fine.map(v=>Math.ceil(v/4)),gWG=G.map(v=>v/4);
+  const showF32=new Float32Array(4),settleF32=new Float32Array(4);
+  const tableBytes=bricks*4,wetMax=(bricks+1)*4,flowBpr=(blocks[0]*4+255)&~255,flowOff=(tableBytes+wetMax+255)&~255,coeffOff=flowOff+flowBpr*blocks[1]*blocks[2];
+  const mkStage=sz=>({buf:dev.createBuffer({size:sz,usage:MAP_WRITE|COPY_SRC,mappedAtCreation:true}),size:sz,mapped:true});
+  const stageRing=[];
   const blendGroups=[0,1].map(i=>group(gBlend,buf(mixB),linear,slots[i].phi.createView(),slots[i^1].phi.createView(),
     slots[i].flow.createView(),slots[i^1].flow.createView(),buf(activeB),buf(fillB),phi.createView(),flow.createView()));
   const foamG=group(gFoam,buf(stepB),buf(drops),buf(births),buf(cells),buf(seen),buf(aliveBits));
@@ -219,6 +224,14 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       next.down=[...hv,...v.slice(0,-1)].map(s=>group(pDown.getBindGroupLayout(0),s,linear));
       next.up=v.slice(1).map(s=>group(pUp.getBindGroupLayout(0),s,linear));
       next.show=[0,1].map(i=>group(pShow.getBindGroupLayout(0),hv[i],linear,v[0],buf(showB)));
+      const att=(view,loadOp='clear')=>({view,loadOp,storeOp:'store'}),nearAtt={view:next.nv,depthClearValue:0,depthLoadOp:'clear',depthStoreOp:'discard'};
+      next.mainDesc={colorAttachments:[att(next.cv),att(next.dv)],depthStencilAttachment:nearAtt,timestampWrites:undefined};
+      next.dryDesc={colorAttachments:[att(next.cv),att(next.dv)],timestampWrites:undefined};
+      next.pointsDesc={colorAttachments:[att(next.cv,'load')],depthStencilAttachment:nearAtt,timestampWrites:undefined};
+      next.resolveDesc=hv.map(view=>({colorAttachments:[att(view)],timestampWrites:undefined}));
+      next.downDesc=v.map(view=>({colorAttachments:[att(view)]}));
+      next.upDesc=v.slice(0,-1).map(view=>({colorAttachments:[att(view,'load')]}));
+      next.showDesc={colorAttachments:[att(null)]};
     } catch(e) {
       for(const t of made) t.destroy();
       throw e;
@@ -240,16 +253,38 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       for(const slot of slots) slot.group=undefined;
     }
     s.group??=group(pDecode.getBindGroupLayout(0),buf(wet),buf(tableB),buf(dataB),buf(rank),s.phi.createView());
-    dev.queue.writeBuffer(tableB,0,f.table);
-    dev.queue.writeBuffer(wet,0,f.wet);
-    dev.queue.writeBuffer(dataB,0,f.coeff);
-    dev.queue.writeTexture({texture:s.flow},f.flow,{bytesPerRow:blocks[0]*4,rowsPerImage:blocks[1]},blocks);
-    const enc=dev.createCommandEncoder(),pass=enc.beginComputePass();
+    const need=coeffOff+f.coeff.byteLength;
+    let st=stageRing.find(c=>c.mapped);
+    if(st&&st.size<need) {st.buf.destroy();st=stageRing[stageRing.indexOf(st)]=mkStage(Math.ceil(need*1.25/4)*4);}
+    else if(!st&&stageRing.length<3) {st=mkStage(Math.ceil(need*1.25/4)*4);stageRing.push(st);}
+    const enc=dev.createCommandEncoder();
+    if(st) {
+      const ab=st.buf.getMappedRange(0,need);
+      new Int32Array(ab,0,bricks).set(f.table);
+      new Uint32Array(ab,tableBytes,f.wet.length).set(f.wet);
+      const dst=new Uint32Array(ab,flowOff),src=new Uint32Array(f.flow.buffer,f.flow.byteOffset,bricks);
+      const rw=blocks[0],sw=flowBpr>>2,rows=blocks[1]*blocks[2];
+      if(rw===sw) dst.set(src);
+      else for(let r=0,s0=0,d0=0;r<rows;r++,s0+=rw,d0+=sw) dst.set(src.subarray(s0,s0+rw),d0);
+      new Uint8Array(ab,coeffOff,f.coeff.byteLength).set(f.coeff);
+      st.buf.unmap(); st.mapped=false;
+      enc.copyBufferToBuffer(st.buf,0,tableB,0,tableBytes);
+      enc.copyBufferToBuffer(st.buf,tableBytes,wet,0,f.wet.byteLength);
+      enc.copyBufferToBuffer(st.buf,coeffOff,dataB,0,f.coeff.byteLength);
+      enc.copyBufferToTexture({buffer:st.buf,offset:flowOff,bytesPerRow:flowBpr,rowsPerImage:blocks[1]},{texture:s.flow},blocks);
+    } else {
+      dev.queue.writeBuffer(tableB,0,f.table);
+      dev.queue.writeBuffer(wet,0,f.wet);
+      dev.queue.writeBuffer(dataB,0,f.coeff);
+      dev.queue.writeTexture({texture:s.flow},f.flow,{bytesPerRow:blocks[0]*4,rowsPerImage:blocks[1]},blocks);
+    }
+    const pass=enc.beginComputePass();
     pass.setPipeline(pDecode);
     pass.setBindGroup(0,s.group);
     pass.dispatchWorkgroups(...blocks);
     pass.end();
     dev.queue.submit([enc.finish()]);
+    if(st) st.buf.mapAsync(GPUMapMode.WRITE).then(()=>{if(dead) st.buf.destroy(); else st.mapped=true;},()=>{});
   }
   const has=k=>slots[k&1].k===k;
   const bend=new Float32Array(n3**3*bodies*4),poseBuf=new Float64Array(15);
@@ -437,7 +472,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       pass.dispatchWorkgroups(256,Math.ceil(capacity/65536));
       pass.setPipeline(pGather);
       pass.setBindGroup(0,gatherG);
-      pass.dispatchWorkgroups(...fine.map(v=>Math.ceil(v/4)));
+      pass.dispatchWorkgroups(fineWG[0],fineWG[1],fineWG[2]);
       pass.end();
     }
     if(!fluid&&(dt>0||fresh)) {
@@ -478,6 +513,8 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     dev.queue.submit([enc.finish()]);
   }
   const query=timing&&dev.createQuerySet({type:'timestamp',count:8}),stamps=timing&&buffer(64,GPUBufferUsage.QUERY_RESOLVE|COPY_SRC),read=timing&&buffer(64,GPUBufferUsage.MAP_READ|COPY_DST);
+  const twDescs=timing?[0,1,2,3].map(i=>({querySet:query,beginningOfPassWriteIndex:i*2,endOfPassWriteIndex:i*2+1})):null;
+  const photonPassDesc={timestampWrites:undefined};
   let reading=false,ms={},best={};
   const names=['photons','trace','spray','resolve'];
   const halton=(i,b)=>{let f=1,r=0;for(;i;i=Math.floor(i/b)) {f/=b;r+=f*(i%b);}return r;};
@@ -504,10 +541,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     scene.set([w,h,h/(2*tan),dt],48);
     scene.set([radius,counter,shutter,meta.dx],80);
     scene.set([fluid?0:.75,1/(2*meta.voxel)**3,still>1?1:0,96],84);
-    dev.queue.writeBuffer(showB,0,new Float32Array([canvas.width,canvas.height,.44*brightness,fade]));
+    showF32[0]=canvas.width; showF32[1]=canvas.height; showF32[2]=.44*brightness; showF32[3]=fade;
+    dev.queue.writeBuffer(showB,0,showF32);
     const enc=dev.createCommandEncoder();
     measure=measure&&query&&!reading;
-    const mark=i=>measure?{timestampWrites:{querySet:query,beginningOfPassWriteIndex:i*2,endOfPassWriteIndex:i*2+1}}:{};
     if(dt||fresh||!scene[3]) advance(enc,k,f,dt,spawn);
     dev.queue.writeBuffer(sceneB,0,scene);
     clean=slice>=0&&water===k+f?clean+1:0;
@@ -516,10 +553,12 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     if(photons) {
       const slot=Math.max(0,slice),layers=slice<0?2:1;
       const keep=slice<0?0:clean?1-1/clean:1/3;
-      dev.queue.writeBuffer(settleB,0,new Float32Array([1/1024/(MULT*MULT),photonArea/8192/cellVolume/sun[1],keep,slot]));
+      settleF32[0]=1/1024/(MULT*MULT); settleF32[1]=photonArea/8192/cellVolume/sun[1]; settleF32[2]=keep; settleF32[3]=slot;
+      dev.queue.writeBuffer(settleB,0,settleF32);
       enc.clearBuffer(land,slot*landSize,layers*landSize);
       enc.clearBuffer(glow,slot*glowSize,layers*glowSize);
-      const pass=enc.beginComputePass(mark(0));
+      photonPassDesc.timestampWrites=measure?twDescs[0]:undefined;
+      const pass=enc.beginComputePass(photonPassDesc);
       pass.setPipeline(pPhoton);
       pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,photonG);
       pass.dispatchWorkgroups(LX*MULT/16,LZ*MULT/8,layers);
@@ -527,36 +566,41 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       pass.setPipeline(pGround); pass.setBindGroup(0,groundG);
       pass.dispatchWorkgroups(LX/8,LZ/8);
       pass.setPipeline(pVolume); pass.setBindGroup(0,volumeG);
-      pass.dispatchWorkgroups(...G.map(v=>v/4));
+      pass.dispatchWorkgroups(gWG[0],gWG[1],gWG[2]);
       pass.end();
     } else ms.photons=0;
     const t=targets;
     flip^=1;
-    const near={view:t.nv,depthClearValue:0,depthLoadOp:'clear',depthStoreOp:'discard'};
-    const full=(views,i,load='clear',depthStencilAttachment)=>enc.beginRenderPass({colorAttachments:views.map(view=>({view,loadOp:load,storeOp:'store'})),depthStencilAttachment,...(i===undefined?{}:mark(i))});
-    let pass=full([t.cv,t.dv],1,'clear',fluid?near:undefined);
+    const firstDesc=fluid?t.mainDesc:t.dryDesc;
+    firstDesc.timestampWrites=measure?twDescs[1]:undefined;
+    let pass=enc.beginRenderPass(firstDesc);
     pass.setPipeline(fluid?pMain:pDry); pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,mainG); pass.draw(3);
     if(fluid) {
       pass.setPipeline(pSpray); pass.setBindGroup(1,sprayG); pass.drawIndirect(seen,0);
     }
     pass.end();
     if(!fluid) {
-      pass=full([t.cv],2,'load',near);
+      t.pointsDesc.timestampWrites=measure?twDescs[2]:undefined;
+      pass=enc.beginRenderPass(t.pointsDesc);
       pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,t.points);
       pass.setPipeline(pPoint); pass.draw(3*count);
       pass.setPipeline(pFly); pass.drawIndirect(seen,0); pass.end();
     }
-    pass=full([t.hv[flip]],3);
+    const rDesc=t.resolveDesc[flip];
+    rDesc.timestampWrites=measure?twDescs[3]:undefined;
+    pass=enc.beginRenderPass(rDesc);
     pass.setPipeline(pResolve); pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,t.resolve[flip]); pass.draw(3); pass.end();
-    t.v.forEach((v,i)=>{
-      pass=full([v]);
+    for(let i=0;i<t.downDesc.length;i++) {
+      pass=enc.beginRenderPass(t.downDesc[i]);
       pass.setPipeline(pDown); pass.setBindGroup(0,t.down[i?i+1:flip]); pass.draw(3); pass.end();
-    });
-    for(let i=t.v.length-2;i>=0;i--) {
-      pass=full([t.v[i]],undefined,'load');
+    }
+    for(let i=t.upDesc.length-1;i>=0;i--) {
+      pass=enc.beginRenderPass(t.upDesc[i]);
       pass.setPipeline(pUp); pass.setBindGroup(0,t.up[i]); pass.draw(3); pass.end();
     }
-    pass=full([ctx.getCurrentTexture().createView()]);
+    t.showDesc.colorAttachments[0].view=ctx.getCurrentTexture().createView();
+    pass=enc.beginRenderPass(t.showDesc);
+    t.showDesc.colorAttachments[0].view=null;
     pass.setPipeline(pShow); pass.setBindGroup(0,t.show[flip]); pass.draw(3); pass.end();
     if(measure) {
       enc.resolveQuerySet(query,0,8,stamps,0);

@@ -47,12 +47,12 @@ async function asset(name) {
   return r;
 }
 let onMeta,failMeta,onShapes,failShapes;
-const shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
+let shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
 const onMsg=data=>{
   if(data.meta) {const r=onMeta;onMeta=failMeta=null;r?.(data.meta);}
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
   else if('shapesError' in data) {const r=failShapes;onShapes=failShapes=null;r?.(Error(data.shapesError));}
-  else if(data.error) {if(failMeta) {const r=failMeta;onMeta=failMeta=null;r(Error(data.error));} else fail(Error(data.error));}
+  else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; if(failMeta) {const r=failMeta;onMeta=failMeta=null;r(Error(data.error||'Decode failed'));} else fail(Error(data.error||'Decode failed'));}
   else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);wake();}
 };
 worker.onmessage=({data})=>onMsg(data);
@@ -270,10 +270,12 @@ try {
   if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Chrome.');
   if(boot?.workerError) throw Error('Could not load decode.js');
   note('Loading');
-  const s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
+  let s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
   skyP=null;
-  const shapesReady=Promise.all([ready,shapesMsg]).then(([m,s])=>{m.reach=s.reachNorm.map(r=>r*2*m.half*1.12+.02);return s.shapes;});
+  let shapesReady=Promise.all([ready,shapesMsg]).then(([m,sh])=>{m.reach=sh.reachNorm.map(r=>r*2*m.half*1.12+.02);return sh.shapes;});
   gpu=await renderer(canvas,ready,s,shapesReady,boot?.adapterP);
+  s=shapesReady=shapesMsg=null;
+  if(boot) boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
   if(failed) {gpu.dev.destroy();throw 0;}
   const rawLook=gpu.look;
   gpu.look=v=>{rawLook(v);idle=0;wake();};

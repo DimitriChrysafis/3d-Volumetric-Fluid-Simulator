@@ -37,21 +37,25 @@ fn bake_static_cover(
     let f2w = hiz_params.fmin2_w;
     let f2h = hiz_params.pad_h >> 1u;
     if (bx < f2w && by < f2h) {
-        let x0 = bx << 1u;
-        let y0 = by << 1u;
-        let w = hiz_params.w;
-        let h = hiz_params.h;
+        let td = textureDimensions(cached_depth_tex);
+        let half_hiz = hiz_params.w < td.x;
+        let w = td.x;
+        let h = td.y;
+        let step = select(2u, 4u, half_hiz);
+        let x0 = bx * step;
+        let y0 = by * step;
         var key = 0u;
-        if (x0 + 1u < w && y0 + 1u < h) {
+        if (x0 + step - 1u < w && y0 + step - 1u < h) {
             let ix0 = i32(x0);
-            let ix1 = ix0 + 1;
             let ty0 = i32(h - 1u - y0);
-            let ty1 = ty0 - 1;
-            let hw00 = textureLoad(cached_depth_tex, vec2i(ix0, ty0), 0);
-            let hw10 = textureLoad(cached_depth_tex, vec2i(ix1, ty0), 0);
-            let hw01 = textureLoad(cached_depth_tex, vec2i(ix0, ty1), 0);
-            let hw11 = textureLoad(cached_depth_tex, vec2i(ix1, ty1), 0);
-            let hw_min = min(min(hw00, hw10), min(hw01, hw11));
+            let n = i32(step);
+            var hw_min = 1.0;
+            for (var dy = 0; dy < n; dy++) {
+                let ty = ty0 - dy;
+                for (var dx = 0; dx < n; dx++) {
+                    hw_min = min(hw_min, textureLoad(cached_depth_tex, vec2i(ix0 + dx, ty), 0));
+                }
+            }
             if (hw_min > 1e-6) {
                 let d_max = uniforms.projection_matrix[3][2] / (hw_min + uniforms.projection_matrix[2][2]);
                 let d_safe = max(0.01, d_max * 1.0001 + 0.08);

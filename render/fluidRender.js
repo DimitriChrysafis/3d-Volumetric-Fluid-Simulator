@@ -1038,8 +1038,11 @@ export class FluidRenderer {
     }
 
     _updateHiZLayout(w, h) {
-        const padW = Math.max(64, Math.ceil(w / 64) * 64);
-        const padH = Math.max(64, Math.ceil(h / 64) * 64);
+        const hizScale = (w > 2048 || h > 1400) && w >= 64 && h >= 64 ? 2 : 1;
+        const hw = Math.ceil(w / hizScale);
+        const hh = Math.ceil(h / hizScale);
+        const padW = Math.max(64, Math.ceil(hw / 64) * 64);
+        const padH = Math.max(64, Math.ceil(hh / 64) * 64);
         const coarseW = padW >> 2;
         const coarseH = padH >> 2;
         const superW = padW >> 4;
@@ -1068,8 +1071,8 @@ export class FluidRenderer {
         }
 
         const p = this.hiZParamsData;
-        p[0] = w;
-        p[1] = h;
+        p[0] = hw;
+        p[1] = hh;
         p[2] = padW;
         p[3] = padH;
         p[4] = coarseW;

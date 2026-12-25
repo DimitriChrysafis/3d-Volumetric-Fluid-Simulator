@@ -71,15 +71,18 @@ fn make_cone(lo: vec3f, hi: vec3f, zmin: f32, r: f32, fx: f32, fy: f32, inv_w2: 
     let bp1 = select(select(vec4f(0.0), vec4f(-ay, cam_sim.y - lo.y), cam_sim.y > lo.y), vec4f(ay, hi.y - cam_sim.y), cam_sim.y < lo.y);
     let bp2 = select(select(vec4f(0.0), vec4f(-az, cam_sim.z - lo.z), cam_sim.z > lo.z), vec4f(az, hi.z - cam_sim.z), cam_sim.z < lo.z);
 
+    let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
+    let c_base = select(0.47, 0.22, half_hiz);
+    let c_span = select(3.06, 3.56, half_hiz);
     let inv_fx = 1.0 / fx;
     let inv_fy = 1.0 / fy;
     let r_pad = 1.005 * r / zmin;
     let dx_tile = 4.0 * inv_w2 * inv_fx;
     let dy_tile = 4.0 * inv_h2 * inv_fy;
-    let wx_span = 3.06 * inv_w2 * inv_fx + 2.0 * r_pad;
-    let wy_span = 3.06 * inv_h2 * inv_fy + 2.0 * r_pad;
-    let vx_base = (0.47 * inv_w2 - 1.0) * inv_fx - r_pad;
-    let vy_base = (0.47 * inv_h2 - 1.0) * inv_fy - r_pad;
+    let wx_span = c_span * inv_w2 * inv_fx + 2.0 * r_pad;
+    let wy_span = c_span * inv_h2 * inv_fy + 2.0 * r_pad;
+    let vx_base = (c_base * inv_w2 - 1.0) * inv_fx - r_pad;
+    let vy_base = (c_base * inv_h2 - 1.0) * inv_fy - r_pad;
 
     let fpc = vec3f(
         max(fp0.x, 0.0) * wx_span + max(fp0.y, 0.0) * wy_span - fp0.z,
@@ -235,16 +238,19 @@ fn bin_cull(
             ny1 = max(ny1, ey);
         }
 
-        let wf = f32(hiz_params.w);
-        let hf = f32(hiz_params.h);
+        let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
+        let wf = select(f32(hiz_params.w), 0.5 / uniforms.texel_size.x, half_hiz);
+        let hf = select(f32(hiz_params.h), 0.5 / uniforms.texel_size.y, half_hiz);
         let inv_w2 = 2.0 / wf;
         let inv_h2 = 2.0 / hf;
         let pad_x = abs(fx) * r / zmin + 0.025 * inv_w2 + 1e-4;
         let pad_y = abs(fy) * r / zmin + 0.025 * inv_h2 + 1e-4;
-        let cpx0 = max(0, i32(ceil(((nx0 - pad_x) * 0.5 + 0.5) * wf - 0.52)));
-        let cpx1 = min(i32(hiz_params.w) - 1, i32(floor(((nx1 + pad_x) * 0.5 + 0.5) * wf - 0.48)));
-        let cpy0 = max(0, i32(ceil(((ny0 - pad_y) * 0.5 + 0.5) * hf - 0.52)));
-        let cpy1 = min(i32(hiz_params.h) - 1, i32(floor(((ny1 + pad_y) * 0.5 + 0.5) * hf - 0.48)));
+        let edge_lo = select(0.52, 0.77, half_hiz);
+        let edge_hi = select(0.48, 0.23, half_hiz);
+        let cpx0 = max(0, i32(ceil(((nx0 - pad_x) * 0.5 + 0.5) * wf - edge_lo)));
+        let cpx1 = min(i32(hiz_params.w) - 1, i32(floor(((nx1 + pad_x) * 0.5 + 0.5) * wf - edge_hi)));
+        let cpy0 = max(0, i32(ceil(((ny0 - pad_y) * 0.5 + 0.5) * hf - edge_lo)));
+        let cpy1 = min(i32(hiz_params.h) - 1, i32(floor(((ny1 + pad_y) * 0.5 + 0.5) * hf - edge_hi)));
         if (cpx0 > cpx1 || cpy0 > cpy1) { return; }
 
         var cx0 = u32(cpx0) >> 2u;

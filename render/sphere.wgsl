@@ -73,26 +73,31 @@ fn mark_particle(pid: u32) {
     let rx = abs_fx_r * inv_d;
     let ry = abs_fy_r * inv_d;
 
-    let wf = f32(hiz_params.w);
-    let hf = f32(hiz_params.h);
+    let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
+    let wf = select(f32(hiz_params.w), 0.5 / uniforms.texel_size.x, half_hiz);
+    let hf = select(f32(hiz_params.h), 0.5 / uniforms.texel_size.y, half_hiz);
+    let hiz_pad = select(0.02, 0.26, half_hiz);
+    let max_hx = i32(select(hiz_params.w, u32(floor(wf)), half_hiz)) - 1;
+    let max_hy = i32(select(hiz_params.h, u32(floor(hf)), half_hiz)) - 1;
     let rx_px = rx * wf * 0.5;
     let ry_px = ry * hf * 0.5;
     let min_r = min(rx_px, ry_px);
+    if (half_hiz && min_r <= 0.26) { return; }
     let cx = (nx * 0.5 + 0.5) * wf;
     let cy = (ny * 0.5 + 0.5) * hf;
     let max_key = select(depth_key(max(0.501, d - radius * 0.99)), depth_key(max(0.501, d - radius) + 0.01), is_fluid);
     let px_i = i32(floor(cx));
     let py_i = i32(floor(cy));
 
-    if (min_r < 12.0 && px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
+    if (min_r < select(12.0, 6.0, half_hiz) && px_i >= 0 && px_i <= max_hx && py_i >= 0 && py_i <= max_hy) {
         let sc = static_cover[u32(py_i >> 1u) * hiz_params.fmin2_w + u32(px_i >> 1u)];
         if (sc != 0u && (hiz_params.gen_base | sc) >= max_key) { return; }
     }
 
     if (min_r < 0.50) {
-        if (px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
-            let dx = (abs(f32(px_i) + 0.5 - cx) + 0.02) / max(rx_px, 1e-4);
-            let dy = (abs(f32(py_i) + 0.5 - cy) + 0.02) / max(ry_px, 1e-4);
+        if (px_i >= 0 && px_i <= max_hx && py_i >= 0 && py_i <= max_hy) {
+            let dx = (abs(f32(px_i) + 0.5 - cx) + hiz_pad) / max(rx_px, 1e-4);
+            let dy = (abs(f32(py_i) + 0.5 - cy) + hiz_pad) / max(ry_px, 1e-4);
             let r2 = dx * dx + dy * dy;
             if (r2 < 0.985) {
                 let idx = u32(py_i) * pw + u32(px_i);
@@ -224,9 +229,9 @@ fn mark_particle(pid: u32) {
     }
 
     let px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
-    let px1 = min(i32(hiz_params.w) - 1, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
+    let px1 = min(max_hx, min(i32(floor(cx + rx_px - 0.48)), px_i + 8));
     let py0 = max(0, max(i32(ceil(cy - ry_px - 0.52)), py_i - 8));
-    let py1 = min(i32(hiz_params.h) - 1, min(i32(floor(cy + ry_px - 0.48)), py_i + 8));
+    let py1 = min(max_hy, min(i32(floor(cy + ry_px - 0.48)), py_i + 8));
     if (px0 > px1 || py0 > py1) { return; }
     let ccx = clamp(px_i, px0, px1);
     let ccy = clamp(py_i, py0, py1);
@@ -236,10 +241,10 @@ fn mark_particle(pid: u32) {
     if (is_fluid) {
         let inv_ry = 1.0 / ry_px;
         for (var py = py0; py <= py1; py++) {
-            let dy_far = (abs(f32(py) + 0.5 - cy) + 0.02) * inv_ry;
+            let dy_far = (abs(f32(py) + 0.5 - cy) + hiz_pad) * inv_ry;
             let dy2 = dy_far * dy_far;
             if (dy2 >= 0.984) { continue; }
-            let x_span = sqrt(0.984 - dy2) * rx_px - 0.02;
+            let x_span = sqrt(0.984 - dy2) * rx_px - hiz_pad;
             if (x_span <= 0.0) { continue; }
             let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
             let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
@@ -256,16 +261,16 @@ fn mark_particle(pid: u32) {
         let inv_rx = 1.0 / rx_px;
         let inv_ry = 1.0 / ry_px;
         for (var py = py0; py <= py1; py++) {
-            let dy_far = (abs(f32(py) + 0.5 - cy) + 0.02) * inv_ry;
+            let dy_far = (abs(f32(py) + 0.5 - cy) + hiz_pad) * inv_ry;
             let dy2 = dy_far * dy_far;
             if (dy2 >= 0.985) { continue; }
-            let x_span = sqrt(0.985 - dy2) * rx_px - 0.02;
+            let x_span = sqrt(0.985 - dy2) * rx_px - hiz_pad;
             if (x_span <= 0.0) { continue; }
             let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
             let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
             let row = u32(py) * pw;
             for (var px = rx0; px <= rx1; px++) {
-                let dx_far = (abs(f32(px) + 0.5 - cx) + 0.02) * inv_rx;
+                let dx_far = (abs(f32(px) + 0.5 - cx) + hiz_pad) * inv_rx;
                 let r2_far = dx_far * dx_far + dy2;
                 if (r2_far >= 0.985) { continue; }
                 let idx = row + u32(px);

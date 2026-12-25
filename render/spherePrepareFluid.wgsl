@@ -41,8 +41,11 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             let near_cull = mix(0.5, 2.8, submerge);
             let fx = uniforms.projection_matrix[0][0];
             let fy = uniforms.projection_matrix[1][1];
-            let wf = f32(hiz_params.w);
-            let hf = f32(hiz_params.h);
+            let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
+            let wf = select(f32(hiz_params.w), 0.5 / uniforms.texel_size.x, half_hiz);
+            let hf = select(f32(hiz_params.h), 0.5 / uniforms.texel_size.y, half_hiz);
+            let edge_lo = select(0.52, 0.77, half_hiz);
+            let edge_hi = select(0.48, 0.23, half_hiz);
             let raw = particles[pid];
             let pos_sim = unpackPos(raw);
             let spd8 = min(raw.y >> 23u, 255u);
@@ -63,10 +66,10 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                         let cy = (ny * 0.5 + 0.5) * hf;
                         let rx_px = rx * wf * 0.5;
                         let ry_px = ry * hf * 0.5;
-                        var px0 = max(0, i32(ceil(cx - rx_px - 0.52)));
-                        var px1 = min(i32(hiz_params.w) - 1, i32(floor(cx + rx_px - 0.48)));
-                        var py0 = max(0, i32(ceil(cy - ry_px - 0.52)));
-                        var py1 = min(i32(hiz_params.h) - 1, i32(floor(cy + ry_px - 0.48)));
+                        var px0 = max(0, i32(ceil(cx - rx_px - edge_lo)));
+                        var px1 = min(i32(hiz_params.w) - 1, i32(floor(cx + rx_px - edge_hi)));
+                        var py0 = max(0, i32(ceil(cy - ry_px - edge_lo)));
+                        var py1 = min(i32(hiz_params.h) - 1, i32(floor(cy + ry_px - edge_hi)));
                         if (px0 > px1 || py0 > py1) {
                             keep = false;
                         } else {
@@ -197,8 +200,16 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         let radius = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
         let fx = uniforms.projection_matrix[0][0];
         let fy = uniforms.projection_matrix[1][1];
-        let wf = f32(hiz_params.w);
-        let hf = f32(hiz_params.h);
+        let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
+        let wf = select(f32(hiz_params.w), 0.5 / uniforms.texel_size.x, half_hiz);
+        let hf = select(f32(hiz_params.h), 0.5 / uniforms.texel_size.y, half_hiz);
+        let f2_pad = select(0.52, 0.77, half_hiz);
+        let f2_lo = select(1.5, 1.75, half_hiz);
+        let f2_hi = select(0.5, 0.25, half_hiz);
+        let near_pad = select(0.02, 0.27, half_hiz);
+        let span_pad = select(0.025, 0.275, half_hiz);
+        let rect_lo = select(-RECT_PAD_PX, 0.1875, half_hiz);
+        let rect_hi = select(1.0 + RECT_PAD_PX, 0.8125, half_hiz);
         let gen_base = hiz_params.gen_base;
         var do_fine = false;
         var px0 = 0; var px1 = 0; var py0 = 0; var py1 = 0;
@@ -228,11 +239,13 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             let inv_rx = 1.0 / max(rx_px, 1e-4);
             let inv_ry = 1.0 / max(ry_px, 1e-4);
             var fmin2_open = true;
-            if ((px1 - px0) > 2 || (py1 - py0) > 2) {
+            {
                 let f2_off = hiz_params.off_fmin2; let f2w = hiz_params.fmin2_w;
                 let f2x0 = px0 >> 1u; let f2x1 = px1 >> 1u;
                 let f2y0 = py0 >> 1u; let f2y1 = py1 >> 1u;
-                if ((f2x1 - f2x0) <= 1 && (f2y1 - f2y0) <= 1) {
+                if (f2x0 == f2x1 && f2y0 == f2y1) {
+                    fmin2_open = hiz[f2_off + u32(f2y0) * f2w + u32(f2x0)] <= front_key;
+                } else if ((f2x1 - f2x0) <= 1 && (f2y1 - f2y0) <= 1) {
                     let br0 = f2_off + u32(f2y0) * f2w;
                     let br1 = br0 + select(0u, f2w, f2y1 != f2y0);
                     let m00 = hiz[br0 + u32(f2x0)] <= front_key;
@@ -250,12 +263,12 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 } else {
                     var bx2_0 = i32(hiz_params.w); var bx2_1 = -1; var by2_0 = i32(hiz_params.h); var by2_1 = -1;
                     for (var fy2 = f2y0; fy2 <= f2y1; fy2++) {
-                        let dy_f2 = max(0.0, abs(f32(fy2 << 1u) + 1.0 - cy) - 0.52) * inv_ry;
+                        let dy_f2 = max(0.0, abs(f32(fy2 << 1u) + 1.0 - cy) - f2_pad) * inv_ry;
                         let dy2 = dy_f2 * dy_f2;
                         if (dy2 >= 1.0) { continue; }
                         let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + 0.025;
-                        let rx2_0 = max(f2x0, i32(ceil((cx - x_span - 1.5) * 0.5)));
-                        let rx2_1 = min(f2x1, i32(floor((cx + x_span - 0.5) * 0.5)));
+                        let rx2_0 = max(f2x0, i32(ceil((cx - x_span - f2_lo) * 0.5)));
+                        let rx2_1 = min(f2x1, i32(floor((cx + x_span - f2_hi) * 0.5)));
                         let brow = f2_off + u32(fy2) * f2w;
                         for (var fx2 = rx2_0; fx2 <= rx2_1; fx2++) {
                             if (hiz[brow + u32(fx2)] <= front_key) {
@@ -277,15 +290,15 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 let pw = hiz_params.pad_w;
                 var ox0 = i32(hiz_params.w); var ox1 = -1; var oy0 = i32(hiz_params.h); var oy1 = -1;
                 for (var py = py0; py <= py1; py++) {
-                    let dy_near = max(0.0, abs(f32(py) + 0.5 - cy) - 0.02) * inv_ry;
+                    let dy_near = max(0.0, abs(f32(py) + 0.5 - cy) - near_pad) * inv_ry;
                     let dy2 = dy_near * dy_near;
                     if (dy2 >= 1.0) { continue; }
-                    let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + 0.025;
+                    let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + span_pad;
                     let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
                     let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
                     let row = u32(py) * pw;
                     for (var px = rx0; px <= rx1; px++) {
-                        let dx_near = max(0.0, abs(f32(px) + 0.5 - cx) - 0.02) * inv_rx;
+                        let dx_near = max(0.0, abs(f32(px) + 0.5 - cx) - near_pad) * inv_rx;
                         let r2_near = dx_near * dx_near + dy2;
                         if (r2_near >= 1.0) { continue; }
                         let c = hiz[row + u32(px)];
@@ -297,8 +310,8 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                     is_visible = false;
                 } else if (rx_px >= 1e-4 && ry_px >= 1e-4) {
                     let c0 = vec2f(cx, cy); let sc = vec2f(inv_rx, inv_ry);
-                    let lo = clamp((vec2f(f32(ox0), f32(oy0)) - RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
-                    let hi = clamp((vec2f(f32(ox1 + 1), f32(oy1 + 1)) + RECT_PAD_PX - c0) * sc, vec2f(-1.0), vec2f(1.0));
+                    let lo = clamp((vec2f(f32(ox0), f32(oy0)) + rect_lo - c0) * sc, vec2f(-1.0), vec2f(1.0));
+                    let hi = clamp((vec2f(f32(ox1), f32(oy1)) + rect_hi - c0) * sc, vec2f(-1.0), vec2f(1.0));
                     let ql6 = vec2u(clamp(floor((lo + 1.0) * 31.5 - 0.05), vec2f(0.0), vec2f(63.0)));
                     let qh6 = vec2u(clamp(ceil((hi + 1.0) * 31.5 + 0.05), vec2f(0.0), vec2f(63.0)));
                     rect = ql6.x | (qh6.x << 6u) | (ql6.y << 12u) | (qh6.y << 18u);
