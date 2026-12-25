@@ -185,9 +185,9 @@ export class MLSMPMSimulator {
         ]);
 
         const createModule = (label, code) => this.device.createShaderModule({ label, code });
-        const createPipeline = (label, module, entryPoint, constants) => this.device.createComputePipelineAsync({
+        const createPipeline = (label, module, entryPoint, constants) => window.loader.track('shaders', this.device.createComputePipelineAsync({
             label, layout: 'auto', compute: { module, entryPoint, constants },
-        });
+        }));
         const clearGridModule = createModule('clearGrid', clearGrid);
         const allocBricksModule = createModule('allocBricks', allocBricks);
         const updateGridModule = createModule('updateGrid', sceneSdf + '\n' + updateGrid);

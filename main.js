@@ -227,6 +227,7 @@ function rayWoodBlockIntersect(ro, rd, blk, trig) {
 }
 
 function fail(error) {
+  window.loader.hide();
   console.error(error);
   document.getElementById('error-message').style.display = 'block';
   document.getElementById('error-reason').textContent = error.message || String(error);
@@ -1487,6 +1488,7 @@ export async function main(adapter) {
     started = true;
     applyCanvasResolution();
     if (!document.hidden) scheduleFrame();
+    requestAnimationFrame(() => device.queue.onSubmittedWorkDone().then(window.loader.hide));
     const loadDat = window.__loadDat;
     delete window.__loadDat;
     if (window.dat) initGui();

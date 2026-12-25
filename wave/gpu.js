@@ -110,14 +110,15 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const shared=code.shared(meta);
   const module=(...s)=>dev.createShaderModule({code:s.join('\n')});
   const pipe=(l)=>dev.createPipelineLayout({bindGroupLayouts:l});
-  const compute=(module,entryPoint,l='auto',constants)=>dev.createComputePipelineAsync({layout:l==='auto'?l:pipe(l),compute:{module,entryPoint,constants}});
-  const draw=(module,l,targets,entry='fs',extra={})=>dev.createRenderPipelineAsync({
-    layout:l==='auto'?l:pipe(l),vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:entry,targets},primitive:{topology:'triangle-list'},...extra});
+  const track=p=>window.loader.track('shaders',p);
+  const compute=(module,entryPoint,l='auto',constants)=>track(dev.createComputePipelineAsync({layout:l==='auto'?l:pipe(l),compute:{module,entryPoint,constants}}));
+  const draw=(module,l,targets,entry='fs',extra={})=>track(dev.createRenderPipelineAsync({
+    layout:l==='auto'?l:pipe(l),vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:entry,targets},primitive:{topology:'triangle-list'},...extra}));
   const f16Head=f16?'enable f16;\nalias hf=f16;\nalias h3=vec3<f16>;':'alias hf=f32;\nalias h3=vec3f;';
   const mBlend=module(code.blend(halfStore?half:null,phiBpr>>2)),mMain=module(f16Head,shared,code.main),mFoam=module(shared,code.foam),mSettle=module(code.settle(directSettle?null:{LX,LZ,landStride:landBpr>>2,G,glowStride:glowBpr>>2})),mBloom=module(code.bloom),mShrink=module(code.shrink);
   const rg11=dev.features.has('rg11b10ufloat-renderable')?'rg11b10ufloat':'rgba16float';
   const hdr={format:'rgba16float'},bloomFmt={format:rg11};
-  let pShrinkP=dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}});
+  let pShrinkP=track(dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}}));
   let skyUp=Promise.resolve(sky).then(img=>{
     if(dead) {img?.close?.();return;}
     const skyT=dev.createTexture({size:[img.width,img.height],format:'rgba8unorm-srgb',mipLevelCount:levels,usage:T|D|R});

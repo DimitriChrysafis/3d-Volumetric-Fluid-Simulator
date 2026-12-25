@@ -203,6 +203,28 @@
         }
         #status span { display: block; }
         body.demo #status { color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7); }
+        #loader {
+            position: fixed;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            background: #f8fafc;
+            pointer-events: none;
+            z-index: 90;
+        }
+        #loader.over { background: none; }
+        #loader.gone { opacity: 0; visibility: hidden; transition: opacity 250ms 150ms, visibility 0s 400ms; }
+        #loader div { position: relative; width: 64px; height: 92px; animation: appear 150ms 100ms both; }
+        #loader.over div { animation-delay: 400ms; }
+        #loader.gone div { animation: none; }
+        #loader span { position: absolute; inset: 0; overflow: hidden; background: #f8fafc; clip-path: path('M32 2C32 2 61 41 61 61A29 29 0 0 1 3 61C3 41 32 2 32 2Z'); }
+        #loader b { position: absolute; inset: 0; transform: translateY(100%); transition: transform 400ms ease-out; }
+        #loader i { position: absolute; inset: -5px -64px 0 0; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='110'%3E%3Cpath d='M0 5Q16 0 32 5T64 5V110H0Z' fill='%232fa1d6'/%3E%3C/svg%3E") repeat-x; animation: drift 1.6s linear infinite; }
+        #loader.gone i { animation-play-state: paused; }
+        #loader svg { position: absolute; inset: 0; fill: none; stroke: #333; stroke-width: 1.5; }
+        @keyframes appear { from { opacity: 0; } }
+        @keyframes drift { to { transform: translateX(-64px); } }
+        @media (prefers-reduced-motion: reduce) { #loader i { animation: none; } }
         .dg.ac { z-index: 100 !important; }
         body.demo .dg.ac { right: auto !important; top: calc(48px + env(safe-area-inset-top, 0px)); left: env(safe-area-inset-left, 0px); }
         body.demo .dg.main.a { float: left; margin: 0 0 0 15px; }
@@ -223,7 +245,7 @@
             body.demo .dg.ac { top: calc(84px + env(safe-area-inset-top, 0px)) !important; }
             body.demo .dg.main { max-height: calc(100dvh - 100px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
         }
-        body.bare :is(.hud-pill, #bar, #status, #back-link, #crosshair) { display: none !important; }
+        body.bare :is(.hud-pill, #bar, #status, #back-link, #crosshair, #loader) { display: none !important; }
     </style>
 </head>
 <body>
@@ -257,12 +279,52 @@
     <div id="status"><span id="fps-badge"></span><span id="particle-counter"></span></div>
     <a id="back-link" href="https://dimitrichrysafis.github.io/">Back</a>
     <canvas id="fluidCanvas" tabindex="0"></canvas>
+    <div id="loader" role="status" aria-label="Loading">
+        <div>
+            <span><b><i></i></b></span>
+            <svg viewBox="0 0 64 92"><path d="M32 2C32 2 61 41 61 61A29 29 0 0 1 3 61C3 41 32 2 32 2Z"/></svg>
+        </div>
+    </div>
     <script type="module">
         const params = new URLSearchParams(location.search);
         const name = ['waves', 'dambreak'].find(v => v === params.get('scene'));
         const hud = params.get('hud') !== '0';
         if (!hud) document.body.classList.add('bare');
         if (name) document.title = name === 'waves' ? 'Wave Tank' : 'Dam Break';
+        const loader = window.loader = (() => {
+            const box = document.getElementById('loader'), water = box.querySelector('b');
+            const jobs = { files: [0, 0, 0.4], shaders: [0, 0, 0.5] };
+            let level = 0;
+            const fill = v => {
+                if (v <= level) return;
+                level = v;
+                water.style.transform = `translateY(${100 - 100 * v}%)`;
+            };
+            return {
+                fill,
+                track(kind, promise) {
+                    const job = jobs[kind];
+                    const done = () => {
+                        job[0]++;
+                        if (!box.className) fill(Object.values(jobs).reduce((sum, [n, all, part]) => sum + (all && n / all * part), 0));
+                    };
+                    job[1]++;
+                    promise.then(done, done);
+                    return promise;
+                },
+                show() {
+                    if (!box.classList.contains('gone')) return;
+                    level = -1;
+                    fill(0);
+                    box.className = 'over';
+                },
+                hide() {
+                    if (box.classList.contains('gone')) return;
+                    fill(1);
+                    box.classList.add('gone');
+                },
+            };
+        })();
         const demos = {
             dambreak10: { dir: './dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
             dambreak40: { dir: './dam_40m/', max3d: 456, buf: 64, mb: 354, mb1: 313 },
@@ -309,6 +371,7 @@
         };
         const menuFits = (a, id) => hardFits(a, id) && (id === 'dambreak10' || (a.features.has('texture-formats-tier1') ? demos[id].mb1 : demos[id].mb) * 1048576 <= a.limits.maxBufferSize * 1.85);
         const fail = reason => {
+            loader.hide();
             document.getElementById('error-message').style.display = 'block';
             document.getElementById('error-reason').textContent = reason;
         };
@@ -363,7 +426,7 @@
                     }
                     boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return r.blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
                     boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
-                    for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) p?.catch(() => {});
+                    for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
                     import('./wave/main.js?v=20261225b').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
                 } catch (e) {
@@ -373,7 +436,7 @@
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, fetch(`./${p}.wgsl?v=20261225b`).then(r => r.ok ? r.text() : null, () => null));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261225b`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
                     './main.js?v=20261225b', './camera.js?v=20261225b', './mls-mpm/mls-mpm.js?v=20261225b',
@@ -418,6 +481,7 @@
             if (!adapter) {
                 river?.catch?.(() => {});
                 delete window.__wgsl;
+                loader.hide();
                 const video = document.getElementById('film');
                 video.hidden = false;
                 video.autoplay = true;

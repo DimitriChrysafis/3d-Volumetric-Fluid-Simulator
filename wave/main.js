@@ -2,6 +2,7 @@ import { Camera } from '../camera.js?v=20261225b';
 import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225b';
 import { renderer } from './gpu.js?v=20261225b';
 
+const {loader}=window;
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
 const scene={
@@ -47,7 +48,7 @@ function fail(e,{reload=false,trySmall=false}={}) {
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
   worker.terminate();
   if(gpu) {try{gpu.dev.destroy();}catch{} gpu=null;}
-  note('');
+  loader.hide();
   $('error-message').style.display='block';
   $('error-reason').textContent=e?.message??e;
   const rb=$('error-reload'),sm=$('error-small');
@@ -193,7 +194,7 @@ function seek(v,lead=75) {
   settings.time=t;
   gui.time?.updateDisplay();
   const k=frame(t);
-  warming={k:Math.max(0,k-lead),to:k,start:true};
+  warming={k:Math.max(0,k-lead),from:Math.max(0,k-lead),to:k,start:true};
   gen++;
   cache.clear();
   pending.clear();
@@ -217,7 +218,6 @@ function applyAuto(next) {
   needResize=true;
   wake();
 }
-function note(text) {$('particle-counter').textContent=text;}
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
   for(let n=0;n<8&&warming.k<warming.to;n++) {
@@ -236,7 +236,10 @@ function warm() {
 }
 function loading(v) {
   if(v) {frames=0;since=lastTime;wakeSkip=true;gov.skipNext();}
-  if(v!==busy) {busy=v;note(v?'Loading':'');}
+  busy=v;
+  if(!v) return;
+  loader.show();
+  loader.fill(warming?(warming.k-warming.from)/(warming.to+1-warming.from):.5);
 }
 function tick(now) {
   raf=0;
@@ -291,6 +294,8 @@ function stepFrame(now) {
       if(!inFlight&&needLoop()) wake();
     },()=>{if(gpu===gRef) inFlight=Math.max(0,inFlight-1);});
   }
+  if(!firstOnly) loader.hide();
+  if(firstOnly||!since) {frames=0;since=now;}
   if(playing) {frames++;settings.time=t;if(frames%6===0) gui.time?.updateDisplay();}
   for(const r of waiting.splice(0)) r();
   if(playing&&now-since>500) {
@@ -330,13 +335,13 @@ function onLost() {
   lost=true; inFlight=0;
   const old=gpu; gpu=null;
   if(old) {closing=true;try{old.dev.destroy();}catch{} closing=false;}
-  if(document.hidden) note(''); else recover();
+  if(!document.hidden) recover();
 }
 async function recover() {
   if(failed||!lost||recovering||document.hidden) return;
   const now=performance.now();
   if(restarts>=2||(restarts>0&&now-lastRestart<3000)) return fail('The graphics device was lost. Reload to try again.',{reload:true,trySmall:sceneId!=='dambreak10'});
-  recovering=true; restarts++; lastRestart=now; note('Restarting');
+  recovering=true; restarts++; lastRestart=now; loader.show();
   let s;
   try {
     s=asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
@@ -345,7 +350,7 @@ async function recover() {
     const g=await renderer(canvas,Promise.resolve(meta),s,shapesMsg.then(sh=>sh.shapes));
     s=shapesMsg=null;
     if(failed) return g.dev.destroy();
-    attachGpu(g); lost=false; lastRW=lastRH=0; resize(); seek(t,settings.paused?75:2); note('');
+    attachGpu(g); lost=false; lastRW=lastRH=0; resize(); seek(t,settings.paused?75:2);
     if(!document.hidden) wake();
   } catch {
     s?.then(img=>img?.close?.(),()=>{}); lost=false;
@@ -356,7 +361,6 @@ try {
   skyP=boot?.skyP;
   if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
   if(boot?.workerError) throw Error('Could not load decode.js');
-  note('Loading');
   const adapterP=boot?.adapterP??navigator.gpu.requestAdapter({powerPreference:'high-performance'}).then(a=>a??navigator.gpu.requestAdapter()).catch(()=>null);
   let s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
   skyP=null;
@@ -392,7 +396,7 @@ try {
   else {
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
   }
-  note('');
+  $('particle-counter').textContent=(meta.water+meta.jelly).toLocaleString()+' particles';
   const settle=async n=>{
     for(let i=0;i<n;i++) await new Promise(r=>{waiting.push(r);wake();});
     await gpu?.dev.queue.onSubmittedWorkDone();

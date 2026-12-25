@@ -252,17 +252,17 @@ export class FluidRenderer {
         });
         const binCullPipelineLayout = pipelineLayout(this.binCullBindGroupLayout);
 
-        const compute = (label, module, entryPoint, constants, layout = 'auto') => device.createComputePipelineAsync({
+        const compute = (label, module, entryPoint, constants, layout = 'auto') => window.loader.track('shaders', device.createComputePipelineAsync({
             label, layout, compute: { module, entryPoint, constants },
-        });
-        const draw = (label, layout, module, vs, fs, { format = presentationFormat, depthCompare, topology = 'triangle-list', cullMode, buffers } = {}) => device.createRenderPipelineAsync({
+        }));
+        const draw = (label, layout, module, vs, fs, { format = presentationFormat, depthCompare, topology = 'triangle-list', cullMode, buffers } = {}) => window.loader.track('shaders', device.createRenderPipelineAsync({
             label,
             layout,
             vertex: { module, entryPoint: vs, buffers },
             fragment: { module, entryPoint: fs, targets: format ? [{ format }] : [] },
             primitive: { topology, cullMode },
             depthStencil: depthCompare && { depthWriteEnabled: true, depthCompare, format: 'depth32float' },
-        });
+        }));
 
         // Splats: 8 B packed particle (slot 0) + 4 B open-tile quad rect (slot 1) in Particles mode.
         // Fluid mode packs (pid, 24-bit rect | 8-bit speed) into slot 0 instead.
