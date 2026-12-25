@@ -6,8 +6,8 @@ struct SmoothParams {
     speed_row_words: u32,
 }
 
-const LOG2_WS_COARSE = array<f32, 4>(-0.12508655, -0.49313888, -1.0610336, -1.7456224);
-const LOG2_WS_FINE   = array<f32, 3>(-0.22185044, -0.85423803, -1.7456224);
+const LOG2_WS_COARSE = array<f32, 4>(-0.088, -0.352, -0.785, -1.36);
+const LOG2_WS_FINE   = array<f32, 3>(-0.165, -0.655, -1.38);
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(1) var<uniform> params: SmoothParams;
@@ -28,7 +28,7 @@ const LOG2_WS_FINE   = array<f32, 3>(-0.22185044, -0.85423803, -1.7456224);
 @group(0) @binding(16) var<storage, read_write> comp_draw_args: array<u32, 12>;
 @group(0) @binding(17) var gather_samp: sampler;
 
-const filter_params = vec3f(0.45, 2.70, 1.32);
+const filter_params = vec3f(0.55, 2.95, 1.55);
 
 fn rawFluidDepth(p: vec2i) -> f32 {
     let hw = textureLoad(splat_depth, p, 0);
@@ -227,8 +227,8 @@ fn smooth_h2(
 
             let inv_w = 1.0 / acc.z;
             let coverage = mix(1.0, smoothstep(2.4, 5.7, acc.z), smoothstep(36.0, 60.0, d0));
-            out_d = d0 + acc.x * inv_w + 0.72 * r_world * (1.0 - coverage);
-            out_s = acc.y * inv_w * mix(0.55, 1.0, coverage);
+            out_d = d0 + acc.x * inv_w + 0.38 * r_world * (1.0 - coverage);
+            out_s = acc.y * inv_w * mix(0.65, 1.0, coverage);
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_d, 0.0, 0.0, 0.0));
     }
@@ -338,8 +338,8 @@ fn smooth_v2(
 
             let inv_w = 1.0 / acc.z;
             let coverage = mix(1.0, smoothstep(2.4, 5.7, acc.z), smoothstep(36.0, 60.0, d0));
-            out_d = d0 + acc.x * inv_w + 0.72 * r_world * (1.0 - coverage);
-            out_s = acc.y * inv_w * mix(0.55 / 255.0, 1.0 / 255.0, coverage);
+            out_d = d0 + acc.x * inv_w + 0.38 * r_world * (1.0 - coverage);
+            out_s = acc.y * inv_w * mix(0.65 / 255.0, 1.0 / 255.0, coverage);
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_d, 0.0, 0.0, 0.0));
     }
@@ -421,9 +421,9 @@ fn smooth_hv1_fused(
     workgroupBarrier();
 
     let r_world = fluid_splat_radius();
-    let thr = r_world * 2.30;
+    let thr = r_world * 2.55;
     let thr2 = thr * thr;
-    let sigma_r = r_world * 1.08;
+    let sigma_r = r_world * 1.25;
     let neg_inv_2sr2 = -0.72134752 / (sigma_r * sigma_r);
 
     let cy = ly + 3u;

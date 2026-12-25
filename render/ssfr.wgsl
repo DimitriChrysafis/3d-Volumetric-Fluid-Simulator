@@ -195,17 +195,17 @@ fn load_fluid_speed(p: vec2i) -> f32 {
 
 // Flow-aligned animated capillary micro-ripples (zero-SFU C1 smoothstep cosine, vectorized vec4f)
 fn capillary_ripple_grad(wp: vec3f, t: f32) -> vec3f {
-    let flow_s = wp.z - wp.y * 0.58 - t * 6.8;
-    let kx = vec4f(0.34, -0.68, 0.96, -1.55);
-    let ky = vec4f(0.46, 0.54, -0.82, -1.24);
-    let kt = vec4f(2.2, -3.3, 4.5, -5.8);
+    let flow_s = wp.z - wp.y * 0.58 - t * 6.4;
+    let kx = vec4f(0.22, -0.44, 0.64, -0.96);
+    let ky = vec4f(0.30, 0.36, -0.54, -0.80);
+    let kt = vec4f(1.5, -2.2, 3.0, -3.8);
     let ph = wp.x * kx + flow_s * ky + t * kt;
     let u = fract(ph * 0.15915494);
     let s = abs(u * 2.0 - 1.0);
-    let cs = (s * s * (6.0 - 4.0 * s) - 1.0) * vec4f(0.40, 0.28, 0.19, 0.11);
+    let cs = (s * s * (6.0 - 4.0 * s) - 1.0) * vec4f(0.42, 0.30, 0.18, 0.10);
     let gx = dot(kx, cs);
     let gy = dot(ky, cs);
-    return vec3f(gx, gy * 0.28, gy);
+    return vec3f(gx, gy * 0.25, gy);
 }
 
 // Zero-SFU C1 cos(2 pi c) for 4 phases in cycles: even cubic in x^2 = (2 fract(c) - 1)^2, zero slope at the wrap,
@@ -218,13 +218,12 @@ fn cos_cycles4(c: vec4f) -> vec4f {
 
 // Crisp animated sunlit underwater caustic network projected onto riverbed, planks, and submerged ducks
 fn water_caustics(bg_wp: vec3f, t: f32) -> f32 {
-    let p = vec2f(bg_wp.x, bg_wp.z - bg_wp.y * 0.35 - t * 5.2);
-    let p1 = p * 0.26;
-    let p2 = vec2f(p.x * 0.72 - p.y * 0.69, p.x * 0.69 + p.y * 0.72) * 0.41 + vec2f(t * 0.38, -t * 1.55);
-    // 2-octave domain warp, sin(x) = cos(x - pi/2) as a -0.25 cycle shift; outer lanes = w1 (sin, cos), w2 (sin, cos)
+    let p = vec2f(bg_wp.x, bg_wp.z - bg_wp.y * 0.35 - t * 14.0);
+    let p1 = p * 0.21;
+    let p2 = vec2f(p.x * 0.72 - p.y * 0.69, p.x * 0.69 + p.y * 0.72) * 0.34 + vec2f(t * 0.30, -t * 1.25);
     let inv_tau = 0.15915494;
     let inner = cos_cycles4(
-        (vec4f(p1.y, p1.x, p2.y, p2.x) * vec4f(1.15, 0.95, 1.32, 1.22) + t * vec4f(1.7, -1.3, -1.9, 1.5)) * inv_tau
+        (vec4f(p1.y, p1.x, p2.y, p2.x) * vec4f(1.15, 0.95, 1.32, 1.22) + t * vec4f(1.3, -1.0, -1.5, 1.1)) * inv_tau
         + vec4f(-0.25, 0.0, 0.0, -0.25),
     );
     let outer = cos_cycles4(
@@ -232,7 +231,6 @@ fn water_caustics(bg_wp: vec3f, t: f32) -> f32 {
         + vec4f(-0.25, 0.0, -0.25, 0.0),
     );
     let r = clamp(1.0 - abs(outer.x * outer.y + outer.z * outer.w) * 0.60, 0.0, 1.0);
-    // Minimax polynomial for pow(r, 4.6) on [0, 1] (max err 0.010 LSB!)
     let r2 = r * r;
     let r4 = r2 * r2;
     return r4 * (0.1779841 + r * (1.1660563 + r * (-0.4684096 + r * 0.12441)));
@@ -240,10 +238,15 @@ fn water_caustics(bg_wp: vec3f, t: f32) -> f32 {
 
 fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> c3 {
     let y = clamp(rd.y, -1.0, 1.0);
-    let horizon = c3(0.86, 0.92, 1.0);
-    let zenith = c3(0.41, 0.62, 0.89);
-    let nadir = c3(0.65, 0.72, 0.80);
-    var col = mix(horizon, select(nadir, zenith, y > 0.0), cf(sqrt(abs(y))));
+    let horizon = c3(0.95, 0.98, 1.00);
+    let zenith = c3(0.40, 0.66, 0.93);
+    let nadir = c3(0.48, 0.66, 0.80);
+    let up_t = smoothstep(0.0, 0.85, y);
+    let dn_t = smoothstep(0.0, 0.78, -y);
+    var col = mix(horizon, zenith, cf(up_t));
+    col = mix(col, nadir, cf(dn_t));
+    let softbox = smoothstep(0.52, 0.92, y) * (0.50 + 0.50 * clamp(dot(rd.xz, sun_dir.xz), -1.0, 1.0));
+    col = mix(col, c3(0.98, 0.995, 1.00), cf(softbox * 0.46));
     let s = max(dot(rd, sun_dir), 0.0);
     let s2 = s * s;
     let s4 = s2 * s2;
@@ -256,8 +259,8 @@ fn water_studio_sky(rd: vec3f, sun_dir: vec3f) -> c3 {
     let s90 = s45 * s45;
     let s180 = s90 * s90;
     let horiz_band = exp2(-abs(y) * 5.2);
-    col += c3(0.96, 0.68, 0.42) * cf(s4 * horiz_band * 0.36);
-    col += c3(1.0, 0.93, 0.80) * cf(s22 * 0.34 + s180 * 1.15);
+    col += c3(1.00, 0.86, 0.70) * cf(s4 * horiz_band * 0.18);
+    col += c3(1.00, 0.97, 0.90) * cf(s22 * 0.30 + s180 * 1.40);
     return col;
 }
 
@@ -297,12 +300,22 @@ fn shade_underwater_solid(
 
 fn highlight_rolloff(c: c3) -> c3 {
     let peak = max(max(c.r, c.g), c.b);
-    if (peak > cf(0.92)) {
-        let excess = peak - cf(0.92);
-        let compressed = cf(0.92) + excess / (cf(1.0) + excess * cf(0.62));
+    if (peak > cf(0.94)) {
+        let excess = peak - cf(0.94);
+        let compressed = cf(0.94) + excess / (cf(1.0) + excess * cf(0.75));
         return c * (compressed / peak);
     }
     return c;
+}
+
+fn edge_tap(q: vec2i, hw_occ: f32) -> f32 {
+    if (load_fluid_depth(q) <= 9e4) { return 1.0; }
+    return select(0.0, 1.0, textureLoad(comp_bg_depth_tex, q, 0) > hw_occ);
+}
+
+fn edge_tap_known(d_nb: f32, q: vec2i, hw_occ: f32) -> f32 {
+    if (d_nb <= 9e4) { return 1.0; }
+    return select(0.0, 1.0, textureLoad(comp_bg_depth_tex, q, 0) > hw_occ);
 }
 
 fn shade_underwater_fluid(
@@ -530,27 +543,49 @@ fn composite(input: CompositeVsOut, d0: f32, cw: vec4f) -> vec4f {
 
     let speed_smooth = load_fluid_speed(pix);
     let geo_depth = max(0.0, d_bg - d0);
-    let near_mass = density(world_pos + ray_world * 2.3);
-    let mid_mass = density(world_pos + ray_world * 6.0);
-    let far_mass = density(world_pos + ray_world * 13.5);
+    let m0 = density(world_pos + ray_world * 1.4);
+    let m1 = density(world_pos + ray_world * 4.8);
+    let m2 = density(world_pos + ray_world * 11.5);
     let scale = select(1.0, uniforms.thick_scale, uniforms.thick_scale > 0.0);
-    let detail = smoothstep(32.0, 80.0, d0);
+    let detail = smoothstep(26.0, 72.0, d0);
     let radius_scale = min(1.0, r_world);
-    let water_path = 4.0 + 5.0 * near_mass + 7.0 * mid_mass + 11.0 * far_mass;
-    let eff_depth = min(geo_depth, scale * radius_scale * radius_scale * mix(8.0, water_path, detail));
+    let water_path = 2.8 * m0 + 5.6 * m1 + 11.5 * m2;
+    let geo_corr = max(0.0, geo_depth - 0.55 * r_world);
+    let on_solid = smoothstep(12.0, 3.0, geo_corr);
+    let path_s = scale * radius_scale * radius_scale * water_path;
+    let eff_depth = min(geo_corr, max(path_s, geo_corr * 0.45 * on_solid));
 
-    // Reuse ±1 depth taps for convex breaking-wave crest & splash-peak detection (physical length 1.15)
+    var edge_alpha = 1.0;
+    let any_empty = d_r > 9e4 || d_l > 9e4 || d_d > 9e4 || d_u > 9e4;
+    if (any_empty) {
+        let p22 = uniforms.projection_matrix[2][2];
+        let p32 = uniforms.projection_matrix[3][2];
+        let hw_occ = max(1e-6, p32 / max(0.5, d0 - 0.8) - p22);
+        let cr = edge_tap_known(d_r, pr, hw_occ);
+        let cl = edge_tap_known(d_l, pl, hw_occ);
+        let cd = edge_tap_known(d_d, pd, hw_occ);
+        let cu = edge_tap_known(d_u, pu, hw_occ);
+        let c_diag = edge_tap(clamp(pix + vec2i(1, -1), vec2i(0), max_pix), hw_occ)
+                   + edge_tap(clamp(pix + vec2i(-1, -1), vec2i(0), max_pix), hw_occ)
+                   + edge_tap(clamp(pix + vec2i(1, 1), vec2i(0), max_pix), hw_occ)
+                   + edge_tap(clamp(pix + vec2i(-1, 1), vec2i(0), max_pix), hw_occ);
+        let cov = (1.0 + cr + cl + cd + cu + 0.72 * c_diag) * (1.0 / 7.88);
+        edge_alpha = smoothstep(0.24, 0.90, cov);
+    }
+
+    // Reuse ±1 depth taps for convex breaking-wave crest & splash-peak detection
     let lap_sum = select(0.0, d_r - d0, ok_r)
                 + select(0.0, d_l - d0, ok_l)
                 + select(0.0, d_d - d0, ok_d)
                 + select(0.0, d_u - d0, ok_u);
     let lap_cnt = u32(ok_r) + u32(ok_l) + u32(ok_d) + u32(ok_u);
     let curv_scale = select(0.0, select(select(0.43478261, 0.28985507, lap_cnt == 3u), 0.21739130, lap_cnt == 4u), lap_cnt >= 2u);
-    let curvature = max(0.0, lap_sum * curv_scale);
+    let curvature = max(0.0, lap_sum * curv_scale) * edge_alpha;
 
     var n_view_rip_xy = n_view.xy;
-    if (eff_depth > 0.12) {
-        let ripple_amp = (0.026 + 0.052 * clamp(speed_smooth, 0.0, 1.0)) * smoothstep(0.12, 1.4, eff_depth);
+    if (eff_depth > 0.50) {
+        let dist_damp = mix(1.0, 0.35, smoothstep(260.0, 720.0, d0));
+        let ripple_amp = (0.005 + 0.013 * clamp(speed_smooth, 0.0, 1.0)) * smoothstep(0.50, 2.8, eff_depth) * dist_damp * edge_alpha;
         let rgrad = capillary_ripple_grad(world_pos, t) * ripple_amp;
         n_world = normalize(n_world + rgrad);
         n_view_rip_xy = uniforms.view_matrix[0].xy * n_world.x
@@ -562,7 +597,43 @@ fn composite(input: CompositeVsOut, d0: f32, cw: vec4f) -> vec4f {
     {
         let rim_glow = cf(uniforms.fluid_params.y);
 
-        let refr_amp = min(eff_depth * 0.0022, 0.025);
+        // --- 3. Foam cues (waterfall, fast rapids, block impact, breaking crests) ---
+        let cascade_cue = smoothstep(0.46, 0.88, speed_smooth) * (1.0 - smoothstep(0.52, 0.86, n_world.y));
+        var speed_shear = 0.0;
+        var obs_contact = 0.0;
+        if (speed_smooth > 0.18 && edge_alpha > 0.15 && cascade_cue < 0.85) {
+            let sr = load_fluid_speed(min(pix + vec2i(4, 0), max_pix));
+            let sl = load_fluid_speed(max(pix - vec2i(4, 0), vec2i(0)));
+            let sd_s = load_fluid_speed(min(pix + vec2i(0, 4), max_pix));
+            let su_s = load_fluid_speed(max(pix - vec2i(0, 4), vec2i(0)));
+            speed_shear = max(abs(sr - sl), abs(sd_s - su_s));
+            if (bg_hw > 1e-6 && eff_depth < 16.0) {
+                let p22 = uniforms.projection_matrix[2][2];
+                let p32 = uniforms.projection_matrix[3][2];
+                let hw_far = max(1e-6, p32 / max(0.5, d0 - 0.35) - p22);
+                let hw_nb = max(
+                    max(textureLoad(comp_bg_depth_tex, min(pix + vec2i(4, 0), max_pix), 0),
+                        textureLoad(comp_bg_depth_tex, max(pix - vec2i(4, 0), vec2i(0)), 0)),
+                    max(textureLoad(comp_bg_depth_tex, min(pix + vec2i(0, 4), max_pix), 0),
+                        textureLoad(comp_bg_depth_tex, max(pix - vec2i(0, 4), vec2i(0)), 0)),
+                );
+                if (hw_nb > hw_far) {
+                    let diff = d0 - linearize_depth(hw_nb);
+                    obs_contact = select(0.0, 1.0 - smoothstep(3.5, 9.5, diff), diff < 9.5);
+                }
+            }
+        }
+        let fast_cue = smoothstep(0.76, 0.99, speed_smooth) * (0.24 + 0.76 * smoothstep(0.08, 0.44, curvature + speed_shear));
+        let crest_cue = smoothstep(0.20, 0.64, curvature) * smoothstep(0.32, 0.74, speed_smooth);
+        let impact_cue = clamp(
+            obs_contact * smoothstep(0.26, 0.72, speed_smooth) * 0.85
+            + smoothstep(0.16, 0.46, speed_shear) * smoothstep(0.36, 0.78, speed_smooth) * 0.55,
+            0.0, 1.0,
+        );
+        let foam_energy = clamp(cascade_cue * 0.92 + impact_cue * 0.74 + crest_cue * 0.52 + fast_cue * 0.34, 0.0, 1.0)
+                        * detail * smoothstep(0.14, 0.64, edge_alpha);
+
+        let refr_amp = min(eff_depth * 0.0020, 0.022) * edge_alpha;
         let refr_off = n_view_rip_xy * vec2f(-refr_amp * inv_p11 / inv_p00, refr_amp);
         var refr_uv = clamp(input.uv + refr_off, texel, vec2f(1.0) - texel);
         let refr_pix = clamp(vec2i(refr_uv * vec2f(dims)), vec2i(0), max_pix);
@@ -575,56 +646,67 @@ fn composite(input: CompositeVsOut, d0: f32, cw: vec4f) -> vec4f {
         }
         var bg_col = c3(textureSampleLevel(comp_bg_color_tex, linear_samp, refr_uv, 0.0).rgb);
 
-        // --- 4. Animated Sunlit Underwater Caustics on Submerged Deck, Wood Planks & Duck Hulls ---
+        // --- 4. Wet Bed Darkening, Soft Water Shadows & Sunlit Underwater Caustics ---
         let refr_geo_depth = max(0.0, final_bg_d - d0);
-        if (final_bg_hw > 1e-6 && refr_geo_depth < 42.0 && refr_geo_depth > 0.12) {
-            let duv = refr_uv - input.uv;
-            let refr_ray = input.ray_world_raw
-                         + uniforms.inv_view_matrix[0].xyz * (duv.x * 2.0 * inv_p00)
-                         - uniforms.inv_view_matrix[1].xyz * (duv.y * 2.0 * inv_p11);
-            let bg_wp = input.cam_sim + refr_ray * final_bg_d;
-            let caust = water_caustics(bg_wp, t);
-            let depth_fade = smoothstep(0.12, 1.6, refr_geo_depth) * exp2(-refr_geo_depth * 0.06059319);
-            let sun_fac = clamp(n_world.y * 0.65 + 0.35, 0.0, 1.0);
-            let caust_dist = mix(0.58, 0.14, smoothstep(100.0, 320.0, d0));
-            bg_col += c3(0.82, 0.97, 1.00) * (cf(caust * smoothstep(1.0, 4.0, eff_depth) * depth_fade * sun_fac * caust_dist) * light_intensity);
+        if (final_bg_hw > 1e-6 && refr_geo_depth < 45.0 && refr_geo_depth > 0.10) {
+            let wet_fac = smoothstep(0.0, 1.6, eff_depth) * smoothstep(45.0, 24.0, refr_geo_depth);
+            let bed_sh = clamp(
+                smoothstep(4.0, 22.0, eff_depth) * 0.12
+                + foam_energy * 0.19
+                + (1.0 - clamp(dot(n_world, sun_dir), 0.0, 1.0)) * smoothstep(2.0, 9.0, eff_depth) * 0.06,
+                0.0, 0.32,
+            );
+            bg_col *= mix(c3(1.0), c3(0.91, 0.925, 0.935), cf(wet_fac))
+                    * (c3(1.0) - c3(0.90, 0.85, 0.78) * cf(bed_sh * wet_fac));
+
+            if (eff_depth > 0.95 && refr_geo_depth > 0.75 && foam_energy < 0.82) {
+                let duv = refr_uv - input.uv;
+                let refr_ray = input.ray_world_raw
+                             + uniforms.inv_view_matrix[0].xyz * (duv.x * 2.0 * inv_p00)
+                             - uniforms.inv_view_matrix[1].xyz * (duv.y * 2.0 * inv_p11);
+                var bg_wp = input.cam_sim + refr_ray * final_bg_d;
+                let sun_shift = refr_geo_depth * 0.22 / max(sun_dir.y, 0.35);
+                bg_wp.x -= sun_dir.x * sun_shift;
+                bg_wp.z -= sun_dir.z * sun_shift;
+                let caust = water_caustics(bg_wp, t);
+                let depth_fade = smoothstep(0.8, 3.0, refr_geo_depth) * exp2(-refr_geo_depth * 0.045) * (1.0 - foam_energy * 0.80);
+                let sun_fac = clamp(n_world.y * 0.65 + 0.35, 0.0, 1.0);
+                let caust_dist = mix(0.50, 0.32, smoothstep(240.0, 860.0, d0));
+                let caust_net = (caust - 0.07) * smoothstep(1.0, 3.2, eff_depth) * depth_fade * sun_fac * caust_dist;
+                let caust_tint = mix(c3(0.76, 0.92, 0.97), c3(1.00, 0.99, 0.94), cf(caust));
+                bg_col = max(c3(0.0), bg_col + caust_tint * (cf(caust_net) * light_intensity));
+            }
         }
 
-        // --- 5. Single-exp2 Beer-Lambert Transmission (75:18:14, matched to the wave tank) + SSS ---
-        let e1 = exp2(-eff_depth * 0.00168 * mix(0.85, 1.0, radius_scale));
-        let e2 = e1 * e1;
-        let e4 = e2 * e2;
-        let e8 = e4 * e4;
-        let e16 = e8 * e8;
-        let e32 = e16 * e16;
-        let e64 = e32 * e32;
-        let e75 = e64 * e8 * e2 * e1;
-        let trans = c3(cf(e75), cf(e16 * e2), cf(e8 * e4 * e2));
+        // --- 5. Clear Beer-Lambert Absorption (thin nearly clear, deep richer) + Subtle Deep Scatter ---
+        let sigma = vec3f(0.132, 0.037, 0.023) * mix(0.88, 1.0, radius_scale);
+        let trans_f = exp2(-eff_depth * sigma * 1.442695);
+        let trans = c3(trans_f);
 
         let ndl_sun = cf(max(dot(n_world, sun_dir), 0.0));
         let ndl_fill = cf(max(dot(n_world, fill_dir), 0.0));
-        let scatter_col = (mix(c3(0.045, 0.36, 0.42), c3(0.12, 0.80, 0.84), ndl_sun) + c3(0.018, 0.15, 0.22) * ndl_fill) * light_intensity;
+        let scatter_col = (mix(c3(0.020, 0.13, 0.19), c3(0.052, 0.31, 0.41), ndl_sun) + c3(0.014, 0.10, 0.15) * ndl_fill) * light_intensity;
 
-        let e155 = e75 * e75 * e4 * e1;
-        let thin_crest = e155 * (1.0 - exp2(-eff_depth * 1.6590993));
+        let thin_crest = trans_f.r * (1.0 - trans_f.r * trans_f.r * trans_f.r);
         let bl = clamp(dot(ray_world, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
         let bl2 = bl * bl;
         let back_light = bl2 * (0.5877735 + bl * (0.8236904 + bl * (-0.6241839 + bl * 0.2130976)));
-        let crest_boost = clamp(curvature * 2.4 + speed_smooth * 0.48, 0.0, 1.45);
-        let sss = c3(0.30, 0.66, 0.72)
-                * (cf(thin_crest * (0.36 + 0.64 * back_light) * (0.44 + 0.56 * crest_boost))
-                   * (cf(0.54) + cf(0.66) * rim_glow)
+        let crest_boost = clamp(curvature * 1.8 + speed_smooth * 0.38, 0.0, 1.30);
+        let sss = c3(0.08, 0.36, 0.44)
+                * (cf(thin_crest * (0.30 + 0.70 * back_light) * (0.35 + 0.65 * crest_boost))
+                   * (cf(0.36) + cf(0.52) * rim_glow)
                    * light_intensity);
 
-        let body_col = bg_col * trans + scatter_col * (c3(1.0) - trans) + sss * (c3(1.0) - min(bg_col, c3(1.0)) * cf(0.9));
+        let body_col = bg_col * trans + scatter_col * (c3(1.0) - trans) + sss * (c3(1.0) - min(bg_col, c3(1.0)) * cf(0.85));
 
-        // --- 6. Exact Schlick Fresnel (F0 = 0.02) + Studio Sky Reflection + Crisp Sun Sparkle ---
+        // --- 6. Exact Schlick Fresnel (F0 = 0.02) + Clean Studio Sky Reflection + Crisp Sun Glints ---
         let ndv = clamp(dot(n_world, v_world), 0.001, 1.0);
         let om = cf(1.0 - ndv);
         let om2 = om * om;
-        let fresnel = cf(0.02) + cf(0.98) * (om2 * om2 * om);
+        let fresnel_raw = cf(0.02) + cf(0.98) * (om2 * om2 * om);
+        let fresnel = fresnel_raw * cf(mix(0.28, 1.0, edge_alpha));
         let refl_dir = reflect(-v_world, n_world);
-        let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.90) + cf(0.16) * light_intensity);
+        let env_col = water_studio_sky(refl_dir, sun_dir) * (cf(0.93) + cf(0.13) * light_intensity);
 
         let half_sun = normalize(sun_dir + v_world);
         let ndh = max(dot(n_world, half_sun), 0.0);
@@ -634,70 +716,55 @@ fn composite(input: CompositeVsOut, d0: f32, cw: vec4f) -> vec4f {
         let n16 = n8 * n8;
         let n32 = n16 * n16;
         let n48 = n32 * n16;
-        let n52 = n48 * n4;
-        let n60 = n52 * n8;
-        let n120 = n60 * n60;
-        let n240 = n120 * n120;
-        let n480 = n240 * n240;
-        let spec_sharp = n480 * 1.9;
-        let spec_broad = n52 * 0.18;
+        let n64 = n32 * n32;
+        let n128 = n64 * n64;
+        let n256 = n128 * n128;
+        let rough_damp = 1.0 / (1.0 + curvature * 2.2);
+        let spec_sharp = n256 * 2.5 * rough_damp * edge_alpha;
+        let spec_broad = n48 * 0.22 * edge_alpha;
 
         let half_fill = normalize(fill_dir + v_world);
         let ndh_fill = max(dot(n_world, half_fill), 0.0);
         let f2 = ndh_fill * ndh_fill;
         let f4 = f2 * f2;
         let f8 = f4 * f4;
-        let f9 = f8 * ndh_fill;
-        let f18 = f9 * f9;
-        let f36 = f18 * f18;
-        let f72 = f36 * f36;
-        let spec_fill = cf(f72 * 0.20) * (cf(0.4) + cf(0.6) * rim_glow);
+        let f16 = f8 * f8;
+        let f64 = f16 * f16 * f16 * f16;
+        let spec_fill = cf(f64 * 0.16 * edge_alpha) * (cf(0.4) + cf(0.6) * rim_glow);
 
-        let spec_col = c3(1.0, 0.94, 0.82) * (cf(spec_sharp + spec_broad) * light_intensity)
-                     + c3(0.70, 0.86, 1.0) * (spec_fill * light_intensity);
+        let spec_col = c3(1.0, 0.97, 0.90) * (cf(spec_sharp + spec_broad) * light_intensity)
+                     + c3(0.76, 0.89, 1.0) * (spec_fill * light_intensity);
 
-        var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.94), cf(0.02), cf(0.94))) + spec_col;
+        var water_col = mix(body_col, env_col, clamp(fresnel * cf(0.90), cf(0.02), cf(0.90))) + spec_col;
 
-        // --- 7. Selective Breaking-Crest & Aerated-Streamline Whitewater Foam (2-tap tileable LUT!) ---
-        // All three cues are exactly 0 when curvature <= 0.24 and speed <= 0.62
-        var foam_energy = 0.0;
-        if (curvature > 0.24 || speed_smooth > 0.62) {
-            let crest_cue = smoothstep(0.24, 0.72, curvature);
-            let cascade_cue = smoothstep(0.67, 0.98, speed_smooth) * (1.0 - smoothstep(0.80, 0.92, n_world.y));
-            let spray_cue = smoothstep(0.62, 0.98, speed_smooth) * (1.0 - smoothstep(0.35, 1.8, eff_depth));
-            foam_energy = clamp(crest_cue * 0.5 + cascade_cue * 0.87 + spray_cue * 0.20, 0.0, 1.0);
-        }
-
-        foam_energy *= detail;
-        if (foam_energy > 0.08) {
-            let f_uv = vec2f(world_pos.x * 0.52, (world_pos.z - world_pos.y * 0.32 - t * 52.0) * 0.16);
+        // --- 7. Soft White Aerated Foam (Waterfall, Fast Rapids, Block Impacts, Crests) ---
+        var foam_alpha = cf(0.0);
+        if (foam_energy > 0.06) {
+            let f_uv = vec2f(world_pos.x * 0.38, (world_pos.z - world_pos.y * 0.34 - t * 42.0) * 0.115);
             let fw = textureSampleLevel(comp_foam_tex, repeat_samp, f_uv * (1.0 / 30.0), 0.0).rg;
-            let fq = f_uv + vec2f((fw.x - 0.5) * 1.4, (fw.y - 0.5) * 1.2);
+            let fq = f_uv + vec2f((fw.x - 0.5) * 1.35, (fw.y - 0.5) * 1.15);
             let f_tex = cf(textureSampleLevel(comp_foam_tex, repeat_samp, fq * (1.0 / 20.0), 0.0).b);
             let fe = cf(foam_energy);
 
-            let soft_froth = smoothstep(cf(0.62) - fe * cf(0.40), cf(0.86) - fe * cf(0.24), f_tex)
-                           * smoothstep(cf(0.10), cf(0.40), fe);
-            let white_core = smoothstep(cf(0.74) - fe * cf(0.34), cf(0.92) - fe * cf(0.18), f_tex)
-                           * smoothstep(cf(0.32), cf(0.82), fe);
-            let foam_lit_scale = (cf(0.72) + cf(0.22) * ndl_sun + cf(0.09) * ndl_fill) * (cf(0.76) + cf(0.24) * light_intensity);
-            let aerated_tint = c3(0.84, 0.95, 0.97) * foam_lit_scale;
-            let crest_white = c3(1.00, 1.00, 1.00) * foam_lit_scale;
-            let foam_col = mix(aerated_tint, crest_white, white_core);
-            let foam_alpha = clamp(soft_froth * cf(0.30) + white_core * cf(0.32), cf(0.0), cf(0.86));
+            let soft_froth = smoothstep(cf(0.56) - fe * cf(0.42), cf(0.84) - fe * cf(0.24), f_tex)
+                           * smoothstep(cf(0.06), cf(0.36), fe);
+            let white_core = smoothstep(cf(0.68) - fe * cf(0.36), cf(0.90) - fe * cf(0.20), f_tex)
+                           * smoothstep(cf(0.26), cf(0.76), fe);
+            let foam_sun = clamp(cf(0.44) + cf(0.48) * ndl_sun + cf(0.14) * ndl_fill, cf(0.0), cf(1.0));
+            let foam_col = mix(c3(0.84, 0.93, 0.97), c3(0.995, 0.998, 1.00), foam_sun) * (cf(0.88) + cf(0.12) * light_intensity);
+            foam_alpha = clamp(soft_froth * cf(0.42) + white_core * cf(0.48), cf(0.0), cf(0.88));
             water_col = mix(water_col, foam_col, foam_alpha);
         }
 
-        let haze = cf(smoothstep(260.0, 920.0, d0) * 0.1);
-        water_col = mix(water_col, c3(0.49, 0.64, 0.78), haze);
-
-        // --- 8. Soft Shoreline Feathering & Clean Highlight Roll-Off ---
+        // --- 8. Smooth Silhouette & Shoreline Feathering + Clean Highlight Roll-Off ---
         water_col = highlight_rolloff(water_col);
 
         final_col = water_col;
-        if (eff_depth < 0.65) {
+        let depth_alpha = smoothstep(0.0, 0.92, eff_depth);
+        let total_alpha = edge_alpha * max(depth_alpha, f32(foam_alpha) * 0.72);
+        if (total_alpha < 0.995) {
             let bg_unrefracted = c3(textureLoad(comp_bg_color_tex, pix, 0).rgb);
-            final_col = mix(bg_unrefracted, water_col, cf(smoothstep(0.0, 0.65, eff_depth)));
+            final_col = mix(bg_unrefracted, water_col, cf(total_alpha));
         }
     }
     if (sub_pix > 0.01) {
