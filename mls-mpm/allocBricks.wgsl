@@ -28,9 +28,10 @@ struct BrickVelMapAtomic {
 
 fn claimBrick(bx: u32, by: u32, bz: u32) {
     let pool_cap = min(arrayLength(&brick_mass.cells) >> 9u, 24576u);
+    if (atomicLoad(&brick_mass.hdr[0]) >= pool_cap) { return; }
     let bi = (bx * blocks_y + by) * blocks_z + bz;
     var cur = atomicLoad(&brick_mass.map[bi]);
-    while (cur == 0) {
+    while (cur == 0 && atomicLoad(&brick_mass.hdr[0]) < pool_cap) {
         let r = atomicCompareExchangeWeak(&brick_mass.map[bi], 0, -1);
         if (r.exchanged) {
             let slot = atomicAdd(&brick_mass.hdr[0], 1u);

@@ -332,7 +332,7 @@ export async function main(adapter) {
     const camera = new Camera(canvas);
 
     let started = false, rafId = 0, lost = false, captureMode = false, pendingResize = false, wakeSkip = true;
-    const needsLoop = () => !settings.isPaused || pendingResize || isCameraMoving(camera) || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid);
+    const needsLoop = () => !settings.isPaused || pendingResize || pausedRenderDirty || blocksDirty || renderUniformsDirty || sceneVisualDirty || isCameraMoving(camera) || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid) || canvas.width !== renderer.texW || canvas.height !== renderer.texH;
     const scheduleFrame = () => { if (started && !rafId && !lost && !captureMode && !document.hidden) rafId = requestAnimationFrame(frame); };
     const stopFrame = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; wakeSkip = true; } };
 
@@ -1190,7 +1190,11 @@ export async function main(adapter) {
       if (document.hidden) stopFrame();
       else if (needsLoop()) scheduleFrame();
     });
-    window.addEventListener('pageshow', (e) => { if (e.persisted && !document.hidden) { autoGov.reset(false); pausedRenderDirty = true; scheduleFrame(); } });
+    window.addEventListener('pageshow', (e) => { if (e.persisted) { autoGov.reset(false); pausedRenderDirty = true; if (!document.hidden) scheduleFrame(); } });
+    window.addEventListener('pagehide', (e) => {
+      stopFrame();
+      if (!e.persisted) { lost = true; device.destroy(); }
+    });
 
     resetRiverOnly();
     resetCameraView();
@@ -1269,6 +1273,7 @@ export async function main(adapter) {
     let prevRawMs = lastTime;
     let framesInFlight = 0;
     device.lost.then((info) => {
+      if (lost) return;
       lost = true;
       stopFrame();
       fail(new Error(`The GPU stopped (${info.message || info.reason}). Reload the page.`));

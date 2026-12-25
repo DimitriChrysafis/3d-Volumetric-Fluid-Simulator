@@ -77,14 +77,10 @@ fn storeParticlePos(p: u32, raw: PosRaw, position: vec3f, velocity: vec3f, speed
 
 /*G2P_TILES*/
 /*G2P_TILES8*/
-var<workgroup> s_vx8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
-var<workgroup> s_vy8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
-var<workgroup> s_vz8: array</*G2P_T*/f32/*END_G2P_T*/, 520>;
+var<workgroup> s_v8: array<vec2<u32>, 520>;
 /*END_G2P_TILES8*/
 /*G2P_TILES10*/
-var<workgroup> s_vx10: array</*G2P_T*/f32/*END_G2P_T*/, 1010>;
-var<workgroup> s_vy10: array</*G2P_T*/f32/*END_G2P_T*/, 1010>;
-var<workgroup> s_vz10: array</*G2P_T*/f32/*END_G2P_T*/, 1010>;
+var<workgroup> s_v10: array<vec2<u32>, 1010>;
 /*END_G2P_TILES10*/
 /*END_G2P_TILES*/
 
@@ -109,32 +105,20 @@ fn loadBrickVel(gi: u32) -> vec3f {
     return vec3f(unpack2x16float(p.x), unpack2x16float(p.y).x);
 }
 /*G2P_HELPERS8*/
-fn storeTile8(si: u32, gi: u32) {
-    let v = TileVec(loadBrickVel(gi));
-    s_vx8[si] = v.x;
-    s_vy8[si] = v.y;
-    s_vz8[si] = v.z;
+fn storeTile8(si: u32, gi: u32) { s_v8[si] = brick_vel_f16.cells[gi]; }
+fn zeroTile8(si: u32) {}
+fn loadTile8(si: u32) -> TileVec {
+    let p = s_v8[si];
+    return vec3f(unpack2x16float(p.x), unpack2x16float(p.y).x);
 }
-fn zeroTile8(si: u32) {
-    s_vx8[si] = 0.0;
-    s_vy8[si] = 0.0;
-    s_vz8[si] = 0.0;
-}
-fn loadTile8(si: u32) -> TileVec { return TileVec(s_vx8[si], s_vy8[si], s_vz8[si]); }
 /*END_G2P_HELPERS8*/
 /*G2P_HELPERS10*/
-fn storeTile10(si: u32, gi: u32) {
-    let v = TileVec(loadBrickVel(gi));
-    s_vx10[si] = v.x;
-    s_vy10[si] = v.y;
-    s_vz10[si] = v.z;
+fn storeTile10(si: u32, gi: u32) { s_v10[si] = brick_vel_f16.cells[gi]; }
+fn zeroTile10(si: u32) {}
+fn loadTile10(si: u32) -> TileVec {
+    let p = s_v10[si];
+    return vec3f(unpack2x16float(p.x), unpack2x16float(p.y).x);
 }
-fn zeroTile10(si: u32) {
-    s_vx10[si] = 0.0;
-    s_vy10[si] = 0.0;
-    s_vz10[si] = 0.0;
-}
-fn loadTile10(si: u32) -> TileVec { return TileVec(s_vx10[si], s_vy10[si], s_vz10[si]); }
 /*END_G2P_HELPERS10*/
 /*END_G2P_HELPERS*/
 

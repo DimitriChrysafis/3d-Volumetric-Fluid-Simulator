@@ -313,7 +313,8 @@ fn mark_bins(
         let w0 = blk << 5u;
         if (lid < 32u) {
             let wi = w0 + lid;
-            let w = select(0u, vis_bits[wi], wi < num_words);
+            var w = 0u;
+            if (wi < num_words) { w = vis_bits[wi]; }
             wg_w[lid] = w;
             if (w != 0u) { atomicStore(&wg_any, 1u); }
         }

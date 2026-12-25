@@ -40,6 +40,7 @@ function fail(e) {
   $('error-reason').textContent=e?.message??e;
   console.error(e);
 }
+addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;if(boot) boot.dead=true;skyP?.then(s=>s?.close?.(),()=>{});skyP=null;worker.terminate();gpu?.dev.destroy();}});
 async function asset(name) {
   const r=await fetch(new URL('./assets/'+name,import.meta.url));
   if(!r.ok) throw Error('Could not load '+name);
@@ -321,7 +322,7 @@ try {
     if(document.hidden) stopRaf();
     else if(needLoop()) wake();
   });
-  addEventListener('pageshow',e=>{if(e.persisted&&!document.hidden) {gov.reset(false);idle=Math.min(idle,105);wake();}});
+  addEventListener('pageshow',e=>{if(e.persisted) {gov.reset(false);gpu.redraw();idle=Math.min(idle,105);if(!document.hidden) wake();}});
   started=true;
   if(!document.hidden) raf=requestAnimationFrame(now=>{lastTime=since=now;tick(now);});
 } catch(e) {fail(e);}

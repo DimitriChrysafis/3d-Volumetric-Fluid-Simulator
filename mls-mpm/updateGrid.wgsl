@@ -152,7 +152,7 @@ fn clampAndPack(v_in: vec3f, mass: i32) -> vec2<u32> {
     if (any(v != v)) {
         v = vec3f(0.0);
     }
-    return vec2<u32>(pack2x16float(v.xy), pack2x16float(vec2f(v.z, f32(mass) * inv_fixed_point_multiplier)));
+    return vec2<u32>(pack2x16float(v.xy), pack2x16float(vec2f(v.z, min(f32(mass) * inv_fixed_point_multiplier, 65504.0))));
 }
 
 fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd: u32, ts: f32, grav: f32) -> vec2<u32> {

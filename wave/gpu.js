@@ -280,19 +280,13 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       if(body.shape===3) {const r=0.5+0.002/body.size+0.005; ex=ey=ez=r;}
       else {
         const se=shapeExt[body.shape],baseOff=n*n3c*4,pad=0.002/body.size;
+        const sa=singleB?b.bend:a.bend,sb=singleA?a.bend:b.bend;
         let bx=0,by=0,bz=0;
-        if(singleA||singleB) {
-          const src=singleB?b.bend:a.bend;
-          for(let i=baseOff,end=baseOff+n3c*4;i<end;i+=4) {
-            const x=Math.abs(src[i]),y=Math.abs(src[i+1]),z=Math.abs(src[i+2]);
-            if(x>bx) bx=x; if(y>by) by=y; if(z>bz) bz=z;
-          }
-        } else {
-          const sa=a.bend,sb=b.bend;
-          for(let i=baseOff,end=baseOff+n3c*4;i<end;i+=4) {
-            const x=Math.max(Math.abs(sa[i]),Math.abs(sb[i])),y=Math.max(Math.abs(sa[i+1]),Math.abs(sb[i+1])),z=Math.max(Math.abs(sa[i+2]),Math.abs(sb[i+2]));
-            if(x>bx) bx=x; if(y>by) by=y; if(z>bz) bz=z;
-          }
+        for(let i=baseOff,end=baseOff+n3c*4;i<end;i+=4) {
+          const x=Math.max(Math.abs(sa[i]),Math.abs(sb[i]));
+          const y=Math.max(Math.abs(sa[i+1]),Math.abs(sb[i+1]));
+          const z=Math.max(Math.abs(sa[i+2]),Math.abs(sb[i+2]));
+          if(x>bx) bx=x; if(y>by) by=y; if(z>bz) bz=z;
         }
         ex=se[0]+bx+pad; ey=se[1]+by+pad; ez=se[2]+bz+pad;
       }
@@ -596,5 +590,5 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     brightness=v.brightness??brightness;
     still=0;
   }
-  return {dev,count,look,errors,load,has,reset,warm,resize,render,scene,get ms(){return ms;},get best(){return best;}};
+  return {dev,count,look,errors,load,has,reset,warm,resize,render,redraw(){if(still>=100) still=98;},scene,get ms(){return ms;},get best(){return best;}};
 }

@@ -625,12 +625,12 @@ fn skyColor(d:vec3f,lod:f32)->h3 {
   let e=asin(clamp(d.y,-1.0,1.0))/(0.5*PI);
   let up=(sqrt(0.617796+0.856*max(e,0.0))-0.786)/0.428;
   let v=select(1888.0*(1.0-up),1888.0-2400.0*e,e<0.0)/2048.0;
-  let c=h3(textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,-d.z)/(2.0*PI)+0.5,v),lod*1.6).rgb);
-  return hf(4.0)*c/(hf(1.004)-c);
+  let c=textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,-d.z)/(2.0*PI)+0.5,v),lod*1.6).rgb;
+  return h3(4.0*c/(1.004-c));
 }
 fn sunSpot(d:vec3f,sharp:f32)->h3 {
   let c=dot(d,S.sun.xyz);
-  return h3(min(S.power.rgb*sharp*exp((c-1.0)*sharp*6.0),vec3f(6000.0)));
+  return h3(S.power.rgb*sharp*exp((c-1.0)*sharp*6.0));
 }
 fn noise2(p:vec2f)->f32 {
   let i=floor(p);
@@ -652,13 +652,6 @@ fn meadow(p:vec2f,far:f32)->h3 {
   let r=length(fract(g)-0.2-0.6*h.xy);
   let bloom=step(0.66,h.z)*smoothstep(0.42,0.60,noise2(p*0.17+40.0))*(1.0-smoothstep(0.03,0.075,r))*near*0.85;
   return mix(c,select(select(h3(0.75,0.74,0.68),h3(0.80,0.55,0.05),h.w>0.4),h3(0.30,0.16,0.62),h.w>0.7),hf(bloom));
-}
-fn floorGround(x:vec3f)->h3 {
-  let uv=(x.xz-S.region.xy)/S.region.zw;
-  var sun=1.0;
-  if(all(uv>vec2f(0))&&all(uv<vec2f(1))) {sun=textureSampleLevel(landT,skySamp,uv,0.0).r;}
-  let grain=1.0+0.05*(noise2(x.xz*7.0)-0.5)+0.05*(noise2(x.xz*41.0)-0.5)+0.09*(noise2(x.xz*1.3)-0.5);
-  return h3(0.72,0.709,0.691)*hf(grain/PI)*(h3(S.power.rgb)*hf(S.sun.y*sun)+h3(S.ambient.rgb)*hf(0.62));
 }
 fn ground(x:vec3f,far:f32)->h3 {
   let uv=(x.xz-S.region.xy)/S.region.zw;
@@ -816,6 +809,38 @@ fn octDec(e:vec2f)->vec3f {
   if(n.z<0.0) {let t=(1.0-abs(n.yx))*select(vec2f(-1.0),vec2f(1.0),n.xy>=vec2f(0.0)); n.x=t.x; n.y=t.y;}
   return normalize(n);
 }
+struct Ray {o:vec3f,d:vec3f,thr:h3,place:u32}
+fn packRay(o:vec3f,d:vec3f,thr:vec3f,ins:bool)->vec3u {
+  let lo=vec3f(S.wall.x-0.25,-0.25,-0.25);
+  let po=clamp((o-lo)/(S.tank.xyz-lo+0.25),vec3f(0.0),vec3f(1.0));
+  let px=u32(round(po.x*16383.0));
+  let py=u32(round(po.y*8191.0));
+  let pz=u32(round(po.z*4095.0));
+  let oc=clamp(octEnc(d),vec2f(-1.0),vec2f(1.0))*0.5+0.5;
+  let dx=u32(round(oc.x*4095.0));
+  let dy=u32(round(oc.y*4095.0));
+  let pt=clamp(thr,vec3f(0.0),vec3f(1.0));
+  let tr=u32(round(pt.x*1023.0));
+  let tg=u32(round(pt.y*1023.0));
+  let tb=u32(round(pt.z*1023.0));
+  let w0=px|(py<<14u)|((pz&31u)<<27u);
+  let w1=(pz>>5u)|(dx<<7u)|(dy<<19u)|(u32(ins)<<31u);
+  return vec3u(w0,w1,tr|(tg<<10u)|(tb<<20u));
+}
+fn unpackRay(s:vec3u)->Ray {
+  let lo=vec3f(S.wall.x-0.25,-0.25,-0.25);
+  let px=f32(s.x&0x3fffu)*(1.0/16383.0);
+  let py=f32((s.x>>14u)&0x1fffu)*(1.0/8191.0);
+  let pz=f32(((s.x>>27u)&0x1fu)|((s.y&0x7fu)<<5u))*(1.0/4095.0);
+  let o=lo+vec3f(px,py,pz)*(S.tank.xyz-lo+0.25);
+  let ox=f32((s.y>>7u)&0xfffu)*(2.0/4095.0)-1.0;
+  let oy=f32((s.y>>19u)&0xfffu)*(2.0/4095.0)-1.0;
+  let tr=f32(s.z&0x3ffu);
+  let tg=f32((s.z>>10u)&0x3ffu);
+  let tb=f32((s.z>>20u)&0x3ffu);
+  let thr=h3(vec3f(tr,tg,tb)*(0.5/1023.0));
+  return Ray(o,octDec(vec2f(ox,oy)),thr,select(1u,2u,(s.y>>31u)!=0u));
+}
 fn rim(x:vec3f)->f32 {
   let e=min(x-vec3f(S.wall.x,0,0),vec3f(S.tank.x,GLASS,S.tank.z)-x);
   return min(max(e.x,e.z),min(max(e.x,e.y),max(e.y,e.z)));
@@ -930,7 +955,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
       } else if(t<0.0) {
         o+=d*out.w;
         if(out.y<0.0) {
-          color+=thr*floorGround(o);
+          color+=thr*ground(o,1.0);
           alive=false;
         } else if(out.x<0.0&&o.y<PADDLE) {
           color+=thr*panel(o,-out.xyz,h3(plate),inside);
@@ -999,21 +1024,10 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
             let w=select(1.0-f,f,main);
             let up=f32(max(thr.x,max(thr.y,thr.z)))*w;
             if(up>0.025&&((st>>3u)&7u)<4u) {
-              let oLo=vec3f(S.wall.x-0.25,-0.25,-0.25);
-              let oInv=1.0/(S.tank.xyz-oLo+0.25);
-              let po=clamp((select(o+face*h,o-face*h,!main)-oLo)*oInv,vec3f(0.0),vec3f(1.0));
-              let px=u32(round(po.x*16383.0));
-              let py=u32(round(po.y*8191.0));
-              let pz=u32(round(po.z*4095.0));
-              let oc=clamp(octEnc(select(en,r,main)),vec2f(-1.0),vec2f(1.0))*0.5+0.5;
-              let dx=u32(round(oc.x*4095.0));
-              let dy=u32(round(oc.y*4095.0));
-              let pt=clamp(vec3f(thr)*(w*2.0),vec3f(0.0),vec3f(1.0));
-              let tr=u32(round(pt.x*1023.0));
-              let tg=u32(round(pt.y*1023.0));
-              let tb=u32(round(pt.z*1023.0));
               s3=s2; s2=s1; s1=s0;
-              s0=vec3u(px|(py<<14u)|((pz&31u)<<27u),(pz>>5u)|(dx<<7u)|(dy<<19u)|(u32(select(!inside,inside,main))<<31u),tr|(tg<<10u)|(tb<<20u));
+              let po=select(o+face*h,o-face*h,!main);
+              let pd=select(en,r,main);
+              s0=packRay(po,pd,vec3f(thr)*(w*2.0),select(!inside,inside,main));
               st+=8u;
             }
             thr*=hf(1.0-w);
@@ -1026,17 +1040,8 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
     if(!alive||max(thr.x,max(thr.y,thr.z))<hf(0.015)) {
       if(((st>>3u)&7u)==0u) {break;}
       st=(st-8u)&~7u;
-      let oLo=vec3f(S.wall.x-0.25,-0.25,-0.25);
-      let oSpan=S.tank.xyz-oLo+0.25;
-      let px=f32(s0.x&0x3fffu)*(1.0/16383.0);
-      let py=f32((s0.x>>14u)&0x1fffu)*(1.0/8191.0);
-      let pz=f32(((s0.x>>27u)&0x1fu)|((s0.y&0x7fu)<<5u))*(1.0/4095.0);
-      o=oLo+vec3f(px,py,pz)*oSpan;
-      let ox=f32((s0.y>>7u)&0xfffu)*(2.0/4095.0)-1.0;
-      let oy=f32((s0.y>>19u)&0xfffu)*(2.0/4095.0)-1.0;
-      d=octDec(vec2f(ox,oy));
-      thr=h3(vec3f(f32(s0.z&0x3ffu),f32((s0.z>>10u)&0x3ffu),f32((s0.z>>20u)&0x3ffu))*(0.5/1023.0));
-      st|=select(1u,2u,(s0.y>>31u)!=0u);
+      let r=unpackRay(s0);
+      o=r.o; d=r.d; thr=r.thr; st|=r.place;
       s0=s1; s1=s2; s2=s3;
     }
   }

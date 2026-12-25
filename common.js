@@ -83,7 +83,7 @@ export function createAutoGovernor({ count, slowNeed = 2, downMs = 20.5, upMs = 
   let hold = holdMin, lastStep = -Infinity, lastPromo = -Infinity, floor = 0;
   let idleMs = -1, idleAt = 0;
   const nextOf = (cur, dir) => findNext ? findNext(cur, dir) : (cur + dir >= 0 && cur + dir < count ? cur + dir : -1);
-  const underBudget = (now) => idleMs > 0 && (now - idleAt) < 1500 && idleMs < Math.max(18, ema * 0.5);
+  const underBudget = (now) => idleMs > 0 && (now - idleAt) < 1500 && idleMs < 18;
   const reset = (full = false) => {
     ema = -1; warmMs = 0; slow = fast = panic = 0; skip = true; idleMs = -1; idleAt = 0;
     if (full) { hold = holdMin; lastPromo = -Infinity; floor = 0; }
