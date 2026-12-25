@@ -1,7 +1,4 @@
-// Sparse 8x8x8 brick-pool clearer:
-// - Streams contiguous 512-cell bricks directly by pool slot (wg_id.x)
-// - Clears brick_mass.map + brick_vel_f16.map entries and zeroes brick_mass.cells
-// - brick_vel.cells is zeroed inline during updateGrid
+// Clears previous frame's active brick-map entries and resets pool header + indirect count.
 
 struct BrickVelMap {
     map: array<u32, 35964>,
@@ -11,7 +8,6 @@ struct BrickMass {
     map: array<i32, 35964>,
     bricks: array<u32, 24576>,
     hdr: array<u32, 4>,
-    cells: array<i32>,
 }
 
 override blocks_y: u32 = 31u;

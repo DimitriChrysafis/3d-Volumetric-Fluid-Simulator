@@ -1,6 +1,4 @@
-// Portable high-throughput B6 spatial sort for split particles (8B 18/18/19/9 packed pos + 16B unified vel+C vec4<u32>):
-// - Emits packed active_bins vec4<u32>(bin_id, start, end, packed_origin) eliminating div/mods in P2G/G2P
-// - Block-strided fused emit_histogram matching emit.wgsl + per-warp 3x3x3 anchors + 108-lane parallel flush
+// Portable B6 spatial sort for split particles (8B packed pos + 16B unified vel+C).
 
 struct SortParams {
     particle_count: u32,
@@ -35,15 +33,10 @@ fn rawBinCoord(raw: PosRaw) -> vec3<u32> {
     let c = min(unpackQ(raw) >> vec3<u32>(10u), vec3<u32>(u32(max_x), u32(max_y), u32(max_z)));
     return (c * 10923u) >> vec3<u32>(16u);
 }
-fn loadOutPos(p: u32) -> vec3f { return unpackPos(pos_out[p]); }
 fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) -> vec3f {
     let q = quantizePos(pos, idx, emit_params.frame_seed ^ 0x51a7c3d1u);
     pos_out[idx] = packQ(q, encodeSpeed9(v_len));
     return vec3f(q) * (1.0 / 1024.0);
-}
-fn scatterWrite(dst: u32, pid: u32, raw: PosRaw) {
-    pos_out[dst] = raw;
-    sort_pid.pid[dst] = pid;
 }
 
 struct SortPidScratch {
@@ -64,16 +57,10 @@ struct SortPidScratch {
 @group(0) @binding(10) var<storage, read_write> recycle_counter: array<atomic<u32>, 1>;
 @group(0) @binding(11) var<uniform> emit_params: EmitParams;
 
-fn pcg(v_in: u32) -> u32 {
-    let state = v_in * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
 fn rand3(seed: u32) -> vec3f {
-    let h0 = pcg(seed);
-    let h1 = pcg(h0);
-    let h2 = pcg(h1);
+    let h0 = posHash(seed);
+    let h1 = posHash(h0);
+    let h2 = posHash(h1);
     return vec3f(f32(h0), f32(h1), f32(h2)) * (1.0 / 4294967296.0);
 }
 
@@ -148,6 +135,43 @@ var<workgroup> wg_anchor: array<vec3<u32>, 4>;
 var<workgroup> wg_cnt: array<atomic<u32>, 108>;
 var<workgroup> wg_off: array<u32, 108>;
 
+fn flushWarpHist(lid: u32, in_range: bool, bc: vec3<u32>) {
+    let warp = lid >> 5u;
+    if ((lid & 31u) == 16u) {
+        wg_anchor[warp] = select(vec3<u32>(1u), bc, in_range);
+    }
+    workgroupBarrier();
+
+    let anc = wg_anchor[warp];
+    let warp_off = warp * 27u;
+    if (in_range) {
+        let dx = bc.x + 1u - anc.x;
+        let dy = bc.y + 1u - anc.y;
+        let dz = bc.z + 1u - anc.z;
+        if (dx < 3u && dy < 3u && dz < 3u) {
+            let slot = (dx * 3u + dy) * 3u + dz;
+            atomicAdd(&wg_cnt[warp_off + slot], 1u);
+        } else {
+            atomicAdd(&counts[binIdFromCoord(bc)], 1u);
+        }
+    }
+    workgroupBarrier();
+
+    if (lid < 108u) {
+        let c = atomicLoad(&wg_cnt[lid]);
+        if (c > 0u) {
+            let w = lid / 27u;
+            let s = lid - w * 27u;
+            let dx = s / 9u;
+            let rem = s - dx * 9u;
+            let dy = rem / 3u;
+            let dz = rem - dy * 3u;
+            let aw = wg_anchor[w];
+            atomicAdd(&counts[binIdFromCoord(vec3<u32>(aw.x + dx - 1u, aw.y + dy - 1u, aw.z + dz - 1u))], c);
+        }
+    }
+}
+
 @compute @workgroup_size(128)
 fn emit_histogram(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -155,8 +179,6 @@ fn emit_histogram(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
     let pid = id.x + (wg.y << 22u);
-    let lid = lid_v.x;
-    let warp = lid >> 5u;
     let stride = emit_params.slice_stride;
     let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
     let block_eligible = stride <= 1u || ((pid >> 7u) & (stride - 1u)) == phase;
@@ -173,7 +195,7 @@ fn emit_histogram(
                 pos = writeRiverParticleFused(pid, rand3(seed));
             }
         } else {
-            pos = loadOutPos(pid);
+            pos = unpackPos(pos_out[pid]);
             if (emit_params.max_recycle > 0u && block_eligible) {
                 let dy = pos.y - FLUME_MID_Y;
                 let dz = pos.z - FLUME_MID_Z;
@@ -184,7 +206,7 @@ fn emit_histogram(
                     var eligible = true;
                     if (stride <= 1u) {
                         let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-                        let gate = select(pcg(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
+                        let gate = select(posHash(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
                         eligible = gate == 0u;
                     }
                     if (eligible && atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
@@ -200,42 +222,7 @@ fn emit_histogram(
         bc = binCoordOf(pos);
     }
 
-    if ((lid & 31u) == 16u) {
-        wg_anchor[warp] = select(vec3<u32>(1u), bc, in_range);
-    }
-    workgroupBarrier();
-
-    let anc = wg_anchor[warp];
-    let warp_off = warp * 27u;
-    if (in_range) {
-        let dx = bc.x + 1u - anc.x;
-        let dy = bc.y + 1u - anc.y;
-        let dz = bc.z + 1u - anc.z;
-        if (dx < 3u && dy < 3u && dz < 3u) {
-            let slot = (dx * 3u + dy) * 3u + dz;
-            atomicAdd(&wg_cnt[warp_off + slot], 1u);
-        } else {
-            atomicAdd(&counts[binIdFromCoord(bc)], 1u);
-        }
-    }
-    workgroupBarrier();
-
-    if (lid < 108u) {
-        let c = atomicLoad(&wg_cnt[lid]);
-        if (c > 0u) {
-            let w = lid / 27u;
-            let s = lid - w * 27u;
-            let dx = s / 9u;
-            let rem = s - dx * 9u;
-            let dy = rem / 3u;
-            let dz = rem - dy * 3u;
-            let aw = wg_anchor[w];
-            let bx = aw.x + dx - 1u;
-            let by = aw.y + dy - 1u;
-            let bz = aw.z + dz - 1u;
-            atomicAdd(&counts[binIdFromCoord(vec3<u32>(bx, by, bz))], c);
-        }
-    }
+    flushWarpHist(lid_v.x, in_range, bc);
 }
 
 @compute @workgroup_size(128)
@@ -245,49 +232,12 @@ fn histogram(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
     let pid = id.x + (wg.y << 22u);
-    let lid = lid_v.x;
-    let warp = lid >> 5u;
     let in_range = pid < params.particle_count;
     var bc = vec3<u32>(0u);
     if (in_range) {
         bc = rawBinCoord(pos_in[pid]);
     }
-    if ((lid & 31u) == 16u) {
-        wg_anchor[warp] = select(vec3<u32>(1u), bc, in_range);
-    }
-    workgroupBarrier();
-
-    let anc = wg_anchor[warp];
-    let warp_off = warp * 27u;
-    if (in_range) {
-        let dx = bc.x + 1u - anc.x;
-        let dy = bc.y + 1u - anc.y;
-        let dz = bc.z + 1u - anc.z;
-        if (dx < 3u && dy < 3u && dz < 3u) {
-            let slot = (dx * 3u + dy) * 3u + dz;
-            atomicAdd(&wg_cnt[warp_off + slot], 1u);
-        } else {
-            atomicAdd(&counts[binIdFromCoord(bc)], 1u);
-        }
-    }
-    workgroupBarrier();
-
-    if (lid < 108u) {
-        let c = atomicLoad(&wg_cnt[lid]);
-        if (c > 0u) {
-            let w = lid / 27u;
-            let s = lid - w * 27u;
-            let dx = s / 9u;
-            let rem = s - dx * 9u;
-            let dy = rem / 3u;
-            let dz = rem - dy * 3u;
-            let aw = wg_anchor[w];
-            let bx = aw.x + dx - 1u;
-            let by = aw.y + dy - 1u;
-            let bz = aw.z + dz - 1u;
-            atomicAdd(&counts[binIdFromCoord(vec3<u32>(bx, by, bz))], c);
-        }
-    }
+    flushWarpHist(lid_v.x, in_range, bc);
 }
 
 var<workgroup> smem: array<u32, 272>;
@@ -583,7 +533,8 @@ fn scatter(
 
     if (in_range) {
         let dst = select(sub_rank, wg_off[wslot] + sub_rank, in_nb);
-        scatterWrite(dst, pid, pv);
+        pos_out[dst] = pv;
+        sort_pid.pid[dst] = pid;
         if (params._pad != 0u && ((vis_in[pid >> 5u] >> (pid & 31u)) & 1u) != 0u) {
             atomicOr(&vis_out[dst >> 5u], 1u << (dst & 31u));
         }

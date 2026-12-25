@@ -1,6 +1,3 @@
-// Two-Way Fluid-Rigid Body Floating Rubber Duck Physics (GPU Compute)
-// - Column-per-lane sampling with descending Y-brick caching & non-atomic s_col_top
-// - Single-barrier fluid gather + lane-0 scalar duck-duck for <= 17 ducks
 // Prepended with sceneSdf.wgsl at pipeline creation.
 
 struct BrickVelF16 {
@@ -98,6 +95,59 @@ fn resolveDuckBounds(d_in: Duck) -> Duck {
     if (d.pos.y > max_y) {
         d.pos.y = max_y;
         d.vel.y = min(d.vel.y, 0.0);
+    }
+    return d;
+}
+
+struct DuckImpulse {
+    dp: vec3f,
+    dv: vec3f,
+    da: f32,
+}
+
+fn accumDuckPairs(idx: u32, pos: vec3f, vel: vec3f, scale: f32, first: u32, step: u32, dcount: u32) -> DuckImpulse {
+    var dp_acc = vec3f(0.0);
+    var dv_acc = vec3f(0.0);
+    var da_acc = 0.0;
+    for (var j = first; j < dcount; j += step) {
+        if (j == idx) { continue; }
+        let other = previous[j];
+        if (other.scale <= 0.0) { continue; }
+        let diff = pos - other.pos;
+        let min_dist = (scale + other.scale) * 0.96;
+        let dist2 = dot(diff, diff);
+        if (dist2 < min_dist * min_dist && dist2 > 1e-4) {
+            let inv_dist = inverseSqrt(dist2);
+            let dist = dist2 * inv_dist;
+            let n = diff * inv_dist;
+            dp_acc += n * ((min_dist - dist) * 0.42);
+            let rel_v = vel - other.vel;
+            let vn = dot(rel_v, n);
+            if (vn < 0.0) {
+                dv_acc -= n * (vn * 0.65);
+                da_acc += (n.x * rel_v.z - n.z * rel_v.x) * 0.06;
+            }
+        }
+    }
+    return DuckImpulse(dp_acc, dv_acc, da_acc);
+}
+
+fn applyDuckImpulse(d_in: Duck, imp: DuckImpulse) -> Duck {
+    var d = d_in;
+    var dp = imp.dp;
+    let dp2 = dot(dp, dp);
+    if (dp2 > 6.25) {
+        dp *= 2.5 * inverseSqrt(dp2);
+    }
+    d.pos += dp;
+    d.vel += imp.dv;
+    d.ang_vel += imp.da;
+    let spd2 = dot(d.vel, d.vel);
+    if (spd2 > 14.44) {
+        d.vel *= 3.8 * inverseSqrt(spd2);
+    }
+    if (dp2 > 0.0) {
+        d = resolveDuckBounds(d);
     }
     return d;
 }
@@ -310,43 +360,7 @@ fn updateDucks(
 
         if (dcount > 2u) {
             if (dcount <= 17u) {
-                var dp_acc = vec3f(0.0);
-                var dv_acc = vec3f(0.0);
-                var da_acc = 0.0;
-                for (var j = 1u; j < dcount; j++) {
-                    if (j == idx) { continue; }
-                    let other = previous[j];
-                    if (other.scale <= 0.0) { continue; }
-                    let diff = d.pos - other.pos;
-                    let min_dist = (d.scale + other.scale) * 0.96;
-                    let dist2 = dot(diff, diff);
-                    if (dist2 < min_dist * min_dist && dist2 > 1e-4) {
-                        let inv_dist = inverseSqrt(dist2);
-                        let dist = dist2 * inv_dist;
-                        let n = diff * inv_dist;
-                        dp_acc += n * ((min_dist - dist) * 0.42);
-                        let rel_v = d.vel - other.vel;
-                        let vn = dot(rel_v, n);
-                        if (vn < 0.0) {
-                            dv_acc -= n * (vn * 0.65);
-                            da_acc += (n.x * rel_v.z - n.z * rel_v.x) * 0.06;
-                        }
-                    }
-                }
-                let dp_acc2 = dot(dp_acc, dp_acc);
-                if (dp_acc2 > 6.25) {
-                    dp_acc *= 2.5 * inverseSqrt(dp_acc2);
-                }
-                d.pos += dp_acc;
-                d.vel += dv_acc;
-                d.ang_vel += da_acc;
-                let spd2_acc = dot(d.vel, d.vel);
-                if (spd2_acc > 14.44) {
-                    d.vel *= 3.8 * inverseSqrt(spd2_acc);
-                }
-                if (dp_acc2 > 0.0) {
-                    d = resolveDuckBounds(d);
-                }
+                d = applyDuckImpulse(d, accumDuckPairs(idx, d.pos, d.vel, d.scale, 1u, 1u, dcount));
             } else {
                 s_cur_pos = vec4f(d.pos, d.scale);
                 s_cur_vel = d.vel;
@@ -357,33 +371,9 @@ fn updateDucks(
     if (dcount > 17u) {
         workgroupBarrier();
         if (is_alive) {
-            let my_ps = s_cur_pos;
-            let my_v = s_cur_vel;
-            var dp_acc = vec3f(0.0);
-            var dv_acc = vec3f(0.0);
-            var da_acc = 0.0;
-            for (var j = 1u + lid; j < dcount; j += 32u) {
-                if (j == idx) { continue; }
-                let other = previous[j];
-                if (other.scale <= 0.0) { continue; }
-                let diff = my_ps.xyz - other.pos;
-                let min_dist = (my_ps.w + other.scale) * 0.96;
-                let dist2 = dot(diff, diff);
-                if (dist2 < min_dist * min_dist && dist2 > 1e-4) {
-                    let inv_dist = inverseSqrt(dist2);
-                    let dist = dist2 * inv_dist;
-                    let n = diff * inv_dist;
-                    dp_acc += n * ((min_dist - dist) * 0.42);
-                    let rel_v = my_v - other.vel;
-                    let vn = dot(rel_v, n);
-                    if (vn < 0.0) {
-                        dv_acc -= n * (vn * 0.65);
-                        da_acc += (n.x * rel_v.z - n.z * rel_v.x) * 0.06;
-                    }
-                }
-            }
-            s_mv[lid] = vec4f(dp_acc, da_acc);
-            s_dv[lid] = dv_acc;
+            let imp = accumDuckPairs(idx, s_cur_pos.xyz, s_cur_vel, s_cur_pos.w, 1u + lid, 32u, dcount);
+            s_mv[lid] = vec4f(imp.dp, imp.da);
+            s_dv[lid] = imp.dv;
         }
         workgroupBarrier();
         if (lid != 0u || !is_alive) { return; }
@@ -393,21 +383,7 @@ fn updateDucks(
             mp_tot += s_mv[k];
             mv_tot += s_dv[k];
         }
-        var dp = mp_tot.xyz;
-        let dp2 = dot(dp, dp);
-        if (dp2 > 6.25) {
-            dp *= 2.5 * inverseSqrt(dp2);
-        }
-        d.pos += dp;
-        d.vel += mv_tot;
-        d.ang_vel += mp_tot.w;
-        let spd2 = dot(d.vel, d.vel);
-        if (spd2 > 14.44) {
-            d.vel *= 3.8 * inverseSqrt(spd2);
-        }
-        if (dp2 > 0.0) {
-            d = resolveDuckBounds(d);
-        }
+        d = applyDuckImpulse(d, DuckImpulse(mp_tot.xyz, mv_tot, mp_tot.w));
     } else if (lid != 0u || !is_alive) {
         return;
     }

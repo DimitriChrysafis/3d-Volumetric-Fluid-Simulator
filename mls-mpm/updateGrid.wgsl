@@ -1,7 +1,3 @@
-// Sparse 8x8x8 brick-pool updateGrid:
-// - Streams contiguous 2 KiB mass + 6 KiB vel bricks directly by pool slot (wg_id.x)
-// - Reads 4B mass first; skips 12B vel completely on empty cells
-// - 1 KB WG duck cache + 6.96 cull radius
 // Prepended with sceneSdf.wgsl at pipeline creation.
 
 struct BrickVelBlock {
@@ -187,6 +183,31 @@ fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd
     return clampAndPack(v, mass);
 }
 
+fn clearCell(slot: u32, loc: u32, ci: u32) {
+    brick_vel.bricks[slot].vx[loc] = 0;
+    brick_vel.bricks[slot].vy[loc] = 0;
+    brick_vel.bricks[slot].vz[loc] = 0;
+    brick_mass.cells[ci] = 0;
+}
+
+fn updateInteriorCell(slot: u32, loc: u32, ci: u32, m: i32, grav: f32) {
+    if (m > 0) {
+        brick_vel_f16.cells[ci] = clampAndPack(processCellCore(ci, m, grav), m);
+    } else {
+        brick_vel_f16.cells[ci] = vec2<u32>(0u);
+    }
+    if (m != 0) { clearCell(slot, loc, ci); }
+}
+
+fn updateBoundaryCell(slot: u32, loc: u32, ci: u32, m: i32, x: i32, y: i32, z: i32, sdf_flags: u32, nd: u32, ts: f32, grav: f32) {
+    if (m > 0) {
+        brick_vel_f16.cells[ci] = processCell(ci, m, x, y, z, sdf_flags, nd, ts, grav);
+    } else {
+        brick_vel_f16.cells[ci] = vec2<u32>(0u);
+    }
+    if (m != 0) { clearCell(slot, loc, ci); }
+}
+
 @compute @workgroup_size(8, 4, 8)
 fn updateGrid(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -258,36 +279,8 @@ fn updateGrid(
         && bz_i >= 2 && bz_i + 7 <= max_z;
 
     if (interior) {
-        if (m0 > 0) {
-            brick_vel_f16.cells[i0] = clampAndPack(processCellCore(i0, m0, grav), m0);
-            brick_vel.bricks[slot].vx[loc0] = 0;
-            brick_vel.bricks[slot].vy[loc0] = 0;
-            brick_vel.bricks[slot].vz[loc0] = 0;
-            brick_mass.cells[i0] = 0;
-        } else {
-            if (m0 != 0) {
-                brick_vel.bricks[slot].vx[loc0] = 0;
-                brick_vel.bricks[slot].vy[loc0] = 0;
-                brick_vel.bricks[slot].vz[loc0] = 0;
-                brick_mass.cells[i0] = 0;
-            }
-            brick_vel_f16.cells[i0] = vec2<u32>(0u);
-        }
-        if (m1 > 0) {
-            brick_vel_f16.cells[i1] = clampAndPack(processCellCore(i1, m1, grav), m1);
-            brick_vel.bricks[slot].vx[loc1] = 0;
-            brick_vel.bricks[slot].vy[loc1] = 0;
-            brick_vel.bricks[slot].vz[loc1] = 0;
-            brick_mass.cells[i1] = 0;
-        } else {
-            if (m1 != 0) {
-                brick_vel.bricks[slot].vx[loc1] = 0;
-                brick_vel.bricks[slot].vy[loc1] = 0;
-                brick_vel.bricks[slot].vz[loc1] = 0;
-                brick_mass.cells[i1] = 0;
-            }
-            brick_vel_f16.cells[i1] = vec2<u32>(0u);
-        }
+        updateInteriorCell(slot, loc0, i0, m0, grav);
+        updateInteriorCell(slot, loc1, i1, m1, grav);
         return;
     }
 
@@ -297,38 +290,10 @@ fn updateGrid(
 
     let y0 = by_i + i32(local_id.y);
     if (xz_in && y0 < box_y) {
-        if (m0 > 0) {
-            brick_vel_f16.cells[i0] = processCell(i0, m0, x, y0, z, sdf_flags, nd, ts, grav);
-            brick_vel.bricks[slot].vx[loc0] = 0;
-            brick_vel.bricks[slot].vy[loc0] = 0;
-            brick_vel.bricks[slot].vz[loc0] = 0;
-            brick_mass.cells[i0] = 0;
-        } else {
-            if (m0 != 0) {
-                brick_vel.bricks[slot].vx[loc0] = 0;
-                brick_vel.bricks[slot].vy[loc0] = 0;
-                brick_vel.bricks[slot].vz[loc0] = 0;
-                brick_mass.cells[i0] = 0;
-            }
-            brick_vel_f16.cells[i0] = vec2<u32>(0u);
-        }
+        updateBoundaryCell(slot, loc0, i0, m0, x, y0, z, sdf_flags, nd, ts, grav);
     }
     let y1 = y0 + 4;
     if (xz_in && y1 < box_y) {
-        if (m1 > 0) {
-            brick_vel_f16.cells[i1] = processCell(i1, m1, x, y1, z, sdf_flags, nd, ts, grav);
-            brick_vel.bricks[slot].vx[loc1] = 0;
-            brick_vel.bricks[slot].vy[loc1] = 0;
-            brick_vel.bricks[slot].vz[loc1] = 0;
-            brick_mass.cells[i1] = 0;
-        } else {
-            if (m1 != 0) {
-                brick_vel.bricks[slot].vx[loc1] = 0;
-                brick_vel.bricks[slot].vy[loc1] = 0;
-                brick_vel.bricks[slot].vz[loc1] = 0;
-                brick_mass.cells[i1] = 0;
-            }
-            brick_vel_f16.cells[i1] = vec2<u32>(0u);
-        }
+        updateBoundaryCell(slot, loc1, i1, m1, x, y1, z, sdf_flags, nd, ts, grav);
     }
 }

@@ -26,14 +26,29 @@ alias P1T = /*P2G1_T*/f32/*END_P2G1_T*/;
 alias P1V3 = vec3<P1T>;
 
 /*P2G1_SUB0*/
-var<workgroup> s_mass8: array<atomic<i32>, 568>;
-var<workgroup> s_base8: array<u32, 216>;
+const STRIDE_Y: u32 = 9u;
+const STRIDE_X: u32 = 71u;
+const SCAN_BLOCKS: u32 = 54u;
+const SCAN_SLOTS: u32 = 64u;
+const SCAN_OFF: u32 = 256u;
+const SCAN_GRP: u32 = 8u;
+const SCAN_GRP_OFF: u32 = 320u;
+var<workgroup> s_mass: array<atomic<i32>, 568>;
+var<workgroup> s_base: array<u32, 216>;
 var<workgroup> s_bbase8: array<i32, 8>;
 /*END_P2G1_SUB0*/
 /*P2G1_SUB1*/
-var<workgroup> s_mass10: array<atomic<i32>, 1010>;
-var<workgroup> s_base10: array<u32, 512>;
+const STRIDE_Y: u32 = 10u;
+const STRIDE_X: u32 = 101u;
+const SCAN_BLOCKS: u32 = 128u;
+const SCAN_SLOTS: u32 = 128u;
+const SCAN_OFF: u32 = 512u;
+const SCAN_GRP: u32 = 16u;
+const SCAN_GRP_OFF: u32 = 640u;
+var<workgroup> s_mass: array<atomic<i32>, 1010>;
+var<workgroup> s_base: array<u32, 512>;
 var<workgroup> s_bbase27: array<i32, 27>;
+var<workgroup> s_out: atomic<u32>;
 /*END_P2G1_SUB1*/
 var<workgroup> s_perm: array<atomic<u32>, /*P2G1_PERM_WORDS*/512/*END_P2G1_PERM_WORDS*/>;
 fn permStore(slot: u32, p: u32, start: u32) {
@@ -53,7 +68,6 @@ fn permFlush(start: u32, n_words: u32, lid: u32) {
     }
 }
 var<workgroup> s_qps: u32;
-var<workgroup> s_out: atomic<u32>;
 /*P2G1_SG_DECL*//*END_P2G1_SG_DECL*/
 
 struct AxisW {
@@ -118,21 +132,11 @@ fn f2iS(x: P1T) -> i32 { return f2i(x); }
 fn toF32Scaled(k: P1V3) -> vec3f { return k; }
 /*END_P2G1_SCALE*/
 
-/*P2G1_SUB0*/
-fn massRow8(row: u32, k: P1V3) {
-    atomicAdd(&s_mass8[row], f2iS(k.x));
-    atomicAdd(&s_mass8[row + 1u], f2iS(k.y));
-    atomicAdd(&s_mass8[row + 2u], f2iS(k.z));
+fn massRow(row: u32, k: P1V3) {
+    atomicAdd(&s_mass[row], f2iS(k.x));
+    atomicAdd(&s_mass[row + 1u], f2iS(k.y));
+    atomicAdd(&s_mass[row + 2u], f2iS(k.z));
 }
-/*END_P2G1_SUB0*/
-
-/*P2G1_SUB1*/
-fn massRow10(row: u32, k: P1V3) {
-    atomicAdd(&s_mass10[row], f2iS(k.x));
-    atomicAdd(&s_mass10[row + 1u], f2iS(k.y));
-    atomicAdd(&s_mass10[row + 2u], f2iS(k.z));
-}
-/*END_P2G1_SUB1*/
 
 fn massRowGlobal(gx: i32, gy: i32, gz0: i32, k: vec3f) {
     if (gx < 0 || gx >= box_x || gy < 0 || gy >= box_y) { return; }
@@ -217,33 +221,102 @@ fn massSingleTile(wa: AxisW) -> MassTile {
     return MassTile(r00, r01, r02, r10, r11, r12, r20, r21, r22);
 }
 
-/*P2G1_SUB0*/
-fn massScatter8(lbase: u32, m: MassTile) {
-    massRow8(lbase, m.r00);
-    massRow8(lbase + 9u, m.r01);
-    massRow8(lbase + 18u, m.r02);
-    massRow8(lbase + 71u, m.r10);
-    massRow8(lbase + 80u, m.r11);
-    massRow8(lbase + 89u, m.r12);
-    massRow8(lbase + 142u, m.r20);
-    massRow8(lbase + 151u, m.r21);
-    massRow8(lbase + 160u, m.r22);
+fn massScatter(lbase: u32, m: MassTile) {
+    massRow(lbase, m.r00);
+    massRow(lbase + STRIDE_Y, m.r01);
+    massRow(lbase + 2u * STRIDE_Y, m.r02);
+    massRow(lbase + STRIDE_X, m.r10);
+    massRow(lbase + STRIDE_X + STRIDE_Y, m.r11);
+    massRow(lbase + STRIDE_X + 2u * STRIDE_Y, m.r12);
+    massRow(lbase + 2u * STRIDE_X, m.r20);
+    massRow(lbase + 2u * STRIDE_X + STRIDE_Y, m.r21);
+    massRow(lbase + 2u * STRIDE_X + 2u * STRIDE_Y, m.r22);
 }
-/*END_P2G1_SUB0*/
 
-/*P2G1_SUB1*/
-fn massScatter10(lbase: u32, m: MassTile) {
-    massRow10(lbase, m.r00);
-    massRow10(lbase + 10u, m.r01);
-    massRow10(lbase + 20u, m.r02);
-    massRow10(lbase + 101u, m.r10);
-    massRow10(lbase + 111u, m.r11);
-    massRow10(lbase + 121u, m.r12);
-    massRow10(lbase + 202u, m.r20);
-    massRow10(lbase + 212u, m.r21);
-    massRow10(lbase + 222u, m.r22);
+struct GroupMass {
+    cell: vec3i,
+    m: MassTile,
 }
-/*END_P2G1_SUB1*/
+
+fn groupMassTile(wi: u32, start: u32, nq: u32, np: u32) -> GroupMass {
+    let nqp = nq + np;
+    if (wi < nq) {
+        let gq = 4u * wi;
+        let p01 = permLoad2(gq, start);
+        let p23 = permLoad2(gq + 2u, start);
+        let ca = loadCD(p01.x);
+        return GroupMass(ca.cell, massQuadTile(axisWeights(ca.d), axisWeights(loadD(p01.y)), axisWeights(loadD(p23.x)), axisWeights(loadD(p23.y))));
+    }
+    if (wi < nqp) {
+        let pi = np - 1u - (wi - nq);
+        let p01 = permLoad2(4u * nq + 2u * pi, start);
+        let ca = loadCD(p01.x);
+        return GroupMass(ca.cell, massPairTile(axisWeights(ca.d), axisWeights(loadD(p01.y))));
+    }
+    let cs = loadCD(permLoad(4u * nq + 2u * np + (wi - nqp), start));
+    return GroupMass(cs.cell, massSingleTile(axisWeights(cs.d)));
+}
+
+/*P2G1_FALLBACK_SCAN*/
+fn scanQpsFallback(lid: u32, e: u32) -> u32 {
+    let k4 = 4u * lid;
+    var c = vec4<u32>(0u);
+    if (lid < SCAN_SLOTS) {
+        if (lid < SCAN_BLOCKS) {
+            c = vec4<u32>(u32(atomicLoad(&s_mass[k4])), u32(atomicLoad(&s_mass[k4 + 1u])),
+                          u32(atomicLoad(&s_mass[k4 + 2u])), u32(atomicLoad(&s_mass[k4 + 3u])));
+        }
+        let q = c >> vec4<u32>(2u);
+        let p = (c >> vec4<u32>(1u)) & vec4<u32>(1u);
+        let s = c & vec4<u32>(1u);
+        let qps = ((q.x + q.y + q.z + q.w) << 20u) | ((p.x + p.y + p.z + p.w) << 10u) | (s.x + s.y + s.z + s.w);
+        atomicStore(&s_mass[SCAN_OFF + lid], i32(qps));
+    }
+    workgroupBarrier();
+
+    if (lid < SCAN_GRP) {
+        let b = SCAN_OFF + 8u * lid;
+        var acc = 0u;
+        for (var j = 0u; j < 8u; j++) {
+            let v = u32(atomicLoad(&s_mass[b + j]));
+            atomicStore(&s_mass[b + j], i32(acc));
+            acc += v;
+        }
+        atomicStore(&s_mass[SCAN_GRP_OFF + lid], i32(acc));
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        var acc = 0u;
+        for (var j = 0u; j < SCAN_GRP; j++) {
+            let v = u32(atomicLoad(&s_mass[SCAN_GRP_OFF + j]));
+            atomicStore(&s_mass[SCAN_GRP_OFF + j], i32(acc));
+            acc += v;
+        }
+        s_qps = acc;
+        active_bins[e].x = acc;
+    }
+    workgroupBarrier();
+
+    if (lid < SCAN_BLOCKS) {
+        let base_qps = u32(atomicLoad(&s_mass[SCAN_GRP_OFF + (lid >> 3u)])) + u32(atomicLoad(&s_mass[SCAN_OFF + lid]));
+        var qb = base_qps >> 20u;
+        var pb = (base_qps >> 10u) & 1023u;
+        var sb = base_qps & 1023u;
+        for (var j = 0u; j < 4u; j++) {
+            let cj = c[j];
+            s_base[k4 + j] = (qb << 20u) | (pb << 10u) | sb;
+            atomicStore(&s_mass[k4 + j], i32((cj & 3u) << 16u));
+            qb += cj >> 2u;
+            pb += (cj >> 1u) & 1u;
+            sb += cj & 1u;
+        }
+    }
+    workgroupBarrier();
+
+    return s_qps;
+}
+/*END_P2G1_FALLBACK_SCAN*/
 
 fn massGlobal(c: vec3i, w: AxisW) {
     let wz = scaleZ(w.z);
@@ -296,70 +369,13 @@ fn p2g_1_sub0(
     var it = 0u;
     for (var p = start + lid; p < end; p += P2G1_WG) {
         let key = cellKey8(loadCell(p), o);
-        atomicAdd(&s_mass8[key], 1);
+        atomicAdd(&s_mass[key], 1);
         /*P2G1_SUB0_KEYS_PACK*/keys |= key << (it << 3u);/*END_P2G1_SUB0_KEYS_PACK*/
         it += 1u;
     }
     workgroupBarrier();
 
-    /*P2G1_SUB0_SCAN*/
-    let k4 = 4u * lid;
-    var c = vec4<u32>(0u);
-    if (lid < 64u) {
-        if (lid < 54u) {
-            c = vec4<u32>(u32(atomicLoad(&s_mass8[k4])), u32(atomicLoad(&s_mass8[k4 + 1u])),
-                          u32(atomicLoad(&s_mass8[k4 + 2u])), u32(atomicLoad(&s_mass8[k4 + 3u])));
-        }
-        let q = c >> vec4<u32>(2u);
-        let p = (c >> vec4<u32>(1u)) & vec4<u32>(1u);
-        let s = c & vec4<u32>(1u);
-        let qps = ((q.x + q.y + q.z + q.w) << 20u) | ((p.x + p.y + p.z + p.w) << 10u) | (s.x + s.y + s.z + s.w);
-        atomicStore(&s_mass8[256u + lid], i32(qps));
-    }
-    workgroupBarrier();
-
-    if (lid < 8u) {
-        let b = 256u + 8u * lid;
-        var acc = 0u;
-        for (var j = 0u; j < 8u; j++) {
-            let v = u32(atomicLoad(&s_mass8[b + j]));
-            atomicStore(&s_mass8[b + j], i32(acc));
-            acc += v;
-        }
-        atomicStore(&s_mass8[320u + lid], i32(acc));
-    }
-    workgroupBarrier();
-
-    if (lid == 0u) {
-        var acc = 0u;
-        for (var j = 0u; j < 8u; j++) {
-            let v = u32(atomicLoad(&s_mass8[320u + j]));
-            atomicStore(&s_mass8[320u + j], i32(acc));
-            acc += v;
-        }
-        s_qps = acc;
-        active_bins[e].x = acc;
-    }
-    workgroupBarrier();
-
-    if (lid < 54u) {
-        let base_qps = u32(atomicLoad(&s_mass8[320u + (lid >> 3u)])) + u32(atomicLoad(&s_mass8[256u + lid]));
-        var qb = base_qps >> 20u;
-        var pb = (base_qps >> 10u) & 1023u;
-        var sb = base_qps & 1023u;
-        for (var j = 0u; j < 4u; j++) {
-            let cj = c[j];
-            s_base8[k4 + j] = (qb << 20u) | (pb << 10u) | sb;
-            atomicStore(&s_mass8[k4 + j], i32((cj & 3u) << 16u));
-            qb += cj >> 2u;
-            pb += (cj >> 1u) & 1u;
-            sb += cj & 1u;
-        }
-    }
-    workgroupBarrier();
-
-    let wg_qps = s_qps;
-    /*END_P2G1_SUB0_SCAN*/
+    /*P2G1_SUB0_SCAN*/let wg_qps = scanQpsFallback(lid, e);/*END_P2G1_SUB0_SCAN*/
     let nq = wg_qps >> 20u;
     let np = (wg_qps >> 10u) & 1023u;
     let ns = wg_qps & 1023u;
@@ -368,13 +384,13 @@ fn p2g_1_sub0(
         /*P2G1_SUB0_KEYS_UNPACK*/let key = (keys >> (it << 3u)) & 255u;/*END_P2G1_SUB0_KEYS_UNPACK*/
         it += 1u;
         let k = min(key, 215u);
-        let slot = quadSlot(u32(atomicAdd(&s_mass8[k], 1)), s_base8[k], nq, np);
+        let slot = quadSlot(u32(atomicAdd(&s_mass[k], 1)), s_base[k], nq, np);
         permStore(slot, p, start);
     }
     workgroupBarrier();
 
     for (var i = lid; i < /*P2G1_SUB0_CLEAR*/328u/*END_P2G1_SUB0_CLEAR*/; i += P2G1_WG) {
-        atomicStore(&s_mass8[i], 0);
+        atomicStore(&s_mass[i], 0);
     }
     workgroupBarrier();
 
@@ -394,38 +410,11 @@ fn p2g_1_sub0(
         s_bbase8[bi] = base;
     }
 
-    let nqp = nq + np;
-    let n_groups = nqp + ns;
-    let p_base_l = 4u * nq;
-    let s_base_l = p_base_l + 2u * np;
+    let n_groups = nq + np + ns;
     for (var wi = lid; wi < n_groups; wi += P2G1_WG) {
-        var cell: vec3i;
-        var m: MassTile;
-        if (wi < nq) {
-            let gq = 4u * wi;
-            let p01 = permLoad2(gq, start);
-            let p23 = permLoad2(gq + 2u, start);
-            let ca = loadCD(p01.x);
-            let db = loadD(p01.y);
-            let dc = loadD(p23.x);
-            let dd = loadD(p23.y);
-            cell = ca.cell;
-            m = massQuadTile(axisWeights(ca.d), axisWeights(db), axisWeights(dc), axisWeights(dd));
-        } else if (wi < nqp) {
-            let pi = np - 1u - (wi - nq);
-            let p01 = permLoad2(p_base_l + 2u * pi, start);
-            let ca = loadCD(p01.x);
-            let db = loadD(p01.y);
-            cell = ca.cell;
-            m = massPairTile(axisWeights(ca.d), axisWeights(db));
-        } else {
-            let si = wi - nqp;
-            let cs = loadCD(permLoad(s_base_l + si, start));
-            cell = cs.cell;
-            m = massSingleTile(axisWeights(cs.d));
-        }
-        let l = min(vec3u(cell - o), vec3u(5u));
-        massScatter8(l.x * 71u + l.y * 9u + l.z, m);
+        let gm = groupMassTile(wi, start, nq, np);
+        let l = min(vec3u(gm.cell - o), vec3u(5u));
+        massScatter(l.x * STRIDE_X + l.y * STRIDE_Y + l.z, gm.m);
     }
     workgroupBarrier();
 
@@ -434,14 +423,14 @@ fn p2g_1_sub0(
     let tz0 = lid & 7u;
     let gy0 = oy + i32(ty0) - 1;
     let gz0 = oz + i32(tz0) - 1;
-    let base_si = ty0 * 9u + tz0;
+    let base_si = ty0 * STRIDE_Y + tz0;
     let yz_in = gy0 >= 0 && gy0 < box_y && gz0 >= 0 && gz0 < box_z;
     let ugy = u32(max(gy0, 0));
     let ugz = u32(max(gz0, 0));
     let dbyz = (((ugy >> 3u) - by0) << 1u) | ((ugz >> 3u) - bz0);
     let lyz = ((ugy & 7u) << 3u) | (ugz & 7u);
     for (var tx = lid >> 6u; tx < 8u; tx += 4u) {
-        let m = atomicLoad(&s_mass8[tx * 71u + base_si]);
+        let m = atomicLoad(&s_mass[tx * STRIDE_X + base_si]);
         if (m != 0) {
             let gx = ox + i32(tx) - 1;
             if (interior || (yz_in && gx >= 0 && gx < box_x)) {
@@ -501,7 +490,7 @@ fn p2g_1_sub1(
     for (var p = start + lid; p < end; p += P2G1_WG) {
         let key = cellKey10(loadCell(p), o1);
         if (key < 512u) {
-            atomicAdd(&s_mass10[key & 511u], 1);
+            atomicAdd(&s_mass[key & 511u], 1);
         }
         let sh = (it & 1u) << 4u;
         if (it < 2u) {
@@ -513,63 +502,7 @@ fn p2g_1_sub1(
     }
     workgroupBarrier();
 
-    /*P2G1_SUB1_SCAN*/
-    let k4 = 4u * lid;
-    var c = vec4<u32>(0u);
-    if (lid < 128u) {
-        c = vec4<u32>(u32(atomicLoad(&s_mass10[k4])), u32(atomicLoad(&s_mass10[k4 + 1u])),
-                      u32(atomicLoad(&s_mass10[k4 + 2u])), u32(atomicLoad(&s_mass10[k4 + 3u])));
-        let q = c >> vec4<u32>(2u);
-        let p = (c >> vec4<u32>(1u)) & vec4<u32>(1u);
-        let s = c & vec4<u32>(1u);
-        let qps = ((q.x + q.y + q.z + q.w) << 20u) | ((p.x + p.y + p.z + p.w) << 10u) | (s.x + s.y + s.z + s.w);
-        atomicStore(&s_mass10[512u + lid], i32(qps));
-    }
-    workgroupBarrier();
-
-    if (lid < 16u) {
-        let b = 512u + 8u * lid;
-        var acc = 0u;
-        for (var j = 0u; j < 8u; j++) {
-            let v = u32(atomicLoad(&s_mass10[b + j]));
-            atomicStore(&s_mass10[b + j], i32(acc));
-            acc += v;
-        }
-        atomicStore(&s_mass10[640u + lid], i32(acc));
-    }
-    workgroupBarrier();
-
-    if (lid == 0u) {
-        var acc = 0u;
-        for (var j = 0u; j < 16u; j++) {
-            let v = u32(atomicLoad(&s_mass10[640u + j]));
-            atomicStore(&s_mass10[640u + j], i32(acc));
-            acc += v;
-        }
-        s_qps = acc;
-        active_bins[e].x = acc;
-        atomicStore(&s_out, 0u);
-    }
-    workgroupBarrier();
-
-    if (lid < 128u) {
-        let base_qps = u32(atomicLoad(&s_mass10[640u + (lid >> 3u)])) + u32(atomicLoad(&s_mass10[512u + lid]));
-        var qb = base_qps >> 20u;
-        var pb = (base_qps >> 10u) & 1023u;
-        var sb = base_qps & 1023u;
-        for (var j = 0u; j < 4u; j++) {
-            let cj = c[j];
-            s_base10[k4 + j] = (qb << 20u) | (pb << 10u) | sb;
-            atomicStore(&s_mass10[k4 + j], i32((cj & 3u) << 16u));
-            qb += cj >> 2u;
-            pb += (cj >> 1u) & 1u;
-            sb += cj & 1u;
-        }
-    }
-    workgroupBarrier();
-
-    let wg_qps = s_qps;
-    /*END_P2G1_SUB1_SCAN*/
+    /*P2G1_SUB1_SCAN*/let wg_qps = scanQpsFallback(lid, e);/*END_P2G1_SUB1_SCAN*/
     let nq = wg_qps >> 20u;
     let np = (wg_qps >> 10u) & 1023u;
     let ns = wg_qps & 1023u;
@@ -587,7 +520,7 @@ fn p2g_1_sub1(
         var slot: u32;
         if (key < 512u) {
             let k = key & 511u;
-            slot = quadSlot(u32(atomicAdd(&s_mass10[k], 1)), s_base10[k], nq, np);
+            slot = quadSlot(u32(atomicAdd(&s_mass[k], 1)), s_base[k], nq, np);
         } else {
             slot = n_in + atomicAdd(&s_out, 1u);
         }
@@ -596,7 +529,7 @@ fn p2g_1_sub1(
     workgroupBarrier();
 
     for (var i = lid; i < /*P2G1_SUB1_CLEAR*/656u/*END_P2G1_SUB1_CLEAR*/; i += P2G1_WG) {
-        atomicStore(&s_mass10[i], 0);
+        atomicStore(&s_mass[i], 0);
     }
     workgroupBarrier();
 
@@ -623,38 +556,11 @@ fn p2g_1_sub1(
         s_bbase27[bi] = base;
     }
 
-    let nqp = nq + np;
-    let n_groups = nqp + ns;
-    let p_base_l = 4u * nq;
-    let s_base_l = p_base_l + 2u * np;
+    let n_groups = nq + np + ns;
     for (var wi = lid; wi < n_groups; wi += P2G1_WG) {
-        var cell: vec3i;
-        var m: MassTile;
-        if (wi < nq) {
-            let gq = 4u * wi;
-            let p01 = permLoad2(gq, start);
-            let p23 = permLoad2(gq + 2u, start);
-            let ca = loadCD(p01.x);
-            let db = loadD(p01.y);
-            let dc = loadD(p23.x);
-            let dd = loadD(p23.y);
-            cell = ca.cell;
-            m = massQuadTile(axisWeights(ca.d), axisWeights(db), axisWeights(dc), axisWeights(dd));
-        } else if (wi < nqp) {
-            let pi = np - 1u - (wi - nq);
-            let p01 = permLoad2(p_base_l + 2u * pi, start);
-            let ca = loadCD(p01.x);
-            let db = loadD(p01.y);
-            cell = ca.cell;
-            m = massPairTile(axisWeights(ca.d), axisWeights(db));
-        } else {
-            let si = wi - nqp;
-            let cs = loadCD(permLoad(s_base_l + si, start));
-            cell = cs.cell;
-            m = massSingleTile(axisWeights(cs.d));
-        }
-        let l = vec3u(cell - o1) & vec3u(7u);
-        massScatter10(l.x * 101u + l.y * 10u + l.z, m);
+        let gm = groupMassTile(wi, start, nq, np);
+        let l = vec3u(gm.cell - o1) & vec3u(7u);
+        massScatter(l.x * STRIDE_X + l.y * STRIDE_Y + l.z, gm.m);
     }
     let n_oob = count - n_in;
     if (n_oob > 0u) {
@@ -670,7 +576,7 @@ fn p2g_1_sub1(
     for (var i = lid; i < 1000u; i += P2G1_WG) {
         let tx = (i * 41u) >> 12u;
         let si = i + tx;
-        let m = atomicLoad(&s_mass10[si]);
+        let m = atomicLoad(&s_mass[si]);
         if (m != 0) {
             let rem10 = i - tx * 100u;
             let ty = (rem10 * 205u) >> 11u;

@@ -1,9 +1,4 @@
-// Minimalist grand wall-free slanted river deck (rigid-body 0 deg to 50 deg live slope) + 8 tall modular wooden planks.
-// Includes CPU-precomputed blk_qz (zero sin/cos per plank), workgroup 1-Lipschitz SDF + plank-mask pruning,
-// zero-sqrt axis lower-bound pruning, exact flat-deck normal fast-path, and selected_idx velocity fast-path.
-// Material IDs:
-// 0 = none, 2 = dark matte slate deck, 4 = warm light-stone edge trim,
-// 10 = light oak wood, 11 = warm cedar wood, 12 = smoked walnut wood
+// Material IDs: 0 none, 2 slate deck, 4 edge trim, 10 oak, 11 cedar, 12 walnut
 
 const MAT_NONE: f32 = 0.0;
 const MAT_SLATE: f32 = 2.0;
@@ -27,19 +22,6 @@ fn wfLipY() -> f32 {
 
 fn wfSpillBackZ() -> f32 {
     return blocks.top_z - 16.0;
-}
-
-fn evalWaterfallDist(p: vec3f) -> f32 {
-    let lip_y = wfLipY();
-    let tz = blocks.top_z;
-    let y_lo = blocks.top_y - 6.4;
-    let cy0 = 0.5 * (y_lo + lip_y);
-    let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
-    let px = p.x - FLUME_CX;
-    let d0 = sdBox(vec3f(px, p.y - cy0, p.z - (tz - 12.0)), vec3f(FLUME_HW + 2.4, hy0, 13.0)) - 0.5;
-    let d1 = sdBox(vec3f(px, p.y - (lip_y + 3.6), p.z - (tz - 21.0)), vec3f(FLUME_HW + 2.4, 3.6, 4.5)) - 0.4;
-    let d2 = sdBox(vec3f(abs(px) - (FLUME_HW + 1.4), p.y - (lip_y + 3.5), p.z - (tz - 11.8)), vec3f(1.2, 3.5, 13.4)) - 0.25;
-    return min(d0, min(d1, d2));
 }
 
 struct WoodBlock {
@@ -94,7 +76,15 @@ fn evalDeckDist(p: vec3f, q: vec3f) -> f32 {
         )
     );
     if (wf_lb < best_d) {
-        best_d = min(best_d, evalWaterfallDist(p));
+        let tz = blocks.top_z;
+        let y_lo = blocks.top_y - 6.4;
+        let cy0 = 0.5 * (y_lo + lip_y);
+        let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
+        let px = p.x - FLUME_CX;
+        let d0 = sdBox(vec3f(px, p.y - cy0, p.z - (tz - 12.0)), vec3f(FLUME_HW + 2.4, hy0, 13.0)) - 0.5;
+        let d1 = sdBox(vec3f(px, p.y - (lip_y + 3.6), p.z - (tz - 21.0)), vec3f(FLUME_HW + 2.4, 3.6, 4.5)) - 0.4;
+        let d2 = sdBox(vec3f(abs(px) - (FLUME_HW + 1.4), p.y - (lip_y + 3.5), p.z - (tz - 11.8)), vec3f(1.2, 3.5, 13.4)) - 0.25;
+        best_d = min(best_d, min(d0, min(d1, d2)));
     }
     return best_d;
 }
@@ -357,6 +347,24 @@ fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
     return nl;
 }
 
+struct Top2 {
+    d1: f32,
+    id1: u32,
+    d2: f32,
+    id2: u32,
+}
+
+fn considerHit(t: Top2, d: f32, id: u32) -> Top2 {
+    if (d < t.d1) {
+        let keep1 = t.id1 != 255u;
+        return Top2(d, id, select(t.d2, t.d1, keep1), select(t.id2, t.id1, keep1));
+    }
+    if (d < t.d2) {
+        return Top2(t.d1, t.id1, d, id);
+    }
+    return t;
+}
+
 fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
     let sdf_bits = flags & 0x15FFu;
     if (sdf_bits == 0x1100u) {
@@ -422,42 +430,23 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
         return vec4f(max_d, 0.0, 1.0, 0.0);
     }
 
-    var d1 = max_d;
-    var id1 = 255u;
-    var d2 = max_d + CREASE_DELTA;
-    var id2 = 255u;
+    var top = Top2(max_d, 255u, max_d + CREASE_DELTA, 255u);
 
     if ((flags & 0x100u) != 0u) {
-        if (q.y < d2 + 0.4) {
+        if (q.y < top.d2 + 0.4) {
             let qd = abs(vec3f(q.x, q.y + 3.2, q.z)) - vec3f(FLUME_HW + 1.0, 3.2, 138.0);
-            let d = evalQbDist(qd, 0.4, d2);
-            if (d < d2) {
-                if (d < d1) {
-                    d1 = d;
-                    id1 = 8u;
-                } else {
-                    d2 = d;
-                    id2 = 8u;
-                }
+            let d = evalQbDist(qd, 0.4, top.d2);
+            if (d < top.d2) {
+                top = considerHit(top, d, 8u);
             }
         }
         if ((flags & 0x1000u) == 0u) {
-            let thresh = select(min(d1 + CREASE_DELTA, d2), d1, id1 == 255u && !has_wf && m == 0u);
+            let thresh = select(min(top.d1 + CREASE_DELTA, top.d2), top.d1, top.id1 == 255u && !has_wf && m == 0u);
             let qrx = abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.2;
             if (qrx < thresh + 0.25) {
                 let d = evalQbDist(vec3f(qrx, abs(q.y - 0.45) - 1.15, abs(q.z) - 138.4), 0.25, thresh);
                 if (d < thresh) {
-                    if (d < d1) {
-                        if (id1 != 255u) {
-                            d2 = d1;
-                            id2 = id1;
-                        }
-                        d1 = d;
-                        id1 = 9u;
-                    } else if (d < d2) {
-                        d2 = d;
-                        id2 = 9u;
-                    }
+                    top = considerHit(top, d, 9u);
                 }
             }
         }
@@ -468,7 +457,7 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
         let tz = blocks.top_z;
         let px_abs = abs(p.x - FLUME_CX);
 
-        let thresh0 = min(d1 + CREASE_DELTA, d2);
+        let thresh0 = min(top.d1 + CREASE_DELTA, top.d2);
         let q0z = abs(p.z - (tz - 12.0)) - 13.0;
         if (q0z < thresh0 + 0.5) {
             let y_lo = blocks.top_y - 6.4;
@@ -476,56 +465,26 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
             let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
             let d = evalQbDist(vec3f(px_abs - (FLUME_HW + 2.4), abs(p.y - cy0) - hy0, q0z), 0.5, thresh0);
             if (d < thresh0) {
-                if (d < d1) {
-                    if (id1 != 255u) {
-                        d2 = d1;
-                        id2 = id1;
-                    }
-                    d1 = d;
-                    id1 = 10u;
-                } else if (d < d2) {
-                    d2 = d;
-                    id2 = 10u;
-                }
+                top = considerHit(top, d, 10u);
             }
         }
 
-        let thresh1 = min(d1 + CREASE_DELTA, d2);
+        let thresh1 = min(top.d1 + CREASE_DELTA, top.d2);
         if ((flags & 0x1100u) != 0x1000u && (lip_y - 0.4) - p.y < thresh1) {
             let q1z = abs(p.z - (tz - 21.0)) - 4.5;
             if (q1z < thresh1 + 0.4) {
                 let d = evalQbDist(vec3f(px_abs - (FLUME_HW + 2.4), abs(p.y - (lip_y + 3.6)) - 3.6, q1z), 0.4, thresh1);
                 if (d < thresh1) {
-                    if (d < d1) {
-                        if (id1 != 255u) {
-                            d2 = d1;
-                            id2 = id1;
-                        }
-                        d1 = d;
-                        id1 = 11u;
-                    } else if (d < d2) {
-                        d2 = d;
-                        id2 = 11u;
-                    }
+                    top = considerHit(top, d, 11u);
                 }
             }
 
-            let thresh2 = select(min(d1 + CREASE_DELTA, d2), d1, id1 == 255u && m == 0u);
+            let thresh2 = select(min(top.d1 + CREASE_DELTA, top.d2), top.d1, top.id1 == 255u && m == 0u);
             let q2x = abs(px_abs - (FLUME_HW + 1.4)) - 1.2;
             if (q2x < thresh2 + 0.25) {
                 let d = evalQbDist(vec3f(q2x, abs(p.y - (lip_y + 3.5)) - 3.5, abs(p.z - (tz - 11.8)) - 13.4), 0.25, thresh2);
                 if (d < thresh2) {
-                    if (d < d1) {
-                        if (id1 != 255u) {
-                            d2 = d1;
-                            id2 = id1;
-                        }
-                        d1 = d;
-                        id1 = 12u;
-                    } else if (d < d2) {
-                        d2 = d;
-                        id2 = 12u;
-                    }
+                    top = considerHit(top, d, 12u);
                 }
             }
         }
@@ -534,7 +493,7 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
     while (m != 0u) {
         let i = countTrailingZeros(m);
         m &= m - 1u;
-        let thresh = select(min(d1 + CREASE_DELTA, d2), d1, id1 == 255u && m == 0u);
+        let thresh = select(min(top.d1 + CREASE_DELTA, top.d2), top.d1, top.id1 == 255u && m == 0u);
         let qz_lb = abs(q.z - blocks.items[i].blk_qz) - blocks.items[i].half_z;
         if (qz_lb >= thresh) { continue; }
         let dx_lb = abs(p.x - blocks.items[i].pos.x) - blocks.items[i].half_x;
@@ -544,34 +503,24 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
         if (qy_lb >= thresh) { continue; }
         let d = evalQbDist(vec3f(dx_lb, qy_lb, qz_lb) + 0.32, 0.32, thresh);
         if (d < thresh) {
-            if (d < d1) {
-                if (id1 != 255u) {
-                    d2 = d1;
-                    id2 = id1;
-                }
-                d1 = d;
-                id1 = i;
-            } else if (d < d2) {
-                d2 = d;
-                id2 = i;
-            }
+            top = considerHit(top, d, i);
         }
     }
 
-    if (id1 == 255u) {
+    if (top.id1 == 255u) {
         return vec4f(max_d, 0.0, 1.0, 0.0);
     }
 
-    var n = evalPrimitiveNormal(id1, p, q);
-    if (id2 != 255u && (d2 - d1) < CREASE_DELTA) {
-        let n2 = evalPrimitiveNormal(id2, p, q);
-        let t = (d2 - d1) * 2.0;
+    var n = evalPrimitiveNormal(top.id1, p, q);
+    if (top.id2 != 255u && (top.d2 - top.d1) < CREASE_DELTA) {
+        let n2 = evalPrimitiveNormal(top.id2, p, q);
+        let t = (top.d2 - top.d1) * 2.0;
         let blend_w = 0.5 - t * t * (1.5 - t);
         let nb = mix(n, n2, blend_w);
         let nb2 = dot(nb, nb);
         n = select(n, nb * inverseSqrt(nb2), nb2 > 1e-8);
     }
-    return vec4f(d1, n);
+    return vec4f(top.d1, n);
 }
 
 fn sceneObstacleVelocity(p: vec3f) -> vec3f {

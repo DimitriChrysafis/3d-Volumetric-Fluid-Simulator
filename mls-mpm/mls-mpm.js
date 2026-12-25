@@ -1,9 +1,11 @@
-import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225d';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216b';
+import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225e';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261225e';
 
 const BRICK_MAP_WORDS = 35964;
 const BRICK_MAX_POOL = 24576;
 const TIMESTEP = 0.20;
+const HEAVY_BIN_THRESHOLD = 512;
+const CANNON_RATE = 50000;
 
 export class MLSMPMSimulator {
     constructor(device, obstacleBuffer, duckBuffer, [boxWidth, boxHeight, boxDepth], particleCapacity, gpuCaps) {
@@ -16,22 +18,21 @@ export class MLSMPMSimulator {
         this.blocksX = Math.ceil(this.boxWidth / 8);
         this.blocksY = Math.ceil(this.boxHeight / 8);
         this.blocksZ = Math.ceil(this.boxDepth / 8);
-        this.totalBlocks = this.blocksX * this.blocksY * this.blocksZ;
-        if (this.totalBlocks > BRICK_MAP_WORDS) {
-            throw new Error(`totalBlocks (${this.totalBlocks}) exceeds ${BRICK_MAP_WORDS} brick map capacity`);
+        const totalBlocks = this.blocksX * this.blocksY * this.blocksZ;
+        if (totalBlocks > BRICK_MAP_WORDS) {
+            throw new Error(`totalBlocks (${totalBlocks}) exceeds ${BRICK_MAP_WORDS} brick map capacity`);
         }
         this.b6X = Math.ceil(this.boxWidth / 6);
         this.b6Y = Math.ceil(this.boxHeight / 6);
         this.b6Z = Math.ceil(this.boxDepth / 6);
-        this.sbX = Math.ceil(this.b6X / 4);
+        const sbX = Math.ceil(this.b6X / 4);
         this.sbY = Math.ceil(this.b6Y / 4);
         this.sbZ = Math.ceil(this.b6Z / 4);
-        this.numB6 = this.sbX * this.sbY * this.sbZ * 64;
+        this.numB6 = sbX * this.sbY * this.sbZ * 64;
         this.numB6Groups = Math.ceil(this.numB6 / 1024);
-        this.heavyBinThreshold = 512;
         this.maxChunkParticles = particleCapacity >= 4000000 ? 4096 : 1024;
-        if (this.numB6Groups > 1024) {
-            throw new Error(`numB6Groups (${this.numB6Groups}) exceeds 1024 scan limit`);
+        if (this.numB6Groups > 256) {
+            throw new Error(`numB6Groups (${this.numB6Groups}) exceeds 256 scan limit`);
         }
 
         this.numParticles = 0;
@@ -88,7 +89,6 @@ export class MLSMPMSimulator {
         this.initialBurstPending = 0;
         this.cannonPending = 0;
         this.cannonCarry = 0;
-        this.cannonRate = 50000;
         this.recycleThreshold = 0;
         this.preHistValid = false;
         this.preHistBufIdx = -1;
@@ -196,6 +196,9 @@ export class MLSMPMSimulator {
         this.particleScale = this.particleCapacity / 2000000;
         const particleMass = 1.0 / this.particleScale;
         const fp = particleMass > 1.0 ? Math.max(4096, Math.floor(FIXED_POINT_MULTIPLIER / particleMass)) : FIXED_POINT_MULTIPLIER;
+        const boxConstants = { box_x: this.boxWidth, box_y: this.boxHeight, box_z: this.boxDepth };
+        const blocksYZ = { blocks_y: this.blocksY, blocks_z: this.blocksZ };
+        const gridConstants = { ...boxConstants, ...blocksYZ };
         const sortConstants = {
             b6_y: this.sbY,
             b6_z: this.sbZ,
@@ -204,67 +207,23 @@ export class MLSMPMSimulator {
             max_z: this.boxDepth - 1,
         };
         const scanBlocksConstants = {
-            heavy_bin_threshold: this.heavyBinThreshold,
+            heavy_bin_threshold: HEAVY_BIN_THRESHOLD,
             max_chunk_particles: this.maxChunkParticles,
         };
-        const finalizeConstants = {
-            b6_y: this.sbY,
-            b6_z: this.sbZ,
-            heavy_bin_threshold: this.heavyBinThreshold,
-            max_chunk_particles: this.maxChunkParticles,
-        };
-        const allocBricksConstants = {
-            box_x: this.boxWidth,
-            box_y: this.boxHeight,
-            box_z: this.boxDepth,
-            blocks_y: this.blocksY,
-            blocks_z: this.blocksZ,
-        };
-        const p2g1Constants = {
-            fixed_point_multiplier: fp * particleMass,
-            box_x: this.boxWidth,
-            box_y: this.boxHeight,
-            box_z: this.boxDepth,
-            blocks_x: this.blocksX,
-            blocks_y: this.blocksY,
-            blocks_z: this.blocksZ,
-        };
+        const finalizeConstants = { ...scanBlocksConstants, b6_y: this.sbY, b6_z: this.sbZ };
+        const p2g1Constants = { ...gridConstants, blocks_x: this.blocksX, fixed_point_multiplier: fp * particleMass };
         const p2g2Constants = {
+            ...gridConstants,
+            blocks_x: this.blocksX,
             use_quads: this.maxChunkParticles > 1024,
             fixed_point_multiplier: fp,
             fp_momentum: fp * particleMass,
-            stiffness: 3.0,
-            rest_density: 4.0,
-            dynamic_viscosity: 0.02,
-            box_x: this.boxWidth,
-            box_y: this.boxHeight,
-            box_z: this.boxDepth,
-            blocks_x: this.blocksX,
-            blocks_y: this.blocksY,
-            blocks_z: this.blocksZ,
         };
-        const g2pSub1Constants = {
-            box_x: this.boxWidth,
-            box_y: this.boxHeight,
-            box_z: this.boxDepth,
-            blocks_y: this.blocksY,
-            blocks_z: this.blocksZ,
-        };
-        const g2pHistConstants = {
-            ...g2pSub1Constants,
-            b6_y: this.sbY,
-            b6_z: this.sbZ,
-        };
-        const clearBaseConstants = {
-            blocks_y: this.blocksY,
-            blocks_z: this.blocksZ,
-        };
+        const g2pHistConstants = { ...gridConstants, b6_y: this.sbY, b6_z: this.sbZ };
         const updateBaseConstants = {
+            ...boxConstants,
             dt: TIMESTEP,
             inv_fixed_point_multiplier: 1.0 / fp,
-            box_x: this.boxWidth,
-            box_y: this.boxHeight,
-            box_z: this.boxDepth,
             max_x: this.boxWidth - 3,
             max_y: this.boxHeight - 3,
             max_z: this.boxDepth - 3,
@@ -300,9 +259,9 @@ export class MLSMPMSimulator {
             const sub0Mod = createModule(`${label}_sub0`, buildG2PCode(half, sg, false, 0));
             const sub1Mod = createModule(`${label}_sub1`, buildG2PCode(half, sg, hist, 1));
             return Promise.all([
-                createPipeline(`${label} g2p_sub0`, sub0Mod, 'g2p_sub0', g2pSub1Constants),
-                createPipeline(`${label} g2p_sub1`, sub1Mod, 'g2p_sub1', { ...g2pSub1Constants, write_speed_sub1: 1 }),
-                createPipeline(`${label} g2p_sub1_mid`, sub1Mod, 'g2p_sub1', { ...g2pSub1Constants, write_speed_sub1: 0 }),
+                createPipeline(`${label} g2p_sub0`, sub0Mod, 'g2p_sub0', gridConstants),
+                createPipeline(`${label} g2p_sub1`, sub1Mod, 'g2p_sub1', { ...gridConstants, write_speed_sub1: 1 }),
+                createPipeline(`${label} g2p_sub1_mid`, sub1Mod, 'g2p_sub1', { ...gridConstants, write_speed_sub1: 0 }),
                 hist ? createPipeline(`${label} g2p_sub1_hist`, sub1Mod, 'g2p_sub1_hist', g2pHistConstants) : null,
             ]);
         };
@@ -321,7 +280,7 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
         const p2g1SgScanSub0 = `
     var c = 0u;
     if (lid < 216u) {
-        c = u32(atomicLoad(&s_mass8[lid]));
+        c = u32(atomicLoad(&s_mass[lid]));
     }
     let qps = ((c >> 2u) << 20u) | (((c >> 1u) & 1u) << 10u) | (c & 1u);
     let lane_excl = subgroupExclusiveAdd(qps);
@@ -336,17 +295,16 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
     let my_sg_base = subgroupShuffle(sg_pref, sg_id);
     if (lid == 0u) {
         active_bins[e].x = wg_qps;
-        atomicStore(&s_out, 0u);
     }
     if (lid < 216u) {
-        s_base8[lid] = my_sg_base + lane_excl;
-        atomicStore(&s_mass8[lid], i32((c & 3u) << 16u));
+        s_base[lid] = my_sg_base + lane_excl;
+        atomicStore(&s_mass[lid], i32((c & 3u) << 16u));
     }
     workgroupBarrier();`;
         const p2g1SgScanSub1 = `
     let k2 = 2u * lid;
-    let c0 = u32(atomicLoad(&s_mass10[k2]));
-    let c1 = u32(atomicLoad(&s_mass10[k2 + 1u]));
+    let c0 = u32(atomicLoad(&s_mass[k2]));
+    let c1 = u32(atomicLoad(&s_mass[k2 + 1u]));
     let qps0 = ((c0 >> 2u) << 20u) | (((c0 >> 1u) & 1u) << 10u) | (c0 & 1u);
     let qps1 = ((c1 >> 2u) << 20u) | (((c1 >> 1u) & 1u) << 10u) | (c1 & 1u);
     let qps = qps0 + qps1;
@@ -362,13 +320,12 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
     let my_sg_base = subgroupShuffle(sg_pref, sg_id);
     if (lid == 0u) {
         active_bins[e].x = wg_qps;
-        atomicStore(&s_out, 0u);
     }
     let base0 = my_sg_base + lane_excl;
-    s_base10[k2] = base0;
-    s_base10[k2 + 1u] = base0 + qps0;
-    atomicStore(&s_mass10[k2], i32((c0 & 3u) << 16u));
-    atomicStore(&s_mass10[k2 + 1u], i32((c1 & 3u) << 16u));
+    s_base[k2] = base0;
+    s_base[k2 + 1u] = base0 + qps0;
+    atomicStore(&s_mass[k2], i32((c0 & 3u) << 16u));
+    atomicStore(&s_mass[k2 + 1u], i32((c1 & 3u) << 16u));
     workgroupBarrier();`;
         const p2g1Sub1SparseSg = `
     if (lid == 0u) { s_qps = u32(count <= P2G1_SPARSE); }
@@ -402,6 +359,7 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
             let src = p2g1Base;
             if (sg) {
                 src = src
+                    .replace(blockRe('P2G1_FALLBACK_SCAN'), '')
                     .replace(blockRe('P2G1_SUB0_CLEAR'), '216u')
                     .replace(blockRe('P2G1_SUB1_CLEAR'), '512u')
                     .replace(blockRe('P2G1_SG_DECL'), 'var<workgroup> s_sg: array<u32, 16>;')
@@ -419,19 +377,18 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
             return (half ? 'enable f16;\n' : '') + (sg ? 'enable subgroups;\nrequires subgroup_id;\n' : '') + src;
         };
 
-        const massH = (n) => `
-fn storeMass${n}(si: u32, gi: u32, inv_fp: f32) {
-    s_mass${n}[si] = f16(min(f32(brick_mass.cells[gi]) * inv_fp, 65504.0));
+        const p2g2MassH = `
+fn storeMass(si: u32, gi: u32, inv_fp: f32) {
+    s_mass[si] = f16(min(f32(brick_mass.cells[gi]) * inv_fp, 65504.0));
 }
-fn zeroMass${n}(si: u32) { s_mass${n}[si] = 0.0h; }
-fn isMassPos${n}(si: u32) -> bool { return s_mass${n}[si] > 0.0h; }`;
+fn isMassPos(si: u32) -> bool { return s_mass[si] > 0.0h; }`;
         const buildP2G2Code = (half, sub) => {
             let src = (p2g_2 + '\n' + posFns)
                 .replace(blockRe(sub === 0 ? 'SUB1' : 'SUB0'), '');
             if (half) {
                 src = src
                     .replace(blockRe('P2G2_MASS_T'), 'f16')
-                    .replace(blockRe('P2G2_HELPERS'), massH(sub === 0 ? 8 : 10))
+                    .replace(blockRe('P2G2_HELPERS'), p2g2MassH)
                     .replace(blockRe('P2G2_T'), 'f16');
             }
             return (half ? 'enable f16;\n' : '') + src;
@@ -442,11 +399,10 @@ struct BrickVelF16 {
     map: array<u32, 35964>,
     cells: array<vec4<f16>>,
 }`;
-        const g2pHelpersH = (n) => `
-fn loadBrickVel(gi: u32) -> vec3f { return vec3f(brick_vel_f16.cells[gi].xyz); }
-fn storeTile${n}(si: u32, gi: u32) { s_v${n}[si] = brick_vel_f16.cells[gi]; }
-fn zeroTile${n}(si: u32) { s_v${n}[si] = vec4<f16>(0.0h); }
-fn loadTile${n}(si: u32) -> TileVec { return s_v${n}[si].xyz; }`;
+        const g2pHelpersH = `
+fn storeTile(si: u32, gi: u32) { s_v[si] = brick_vel_f16.cells[gi]; }
+fn loadTile(si: u32) -> TileVec { return s_v[si].xyz; }`;
+        const g2pLoadBrickVelH = `fn loadBrickVel(gi: u32) -> vec3f { return vec3f(brick_vel_f16.cells[gi].xyz); }`;
         const bboxSG = `
     let lo = subgroupMin(vec3u(lmin_x, lmin_y, lmin_z));
     let hi = subgroupMax(vec3u(lmax_x, lmax_y, lmax_z));
@@ -477,28 +433,20 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
     return G2POut(vec3f(g.v), packCMatH(g.b0 - td.x * g.v, g.b1 - td.y * g.v, g.b2 - td.z * g.v));
 }`;
         const buildG2PCode = (half, sg, hist, sub) => {
-            const [n, other] = sub === 0 ? [8, 10] : [10, 8];
             let src = (g2p + '\n' + posFns)
-                .replace(blockRe(`G2P_TILES${other}`), '')
-                .replace(blockRe(`G2P_HELPERS${other}`), '')
                 .replace(blockRe(`G2P_SUB${1 - sub}`), '');
             if (!hist) src = src.replace(blockRe('G2P_HIST'), '');
             if (half) {
                 src = src
                     .replace(blockRe('G2P_BRICK_VEL_STRUCT'), brickVelStructH)
-                    .replace(blockRe('G2P_TILES'), `\nvar<workgroup> s_v${n}: array<vec4<f16>, ${sub === 0 ? 520 : 1010}>;`)
+                    .replace(blockRe('G2P_TILE_T'), 'vec4<f16>')
                     .replace(blockRe('G2P_T'), 'f16')
                     .replace(blockRe('G2P_TILE_OUT'), tileOutH)
-                    .replace(blockRe('G2P_HELPERS'), g2pHelpersH(n));
+                    .replace(blockRe('G2P_HELPERS'), g2pHelpersH)
+                    .replace(blockRe('G2P_LOAD_BRICK_VEL'), g2pLoadBrickVelH);
             }
             if (sg) {
-                src = src
-                    .replace(blockRe('G2P_BBOX_REDUCE'), bboxSG)
-                    .replace(blockRe('G2P_HIST_STAY'), `
-    let sg_stay = subgroupAdd(c_stay);
-    if (subgroupElect() && sg_stay > 0u) {
-        atomicAdd(&wg_local_hist[13u], sg_stay);
-    }`);
+                src = src.replace(blockRe('G2P_BBOX_REDUCE'), bboxSG);
             }
             return (half ? 'enable f16;\n' : '') + (sg ? 'enable subgroups;\n' : '') + sceneSdf + '\n' + src;
         };
@@ -544,17 +492,13 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
                 ...(subgroups ? [['g2p_sg', compileG2P(false, true, false)]] : []),
                 ['g2p', compileG2P(false, false, false)],
             ]),
-            createPipeline('clear grid map pipeline', clearGridModule, 'clearMap', clearBaseConstants),
-            createPipeline('alloc bricks sub0 pipeline', allocBricksModule, 'alloc_bricks_sub0', allocBricksConstants),
-            createPipeline('alloc bricks sub1 pipeline', allocBricksModule, 'alloc_bricks_sub1', allocBricksConstants),
+            createPipeline('clear grid map pipeline', clearGridModule, 'clearMap', blocksYZ),
+            createPipeline('alloc bricks sub0 pipeline', allocBricksModule, 'alloc_bricks_sub0', gridConstants),
+            createPipeline('alloc bricks sub1 pipeline', allocBricksModule, 'alloc_bricks_sub1', gridConstants),
             createPipeline('update grid pipeline', updateGridModule, 'updateGrid', updateBaseConstants),
             createPipeline('ducks buoyancy pipeline', ducksModule, 'updateDucks', {
+                ...gridConstants,
                 wet_mass_threshold_f16: f32ToF16Bits(0.3),
-                box_x: this.boxWidth,
-                box_y: this.boxHeight,
-                box_z: this.boxDepth,
-                blocks_y: this.blocksY,
-                blocks_z: this.blocksZ,
             }),
         ]);
         this.updateGridSlowPipeline = null;
@@ -566,10 +510,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
                 layout: 'auto',
                 compute: { module: updateGridModule, entryPoint: 'updateGrid', constants: { ...updateBaseConstants, dt: 2 * TIMESTEP } },
             });
-            this.updateGridSlowBindGroup = this._bindGroup(this.updateGridSlowPipeline, {
-                0: this.cellVelBuffer, 1: this.cellMassBuffer, 2: this.cellVelF16Buffer,
-                3: this.obstacleBuffer, 4: this.duckBuffer, 5: this.duckParamsBuffer,
-            });
+            this.updateGridSlowBindGroup = this._updateGridBindGroup(this.updateGridSlowPipeline);
         };
         this.usingG2PHist = !!(this.g2pSub1HistPipeline && this.recycleFixupPipeline);
 
@@ -620,34 +561,27 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.p2g1Sub0BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub0Pipeline, idx));
         this.p2g1Sub1BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub1Pipeline, idx));
 
-        const makeP2G2BG = (pipeline, idx, withPid, withBounds) => this.device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(0),
-            entries: [
-                { binding: 0, resource: { buffer: this.posBufs[idx] } },
-                { binding: 1, resource: { buffer: this.velCmatBuffer } },
-                { binding: 2, resource: { buffer: this.cellVelBuffer } },
-                { binding: 3, resource: { buffer: this.cellMassBuffer } },
-                { binding: 4, resource: { buffer: this.activeBinsBuffer } },
-                ...(withBounds ? [{ binding: 5, resource: { buffer: this.renderBinBoundsBuffer } }] : []),
-                { binding: 6, resource: { buffer: this.simUniformsBuffer } },
-                { binding: 8, resource: { buffer: this.groupPermBuffer } },
-                { binding: 9, resource: { buffer: this.b6IndirectBuffer } },
-                ...(withPid ? [{ binding: 7, resource: { buffer: this.cellVelF16Buffer } }] : []),
-            ],
+        const p2g2Base = (idx) => ({
+            0: this.posBufs[idx], 1: this.velCmatBuffer, 2: this.cellVelBuffer,
+            3: this.cellMassBuffer, 4: this.activeBinsBuffer, 6: this.simUniformsBuffer,
+            8: this.groupPermBuffer, 9: this.b6IndirectBuffer,
         });
-        this.p2g2Sub0BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub0Pipeline, idx, true, false));
-        this.p2g2Sub1BindGroups = [0, 1].map((idx) => makeP2G2BG(this.p2g2Sub1Pipeline, idx, false, true));
+        this.p2g2Sub0BindGroups = [0, 1].map((idx) => this._bindGroup(this.p2g2Sub0Pipeline, { ...p2g2Base(idx), 7: this.cellVelF16Buffer }));
+        this.p2g2Sub1BindGroups = [0, 1].map((idx) => this._bindGroup(this.p2g2Sub1Pipeline, { ...p2g2Base(idx), 5: this.renderBinBoundsBuffer }));
 
         this._rebuildDuckBoundGroups();
     }
 
-    _rebuildDuckBoundGroups() {
-        const makeUpdateGridBG = (pipeline) => this._bindGroup(pipeline, {
+    _updateGridBindGroup(pipeline) {
+        return this._bindGroup(pipeline, {
             0: this.cellVelBuffer, 1: this.cellMassBuffer, 2: this.cellVelF16Buffer,
             3: this.obstacleBuffer, 4: this.duckBuffer, 5: this.duckParamsBuffer,
         });
-        this.updateGridBindGroup = makeUpdateGridBG(this.updateGridPipeline);
-        if (this.updateGridSlowPipeline) this.updateGridSlowBindGroup = makeUpdateGridBG(this.updateGridSlowPipeline);
+    }
+
+    _rebuildDuckBoundGroups() {
+        this.updateGridBindGroup = this._updateGridBindGroup(this.updateGridPipeline);
+        if (this.updateGridSlowPipeline) this.updateGridSlowBindGroup = this._updateGridBindGroup(this.updateGridSlowPipeline);
 
         const g2pBindings = (idx) => ({
             0: this.posBufs[idx], 1: this.velCmatBuffer, 2: this.cellVelF16Buffer,
@@ -845,7 +779,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             this.initialBurstPending = 0;
         } else if (this.cannonPending > 0 && oldCount < this.targetParticles) {
             emitMode = 1;
-            this.cannonCarry += this.cannonRate * ts;
+            this.cannonCarry += CANNON_RATE * ts;
             addNow = Math.min(this.cannonPending, this.targetParticles - oldCount, Math.floor(this.cannonCarry));
             this.cannonCarry -= addNow;
             this.cannonPending -= addNow;
@@ -1057,12 +991,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             if (isFreshSorted) {
                 computePass.setPipeline(this.allocBricksSub0Pipeline);
                 computePass.setBindGroup(0, this.allocBricksSub0BindGroups[curInd]);
-                computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 16);
             } else {
                 computePass.setPipeline(this.allocBricksSub1Pipeline);
                 computePass.setBindGroup(0, this.allocBricksSub1BindGroups[curInd]);
-                computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 16);
             }
+            computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 16);
 
             if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, isFreshSorted ? 'p2g_1_sub0' : (i === 0 ? 'p2g_1_sub1_0' : 'p2g_1_sub1_1'));
             if (isFreshSorted) {

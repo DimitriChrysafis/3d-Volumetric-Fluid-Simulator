@@ -1,9 +1,7 @@
 enable subgroups;
 requires subgroup_id;
 
-// Subgroup-accelerated B6 spatial sort for split particles (8B 18/18/19/9 packed pos + 16B unified vel+C vec4<u32>):
-// - Emits packed active_bins vec4<u32>(bin_id, start, end, packed_origin) eliminating div/mods in P2G/G2P
-// - Zero-barrier, zero-SMEM portable Wave4..Wave128 3-peel subgroup emit_histogram, histogram, scatter, and recycle_fixup
+// Subgroup-accelerated B6 spatial sort for split particles (8B packed pos + 16B unified vel+C).
 
 struct SortParams {
     particle_count: u32,
@@ -38,18 +36,10 @@ fn rawBinCoord(raw: PosRaw) -> vec3<u32> {
     let c = min(unpackQ(raw) >> vec3<u32>(10u), vec3<u32>(u32(max_x), u32(max_y), u32(max_z)));
     return (c * 10923u) >> vec3<u32>(16u);
 }
-fn rawBinId(raw: PosRaw) -> u32 {
-    return binIdFromCoord(rawBinCoord(raw));
-}
-fn loadOutPos(p: u32) -> vec3f { return unpackPos(pos_out[p]); }
 fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) -> vec3f {
     let q = quantizePos(pos, idx, emit_params.frame_seed ^ 0x51a7c3d1u);
     pos_out[idx] = packQ(q, encodeSpeed9(v_len));
     return vec3f(q) * (1.0 / 1024.0);
-}
-fn scatterWrite(dst: u32, pid: u32, raw: PosRaw) {
-    pos_out[dst] = raw;
-    sort_pid.pid[dst] = pid;
 }
 
 struct SortPidScratch {
@@ -68,16 +58,10 @@ struct SortPidScratch {
 @group(0) @binding(10) var<storage, read_write> recycle_counter: array<atomic<u32>, 1>;
 @group(0) @binding(11) var<uniform> emit_params: EmitParams;
 
-fn pcg(v_in: u32) -> u32 {
-    let state = v_in * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
 fn rand3(seed: u32) -> vec3f {
-    let h0 = pcg(seed);
-    let h1 = pcg(h0);
-    let h2 = pcg(h1);
+    let h0 = posHash(seed);
+    let h1 = posHash(h0);
+    let h2 = posHash(h1);
     return vec3f(f32(h0), f32(h1), f32(h2)) * (1.0 / 4294967296.0);
 }
 
@@ -152,69 +136,38 @@ fn packBinOrigin(b: u32) -> u32 {
     return ((bx * 6u) << 20u) | ((by * 6u) << 10u) | (bz * 6u);
 }
 
-@compute @workgroup_size(128)
-fn emit_histogram(
-    @builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(workgroup_id) wg: vec3<u32>,
-) {
-    let pid = id.x + (wg.y << 22u);
-    let stride = emit_params.slice_stride;
-    let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
-    let block_eligible = stride <= 1u || ((pid >> 7u) & (stride - 1u)) == phase;
-    let in_range = pid < params.particle_count;
-
-    var pos = vec3f(0.0);
-    var want_recycle = false;
-
-    if (in_range) {
-        if (pid >= emit_params.old_count) {
-            let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-            if (emit_params.emit_mode == 1u) {
-                pos = writeCannonParticleFused(pid, rand3(seed));
-            } else {
-                pos = writeRiverParticleFused(pid, rand3(seed));
-            }
-        } else {
-            pos = loadOutPos(pid);
-            if (emit_params.max_recycle > 0u && block_eligible) {
-                let dy = pos.y - FLUME_MID_Y;
-                let dz = pos.z - FLUME_MID_Z;
-                let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
-                let qz = -dy * emit_params.flume_sin + dz * emit_params.flume_cos;
-                let stray = pos.y < 4.0;
-                if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0)) {
-                    var eligible = true;
-                    if (stride <= 1u) {
-                        let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-                        let gate = select(pcg(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
-                        eligible = gate == 0u;
-                    }
-                    want_recycle = eligible;
-                }
-            }
-        }
+fn wantRecycle(pid: u32, pos: vec3f, stride: u32) -> bool {
+    let dy = pos.y - FLUME_MID_Y;
+    let dz = pos.z - FLUME_MID_Z;
+    let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
+    let qz = -dy * emit_params.flume_sin + dz * emit_params.flume_cos;
+    let stray = pos.y < 4.0;
+    if (!(qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0))) {
+        return false;
     }
+    if (stride <= 1u && !stray) {
+        let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
+        return (posHash(seed ^ 0x9e3779b9u) & 7u) == 0u;
+    }
+    return true;
+}
 
-    let is_first = subgroupElect();
+fn claimRecycle(want_recycle: bool) -> bool {
     let rec_flag = select(0u, 1u, want_recycle);
     let rec_rank = subgroupExclusiveAdd(rec_flag);
     let rec_cnt = subgroupAdd(rec_flag);
     var rec_base_raw = 0xFFFFFFFFu;
-    if (is_first && rec_cnt > 0u) {
+    if (subgroupElect() && rec_cnt > 0u) {
         if (atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
             rec_base_raw = atomicAdd(&recycle_counter[0], rec_cnt);
         }
     }
     let rec_base = subgroupBroadcastFirst(rec_base_raw);
-    if (want_recycle && rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle) {
-        let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
-        pos = writeRiverParticleFused(pid, rand3(rseed));
-    }
+    return want_recycle && rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle;
+}
 
-    var my_bin = 0xFFFFFFFFu;
-    if (in_range) {
-        my_bin = binIdOf(pos);
-    }
+fn subgroupHistPeel(in_range: bool, my_bin: u32) {
+    let is_first = subgroupElect();
 
     let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
     let m0 = in_range && (my_bin == b0);
@@ -245,6 +198,48 @@ fn emit_histogram(
 }
 
 @compute @workgroup_size(128)
+fn emit_histogram(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let pid = id.x + (wg.y << 22u);
+    let stride = emit_params.slice_stride;
+    let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
+    let block_eligible = stride <= 1u || ((pid >> 7u) & (stride - 1u)) == phase;
+    let in_range = pid < params.particle_count;
+
+    var pos = vec3f(0.0);
+    var want_recycle = false;
+
+    if (in_range) {
+        if (pid >= emit_params.old_count) {
+            let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
+            if (emit_params.emit_mode == 1u) {
+                pos = writeCannonParticleFused(pid, rand3(seed));
+            } else {
+                pos = writeRiverParticleFused(pid, rand3(seed));
+            }
+        } else {
+            pos = unpackPos(pos_out[pid]);
+            if (emit_params.max_recycle > 0u && block_eligible) {
+                want_recycle = wantRecycle(pid, pos, stride);
+            }
+        }
+    }
+
+    if (claimRecycle(want_recycle)) {
+        let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
+        pos = writeRiverParticleFused(pid, rand3(rseed));
+    }
+
+    var my_bin = 0xFFFFFFFFu;
+    if (in_range) {
+        my_bin = binIdOf(pos);
+    }
+    subgroupHistPeel(in_range, my_bin);
+}
+
+@compute @workgroup_size(128)
 fn histogram(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -253,37 +248,9 @@ fn histogram(
     let in_range = pid < params.particle_count;
     var my_bin = 0xFFFFFFFFu;
     if (in_range) {
-        my_bin = rawBinId(pos_in[pid]);
+        my_bin = binIdFromCoord(rawBinCoord(pos_in[pid]));
     }
-
-    let is_first = subgroupElect();
-
-    let b0 = subgroupMin(select(0xFFFFFFFFu, my_bin, in_range));
-    let m0 = in_range && (my_bin == b0);
-    let cnt0 = subgroupAdd(select(0u, 1u, m0));
-    if (is_first && b0 != 0xFFFFFFFFu) {
-        atomicAdd(&counts[b0], cnt0);
-    }
-
-    let rem1 = in_range && !m0;
-    let b1 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem1));
-    let m1 = rem1 && (my_bin == b1);
-    let cnt1 = subgroupAdd(select(0u, 1u, m1));
-    if (is_first && b1 != 0xFFFFFFFFu) {
-        atomicAdd(&counts[b1], cnt1);
-    }
-
-    let rem2 = rem1 && !m1;
-    let b2 = subgroupMin(select(0xFFFFFFFFu, my_bin, rem2));
-    let m2 = rem2 && (my_bin == b2);
-    let cnt2 = subgroupAdd(select(0u, 1u, m2));
-    if (is_first && b2 != 0xFFFFFFFFu) {
-        atomicAdd(&counts[b2], cnt2);
-    }
-
-    if (rem2 && !m2) {
-        atomicAdd(&counts[my_bin], 1u);
-    }
+    subgroupHistPeel(in_range, my_bin);
 }
 
 var<workgroup> sg_sums: array<u32, 16>;
@@ -409,85 +376,37 @@ fn finalize_bins(
         }
     }
 
-    var p_base = 0u;
-    var h_base = 0u;
-    var l_base = 0u;
-    var tot_y = 0u;
-    var tot_z = 0u;
-
-    if (ng <= 256u) {
-        var v = vec4<u32>(0u);
-        if (lid < ng) {
-            v = group_sums[lid];
-        }
-        let px = subgroupExclusiveAdd(v.x);
-        let py = subgroupExclusiveAdd(v.y);
-        let pz = subgroupExclusiveAdd(v.z);
-        if (sg_lid == sg_size - 1u) {
-            sg_gs[sg_id] = vec3<u32>(px + v.x, py + v.y, pz + v.z);
-        }
-        if (lid == wg.x) {
-            wg_gs = v;
-            wg_base = vec3<u32>(px, py, pz);
-        }
-        workgroupBarrier();
-
-        let sv = select(vec3<u32>(0u), sg_gs[min(sg_lid, 15u)], sg_lid < num_sg);
-        let spx = subgroupExclusiveAdd(sv.x);
-        let spy = subgroupExclusiveAdd(sv.y);
-        let spz = subgroupExclusiveAdd(sv.z);
-        tot_y = subgroupAdd(sv.y);
-        tot_z = subgroupAdd(sv.z);
-        let wg_sg = wg.x / sg_size;
-        let base_v = wg_base + vec3<u32>(
-            subgroupShuffle(spx, wg_sg),
-            subgroupShuffle(spy, wg_sg),
-            subgroupShuffle(spz, wg_sg),
-        );
-        p_base = base_v.x;
-        h_base = base_v.y;
-        l_base = tot_y + base_v.z;
-    } else {
-        var acc = vec3<u32>(0u);
-        for (var base = 0u; base < ng; base += 256u) {
-            let g = base + lid;
-            var v = vec4<u32>(0u);
-            if (g < ng) {
-                v = group_sums[g];
-            }
-            let px = subgroupExclusiveAdd(v.x);
-            let py = subgroupExclusiveAdd(v.y);
-            let pz = subgroupExclusiveAdd(v.z);
-            if (sg_lid == sg_size - 1u) {
-                sg_gs[sg_id] = vec3<u32>(px + v.x, py + v.y, pz + v.z);
-            }
-            workgroupBarrier();
-
-            let sv = select(vec3<u32>(0u), sg_gs[min(sg_lid, 15u)], sg_lid < num_sg);
-            let spx = subgroupExclusiveAdd(sv.x);
-            let spy = subgroupExclusiveAdd(sv.y);
-            let spz = subgroupExclusiveAdd(sv.z);
-            let tx = subgroupAdd(sv.x);
-            let ty = subgroupAdd(sv.y);
-            let tz = subgroupAdd(sv.z);
-            let my_sg_pref = vec3<u32>(
-                subgroupShuffle(spx, sg_id),
-                subgroupShuffle(spy, sg_id),
-                subgroupShuffle(spz, sg_id),
-            );
-            if (g == wg.x) {
-                wg_gs = v;
-                wg_base = acc + my_sg_pref + vec3<u32>(px, py, pz);
-            }
-            acc += vec3<u32>(tx, ty, tz);
-            workgroupBarrier();
-        }
-        p_base = wg_base.x;
-        h_base = wg_base.y;
-        l_base = acc.y + wg_base.z;
-        tot_y = acc.y;
-        tot_z = acc.z;
+    var v = vec4<u32>(0u);
+    if (lid < ng) {
+        v = group_sums[lid];
     }
+    let px = subgroupExclusiveAdd(v.x);
+    let py = subgroupExclusiveAdd(v.y);
+    let pz = subgroupExclusiveAdd(v.z);
+    if (sg_lid == sg_size - 1u) {
+        sg_gs[sg_id] = vec3<u32>(px + v.x, py + v.y, pz + v.z);
+    }
+    if (lid == wg.x) {
+        wg_gs = v;
+        wg_base = vec3<u32>(px, py, pz);
+    }
+    workgroupBarrier();
+
+    let sv = select(vec3<u32>(0u), sg_gs[min(sg_lid, 15u)], sg_lid < num_sg);
+    let spx = subgroupExclusiveAdd(sv.x);
+    let spy = subgroupExclusiveAdd(sv.y);
+    let spz = subgroupExclusiveAdd(sv.z);
+    let tot_y = subgroupAdd(sv.y);
+    let tot_z = subgroupAdd(sv.z);
+    let wg_sg = wg.x / sg_size;
+    let base_v = wg_base + vec3<u32>(
+        subgroupShuffle(spx, wg_sg),
+        subgroupShuffle(spy, wg_sg),
+        subgroupShuffle(spz, wg_sg),
+    );
+    let p_base = base_v.x;
+    let h_base = base_v.y;
+    let l_base = tot_y + base_v.z;
 
     let gs = wg_gs;
     if (wg.x == 0u && lid == 0u) {
@@ -602,7 +521,8 @@ fn scatter(
 
     if (in_range) {
         let dst = select(sub_rank, wg_off[wslot] + sub_rank, in_nb);
-        scatterWrite(dst, pid, pv);
+        pos_out[dst] = pv;
+        sort_pid.pid[dst] = pid;
         if (params._pad != 0u && ((vis_in[pid >> 5u] >> (pid & 31u)) & 1u) != 0u) {
             atomicOr(&vis_out[dst >> 5u], 1u << (dst & 31u));
         }
@@ -656,37 +576,14 @@ fn recycle_fixup(
         var want_recycle = false;
 
         if (in_range && emit_params.max_recycle > 0u && block_eligible) {
-            old_pos = loadOutPos(pid);
-            let dy = old_pos.y - FLUME_MID_Y;
-            let dz = old_pos.z - FLUME_MID_Z;
-            let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
-            let qz = -dy * emit_params.flume_sin + dz * emit_params.flume_cos;
-            let stray = old_pos.y < 4.0;
-            if (qz > 132.0 || stray || old_pos.x < 16.0 || old_pos.x > 212.0 || (qy < -1.5 && qz > -136.0)) {
-                var eligible = true;
-                if (stride <= 1u) {
-                    let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-                    let gate = select(pcg(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
-                    eligible = gate == 0u;
-                }
-                want_recycle = eligible;
-            }
+            old_pos = unpackPos(pos_out[pid]);
+            want_recycle = wantRecycle(pid, old_pos, stride);
         }
 
-        let rec_flag = select(0u, 1u, want_recycle);
-        let rec_rank = subgroupExclusiveAdd(rec_flag);
-        let rec_cnt = subgroupAdd(rec_flag);
-        var rec_base_raw = 0xFFFFFFFFu;
-        if (is_first && rec_cnt > 0u) {
-            if (atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
-                rec_base_raw = atomicAdd(&recycle_counter[0], rec_cnt);
-            }
-        }
-        let rec_base = subgroupBroadcastFirst(rec_base_raw);
         var did_recycle = false;
         var old_bin = 0xFFFFFFFFu;
         var new_bin = 0xFFFFFFFFu;
-        if (want_recycle && rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle) {
+        if (claimRecycle(want_recycle)) {
             old_bin = binIdOf(old_pos);
             let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
             let new_pos = writeRiverParticleFused(pid, rand3(rseed));
