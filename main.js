@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261225c';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261225c';
-import { FluidRenderer } from './render/fluidRender.js?v=20261225c';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261225c';
+import { Camera } from './camera.js?v=20261225d';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261225d';
+import { FluidRenderer } from './render/fluidRender.js?v=20261225d';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261225d';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -830,7 +830,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new (await import('./profiler.js?v=20261225c')).GpuProfiler(device, true, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261225d')).GpuProfiler(device, true, passTimingEnabled)
       : null;
 
     const profileState = {

@@ -1,6 +1,7 @@
-import { Camera } from '../camera.js?v=20261225c';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225c';
-import { renderer } from './gpu.js?v=20261225c';
+import { Camera } from '../camera.js?v=20261225d';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225d';
+import { renderer } from './gpu.js?v=20261225d';
+import { timeline } from './timeline.js?v=20261225d';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -15,7 +16,7 @@ let sceneId=boot?.activeId??(query.get('scene')==='waves'?'waves':'dambreak'+({1
 const coarse=()=>matchMedia('(pointer:coarse)').matches;
 const isSmall=a=>!a?.limits||a.limits.maxBufferSize<536870912||a.limits.maxStorageBufferBindingSize<268435456;
 let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
-const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225c',import.meta.url),{type:'module'});
+const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225d',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
@@ -28,7 +29,7 @@ const settings={
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
 let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0;
-let gui={},moved=true,hint='',hintTimer,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
+let line,gui={},moved=true,hint='',hintTimer,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
 let gateTimer,gateDone=false,pendingRestart=false;
 function cancelBoot() {
@@ -252,6 +253,7 @@ function tick(now) {
 }
 function stepFrame(now) {
   if(needResize) {needResize=false;resize();}
+  line?.(goal??t);
   if(goal!==undefined&&!warming) seek(goal,2);
   if(warming&&!warm()) {lastTime=now;loading(true);if(cache.has(warming.k)) wake();return;}
   if(manual&&!waiting.length) return;
@@ -398,6 +400,7 @@ try {
   canvas.addEventListener('touchmove',wake,{passive:true});
   if(query.get('hud')==='0') document.body.classList.add('bare');
   else {
+    if(meta.gates.length) line=timeline($('timeline'),meta.gates,duration(),drag,release);
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
   }
   $('particle-counter').textContent=(meta.water+meta.jelly).toLocaleString()+' particles';

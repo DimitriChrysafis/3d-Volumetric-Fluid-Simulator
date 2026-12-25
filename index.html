@@ -228,11 +228,35 @@
         @keyframes appear { from { opacity: 0; } }
         @keyframes drift { to { transform: translateX(-64px); } }
         @media (prefers-reduced-motion: reduce) { #loader i { animation: none; } }
+        #timeline {
+            position: fixed;
+            top: calc(12px + env(safe-area-inset-top, 0px));
+            left: 50%;
+            transform: translateX(-50%);
+            width: min(600px, 100vw - 540px);
+            height: 46px;
+            background: #1a1a1a;
+            z-index: 110;
+        }
+        #timeline svg { display: block; width: 100%; height: 100%; overflow: visible; }
+        #timeline text { fill: #888; font: 9px 'Lucida Grande', sans-serif; }
+        #timeline :is(.clock, .at) { fill: #eee; }
+        #timeline .clock { font-size: 11px; }
+        #timeline .bed { stroke: #444; }
+        #timeline .gate { stroke: #eee; stroke-width: 2; }
+        #timeline :is(.water, circle) { fill: #2fa1d6; }
+        #timeline .shell { fill: #1a1a1a; stroke: #2fa1d6; }
+        #timeline input { position: absolute; left: 6px; top: 0; width: calc(100% - 102px); height: 100%; margin: 0; opacity: 0; cursor: pointer; touch-action: none; appearance: none; }
+        #timeline input::-webkit-slider-thumb { appearance: none; width: 12px; height: 46px; }
+        #timeline input::-moz-range-thumb { border: 0; width: 12px; height: 46px; }
+        #timeline:has(:focus-visible) { outline: 1px solid #2fa1d6; }
+        body.dam #bar { top: calc(64px + env(safe-area-inset-top, 0px)); }
         .dg.ac { z-index: 100 !important; }
         body.demo .dg.ac { right: auto !important; top: calc(48px + env(safe-area-inset-top, 0px)); left: env(safe-area-inset-left, 0px); }
         body.demo .dg.main.a { float: left; margin: 0 0 0 15px; }
         @media (max-width: 860px) {
             .dg.ac { top: calc(64px + env(safe-area-inset-top, 0px)) !important; }
+            #timeline { width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)); }
         }
         @media (max-width: 860px), (max-height: 500px) {
             body.demo #bar { top: calc(10px + env(safe-area-inset-top, 0px)); }
@@ -242,13 +266,23 @@
                 overflow-y: auto;
                 touch-action: pan-y;
             }
+            body.dam #timeline {
+                top: auto;
+                bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+                width: min(560px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+            }
+            body.dam:where(:has(#timeline:not([hidden]))) #back-link { bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+        }
+        @media (max-height: 500px) and (min-width: 600px) {
+            body.dam #timeline { width: min(520px, calc(100vw - 148px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); }
+            body.dam #back-link { bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
         }
         @media (max-width: 600px) {
             #status { top: calc(46px + env(safe-area-inset-top, 0px)); }
             body.demo .dg.ac { top: calc(84px + env(safe-area-inset-top, 0px)) !important; }
             body.demo .dg.main { max-height: calc(100dvh - 100px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
         }
-        body.bare :is(.hud-pill, #bar, #status, #back-link, #crosshair, #loader) { display: none !important; }
+        body.bare :is(.hud-pill, #bar, #status, #timeline, #back-link, #crosshair, #loader) { display: none !important; }
     </style>
 </head>
 <body>
@@ -267,6 +301,7 @@
     <div id="fly-speed" class="hud-pill"></div>
     <div id="fly-hint" class="hud-pill"></div>
     <div id="crosshair"></div>
+    <div id="timeline" hidden></div>
     <nav id="bar">
         <button type="button" role="switch" aria-checked="false" aria-label="Calculated demos"><span>Live</span><i></i><span>Calculated</span></button>
         <details hidden>
@@ -396,6 +431,7 @@
         };
         let activeId = setCurrent(size);
         document.body.classList.toggle('demo', !!name);
+        document.body.classList.toggle('dam', name === 'dambreak');
         if (name) {
             menu.hidden = false;
             menu.open = location.hash === '#menu';
@@ -429,8 +465,8 @@
                 let boot;
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261225c', './wave/gpu.js?v=20261225c', './wave/shaders.js?v=20261225c', './camera.js?v=20261225c', './common.js?v=20261225c']);
-                    const worker = new Worker('./wave/decode.js?v=20261225c', { type: 'module' });
+                    preload(['./wave/main.js?v=20261225d', './wave/gpu.js?v=20261225d', './wave/shaders.js?v=20261225d', './wave/timeline.js?v=20261225d', './camera.js?v=20261225d', './common.js?v=20261225d']);
+                    const worker = new Worker('./wave/decode.js?v=20261225d', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, size, activeId };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
@@ -478,7 +514,7 @@
                     boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261225c').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
+                    import('./wave/main.js?v=20261225d').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
                 } catch (e) {
                     if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
                     fail(e?.message ?? e);
@@ -486,12 +522,12 @@
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261225c`).then(r => r.ok ? r.text() : null, () => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261225d`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261225c', './camera.js?v=20261225c', './mls-mpm/mls-mpm.js?v=20261225c',
-                    './render/fluidRender.js?v=20261225c', './common.js?v=20261225c', './scenes.js?v=20261216b',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225c'] : []),
+                    './main.js?v=20261225d', './camera.js?v=20261225d', './mls-mpm/mls-mpm.js?v=20261225d',
+                    './render/fluidRender.js?v=20261225d', './common.js?v=20261225d', './scenes.js?v=20261216b',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225d'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -500,7 +536,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && import('./main.js?v=20261225c');
+            const river = navigator.gpu && import('./main.js?v=20261225d');
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1
