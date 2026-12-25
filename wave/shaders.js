@@ -238,12 +238,12 @@ fn fresnel(c:f32,eta:f32)->f32 {
 }
 `;};
 
-export const decode=(meta,half)=>`
+export const decode=(meta,half,stride)=>`
 @group(0) @binding(0) var<storage,read> wet:array<u32>;
 @group(0) @binding(1) var<storage,read> table:array<i32>;
 @group(0) @binding(2) var<storage,read> data:array<u32>;
 @group(0) @binding(3) var<storage,read> rank:array<u32>;
-@group(0) @binding(4) var out:texture_storage_3d<${half},write>;
+@group(0) @binding(4) ${half?`var out:texture_storage_3d<${half},write>`:`var<storage,read_write> out:array<u32>`};
 var<workgroup> a:array<f32,512>;
 const basis=array<f32,64>(${Array.from({length:64},(_,i)=>{
   const u=i&7,x=i>>3;
@@ -286,16 +286,24 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
     for(var y=0u;y<8u;y++) {a[l.x+y*8u+l.y*64u]=idct(v,y);}
   }
   workgroupBarrier();
-  if(i>=0) {
+  ${half?`if(i>=0) {
     for(var x=0u;x<8u;x++) {v[x]=a[x+l.x*8u+l.y*64u];}
     for(var x=0u;x<8u;x++) {textureStore(out,g*8u+vec3u(x,l.xy),vec4f(idct(v,x),0,0,0));}
   } else {
     let fill=vec4f(select(8.0,-8.0,i==-1),0,0,0);
     for(var z=0u;z<8u;z++) {textureStore(out,g*8u+vec3u(l.xy,z),fill);}
-  }
+  }`:`if(i>=0) {
+    for(var x=0u;x<8u;x++) {v[x]=a[x+l.x*8u+l.y*64u];}
+    let row=g.x*4u+(g.y*8u+l.x+(g.z*8u+l.y)*${meta.field[1]}u)*${stride}u;
+    for(var x=0u;x<4u;x++) {out[row+x]=pack2x16float(vec2f(idct(v,x*2u),idct(v,x*2u+1u)));}
+  } else if(l.x<4u) {
+    let fill=pack2x16float(vec2f(select(8.0,-8.0,i==-1)));
+    let base=g.x*4u+l.x+(g.y*8u+l.y+g.z*8u*${meta.field[1]}u)*${stride}u;
+    for(var z=0u;z<8u;z++) {out[base+z*${meta.field[1]*stride}u]=fill;}
+  }`}
 }`;
 
-export const blend=half=>`
+export const blend=(half,stride)=>`
 struct Mix {f:f32,dt:f32,voxel:f32,nActive:u32,nFill:u32}
 @group(0) @binding(0) var<uniform> m:Mix;
 @group(0) @binding(1) var samp:sampler;
@@ -305,14 +313,14 @@ struct Mix {f:f32,dt:f32,voxel:f32,nActive:u32,nFill:u32}
 @group(0) @binding(5) var vb:texture_3d<f32>;
 @group(0) @binding(6) var<storage,read> activeList:array<u32>;
 @group(0) @binding(7) var<storage,read> fillList:array<u32>;
-@group(0) @binding(8) var out:texture_storage_3d<${half},write>;
+@group(0) @binding(8) ${half?`var out:texture_storage_3d<${half},write>`:`var<storage,read_write> out:array<u32>`};
 @group(0) @binding(9) var flowOut:texture_storage_3d<rgba8snorm,write>;
 var<workgroup> vf:array<vec3f,27>;
 @compute @workgroup_size(4,4,4) fn flow(@builtin(global_invocation_id) g:vec3u) {
   if(any(g>=textureDimensions(va))) {return;}
   textureStore(flowOut,g,mix(textureLoad(va,g,0),textureLoad(vb,g,0),m.f));
 }
-@compute @workgroup_size(8,8,1) fn fill(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_id) l:vec3u) {
+${half?`@compute @workgroup_size(8,8,1) fn fill(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_id) l:vec3u) {
   let w=wg.x+wg.y*256u;
   if(w>=m.nFill) {return;}
   let packed=fillList[w];
@@ -377,7 +385,78 @@ var<workgroup> vf:array<vec3f,27>;
     textureStore(out,p,vec4f(mix(a,bval,mf),0.0,0.0,0.0));
     v+=d1;
   }
-}`;
+}`:`@compute @workgroup_size(4,8,1) fn fill(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_id) l:vec3u) {
+  let w=wg.x+wg.y*256u;
+  if(w>=m.nFill) {return;}
+  let packed=fillList[w];
+  let idx=packed>>1u;
+  let b=textureDimensions(va);
+  let t=idx/b.x;
+  let g=vec3u(idx%b.x,t%b.y,t/b.y);
+  let fy=b.y*8u;
+  let val=pack2x16float(vec2f(select(-8.0,8.0,(packed&1u)!=0u)));
+  let base=g.x*4u+l.x+(g.y*8u+l.y+g.z*8u*fy)*${stride}u;
+  for(var z=0u;z<8u;z++) {out[base+z*fy*${stride}u]=val;}
+}
+fn col(g:vec3u,lx:u32,ly:u32,invN:vec3f)->array<f32,8> {
+  var r:array<f32,8>;
+  let ix=lx>>2u;
+  let iy=ly>>2u;
+  let wx=(f32(lx)-3.5)*0.125+f32(1u-ix);
+  let wy=(f32(ly)-3.5)*0.125+f32(1u-iy);
+  let bxy=ix+3u*iy;
+  let vPrev=mix(mix(vf[bxy],vf[bxy+1u],wx),mix(vf[bxy+3u],vf[bxy+4u],wx),wy);
+  let vCurr=mix(mix(vf[bxy+9u],vf[bxy+10u],wx),mix(vf[bxy+12u],vf[bxy+13u],wx),wy);
+  let vNext=mix(mix(vf[bxy+18u],vf[bxy+19u],wx),mix(vf[bxy+21u],vf[bxy+22u],wx),wy);
+  let base=g*8u+vec3u(lx,ly,0u);
+  let mf=m.f;
+  if(all(vPrev==vec3f(0.0))&&all(vCurr==vec3f(0.0))&&all(vNext==vec3f(0.0))) {
+    for(var z=0u;z<8u;z++) {
+      let p=base+vec3u(0u,0u,z);
+      r[z]=mix(textureLoad(A,p,0).r,textureLoad(B,p,0).r,mf);
+    }
+    return r;
+  }
+  let omf=1.0-mf;
+  let d0=(vCurr-vPrev)*0.125;
+  var v=vPrev+d0*4.5;
+  for(var z=0u;z<4u;z++) {
+    let p=base+vec3u(0u,0u,z);
+    let x=(vec3f(p)+0.5)*invN;
+    r[z]=mix(textureSampleLevel(A,samp,x-v*mf,0.0).r,textureSampleLevel(B,samp,x+v*omf,0.0).r,mf);
+    v+=d0;
+  }
+  let d1=(vNext-vCurr)*0.125;
+  v=vCurr+d1*0.5;
+  for(var z=4u;z<8u;z++) {
+    let p=base+vec3u(0u,0u,z);
+    let x=(vec3f(p)+0.5)*invN;
+    r[z]=mix(textureSampleLevel(A,samp,x-v*mf,0.0).r,textureSampleLevel(B,samp,x+v*omf,0.0).r,mf);
+    v+=d1;
+  }
+  return r;
+}
+@compute @workgroup_size(4,8,1) fn main(@builtin(workgroup_id) wg:vec3u,
+    @builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) j:u32) {
+  let w=wg.x+wg.y*256u;
+  if(w>=m.nActive) {return;}
+  let idx=activeList[w];
+  let b=textureDimensions(va);
+  let t=idx/b.x;
+  let g=vec3u(idx%b.x,t%b.y,t/b.y);
+  let invN=1.0/vec3f(textureDimensions(A));
+  if(j<27u) {
+    let scale=25.4*m.dt/m.voxel*invN;
+    let c=clamp(vec3i(g)+vec3i(i32(j%3u)-1,i32((j/3u)%3u)-1,i32(j/9u)-1),vec3i(0),vec3i(b)-1);
+    vf[j]=mix(textureLoad(va,c,0).xyz,textureLoad(vb,c,0).xyz,m.f)*scale;
+  }
+  workgroupBarrier();
+  let r0=col(g,l.x*2u,l.y,invN);
+  let r1=col(g,l.x*2u+1u,l.y,invN);
+  let fy=b.y*8u;
+  let base=g.x*4u+l.x+(g.y*8u+l.y+g.z*8u*fy)*${stride}u;
+  for(var z=0u;z<8u;z++) {out[base+z*fy*${stride}u]=pack2x16float(vec2f(r0[z],r1[z]));}
+}`}`;
 
 export const foam=`
 @group(1) @binding(0) var<uniform> T:Step;
@@ -475,7 +554,7 @@ struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>
     if(val>0u) {atomicAdd(&cells[c.x+n.x*(c.y+n.y*c.z)],val);}
   }
 }`;
-export const gather=half=>`
+export const gather=(half,fine,stride)=>half?`
 @group(0) @binding(0) var<storage,read_write> cells:array<u32>;
 @group(0) @binding(1) var out:texture_storage_3d<${half},write>;
 @compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) g:vec3u) {
@@ -483,6 +562,14 @@ export const gather=half=>`
   if(any(g>=n)) {return;}
   let i=g.x+n.x*(g.y+n.y*g.z);
   textureStore(out,g,vec4f(f32(cells[i])/256.0,0,0,0));
+}`:`
+@group(0) @binding(0) var<storage,read_write> cells:array<u32>;
+@group(0) @binding(1) var<storage,read_write> out:array<u32>;
+@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) g:vec3u) {
+  let n=vec3u(${fine[0]}u,${fine[1]}u,${fine[2]}u);
+  if(g.x>=${fine[0]>>1}u||g.y>=n.y||g.z>=n.z) {return;}
+  let i=g.x*2u+n.x*(g.y+n.y*g.z);
+  out[g.x+(g.y+n.y*g.z)*${stride}u]=pack2x16float(min(vec2f(f32(cells[i]),f32(cells[i+1u]))*(1.0/256.0),vec2f(65504.0)));
 }`;
 
 export const photons=`
@@ -586,7 +673,7 @@ fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
     atomicAdd(&land[slot*LX*LZ+u32(c.x)+LX*u32(c.y)],u32(w.x*w.y*power*1024.0));
   }
 }`;
-export const settle=`
+export const settle=p=>!p?`
 @group(0) @binding(0) var<storage,read_write> land:array<u32>;
 @group(0) @binding(1) var<storage,read_write> glow:array<u32>;
 @group(0) @binding(2) var landOut:texture_storage_2d<r32float,read_write>;
@@ -615,6 +702,43 @@ struct Settle {land:f32,glow:f32,keep:f32,pad:f32}
   let i=g.x+n.x*(g.y+n.y*g.z);
   let v=f32(glow[i]+glow[i+n.x*n.y*n.z])*U.glow;
   textureStore(glowOut,g,vec4f(mix(v,textureLoad(glowOut,g).r,U.keep),0,0,0));
+}`:`
+@group(0) @binding(0) var<storage,read_write> land:array<u32>;
+@group(0) @binding(1) var<storage,read_write> glow:array<u32>;
+@group(0) @binding(2) var<storage,read_write> landOut:array<u32>;
+@group(0) @binding(3) var<storage,read_write> glowOut:array<u32>;
+struct Settle {land:f32,glow:f32,keep:f32,pad:f32}
+@group(0) @binding(4) var<uniform> U:Settle;
+fn landAt(p:vec2u)->f32 {
+  let n=vec2u(${p.LX}u,${p.LZ}u);
+  var s=0.0;
+  var total=0.0;
+  for(var y=-1;y<=1;y++) {for(var x=-1;x<=1;x++) {
+    let c=vec2i(p)+vec2i(x,y);
+    if(any(c<vec2i(1))||any(c>=vec2i(n)-1)) {continue;}
+    let w=f32((2-abs(x))*(2-abs(y)));
+    let i=u32(c.x)+n.x*u32(c.y);
+    s+=w*f32(land[i]+land[i+n.x*n.y]);
+    total+=w;
+  }}
+  return select(1.0,s/total*U.land,total>0.0);
+}
+@compute @workgroup_size(8,8) fn ground(@builtin(global_invocation_id) g:vec3u) {
+  if(g.x>=${p.LX>>1}u||g.y>=${p.LZ}u) {return;}
+  let v=vec2f(landAt(vec2u(g.x*2u,g.y)),landAt(vec2u(g.x*2u+1u,g.y)));
+  let dst=g.x+g.y*${p.landStride}u;
+  let prev=select(vec2f(0.0),unpack2x16float(landOut[dst]),U.keep>0.0);
+  landOut[dst]=pack2x16float(min(mix(v,prev,U.keep),vec2f(65504.0)));
+}
+@compute @workgroup_size(4,4,4) fn volume(@builtin(global_invocation_id) g:vec3u) {
+  let n=vec3u(${p.G[0]}u,${p.G[1]}u,${p.G[2]}u);
+  if(g.x>=${p.G[0]>>1}u||g.y>=n.y||g.z>=n.z) {return;}
+  let i=g.x*2u+n.x*(g.y+n.y*g.z);
+  let off=n.x*n.y*n.z;
+  let v=vec2f(f32(glow[i]+glow[i+off]),f32(glow[i+1u]+glow[i+1u+off]))*U.glow;
+  let dst=g.x+(g.y+n.y*g.z)*${p.glowStride}u;
+  let prev=select(vec2f(0.0),unpack2x16float(glowOut[dst]),U.keep>0.0);
+  glowOut[dst]=pack2x16float(min(mix(v,prev,U.keep),vec2f(65504.0)));
 }`;
 
 const shading=`
