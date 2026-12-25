@@ -847,7 +847,6 @@ export async function main(adapter) {
           for (let i = 1; i < arr.length; i += 4) v += arr[i];
           profileState.visCount = v;
         }
-      } catch {
       } finally {
         profileVisReadbackBuf.unmap();
         profileVisPending = false;

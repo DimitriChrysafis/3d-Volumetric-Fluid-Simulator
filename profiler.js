@@ -1,11 +1,11 @@
 export class GpuProfiler {
-    constructor(device, enabled, splitPasses = false, maxPasses = 40, onSample = null) {
+    constructor(device, enabled, splitPasses = false, maxPasses = 40) {
         this.device = device;
         this.enabled = !!(enabled && device?.features?.has('timestamp-query'));
         this.splitPasses = this.enabled && !!splitPasses;
         this.maxPasses = maxPasses;
         this.maxQueries = maxPasses * 2;
-        this.onSample = onSample;
+        this.onSample = null;
         this.recording = false;
         this.pending = false;
         this.pendingCount = 0;
@@ -78,10 +78,6 @@ export class GpuProfiler {
                 }
             };
         }
-    }
-
-    setSplitPasses(split) {
-        this.splitPasses = this.enabled && !!split;
     }
 
     beginFrame() {
@@ -199,7 +195,6 @@ export class GpuProfiler {
                     updated = true;
                 }
             }
-        } catch {
         } finally {
             slot.buf.unmap();
             if (slot.pending) {
@@ -227,22 +222,4 @@ export class GpuProfiler {
         this.samples = 0;
     }
 
-    destroy() {
-        this.enabled = false;
-        this.splitPasses = false;
-        this.recording = false;
-        this.activeSlot = null;
-        this.epoch++;
-        this.querySet?.destroy();
-        this.resolveBuf?.destroy();
-        this.querySet = null;
-        this.resolveBuf = null;
-        for (let i = 0; i < this.ring.length; i++) {
-            this.ring[i].buf.destroy();
-            this.ring[i].pending = false;
-        }
-        this.ring.length = 0;
-        this.pendingCount = 0;
-        this.pending = false;
-    }
 }

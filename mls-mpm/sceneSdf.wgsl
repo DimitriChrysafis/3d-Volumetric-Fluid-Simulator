@@ -21,37 +21,12 @@ const WF_MAX_H: f32 = 76.0;
 const WF_MAX_LIP_Y: f32 = 228.0;
 const WF_BACK_H: f32 = 7.6;
 
-struct WfBox {
-    c: vec3f,
-    b: vec3f,
-    r: f32,
-    mat: f32,
-}
-
 fn wfLipY() -> f32 {
     return min(blocks.top_y + WF_MAX_H, WF_MAX_LIP_Y);
 }
 
 fn wfSpillBackZ() -> f32 {
     return blocks.top_z - 16.0;
-}
-
-// 3 waterfall primitives (IDs 10..12):
-// 10 = main slate cliff monolith, 11 = raised rear headwall (Mother Duck perch), 12 = upper spillway side curbs (mirrored X)
-fn wfBoxByIdx(k: u32) -> WfBox {
-    let lip_y = wfLipY();
-    let tz = blocks.top_z;
-    if (k == 0u) {
-        let y_lo = blocks.top_y - 6.4;
-        let cy = 0.5 * (y_lo + lip_y);
-        let hy = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
-        return WfBox(vec3f(FLUME_CX, cy, tz - 12.0), vec3f(FLUME_HW + 2.4, hy, 13.0), 0.5, MAT_SLATE);
-    }
-    if (k == 1u) {
-        return WfBox(vec3f(FLUME_CX, lip_y + 3.6, tz - 21.0), vec3f(FLUME_HW + 2.4, 3.6, 4.5), 0.4, MAT_SLATE);
-    }
-    // Upper spillway trim curbs (evaluated using abs(p.x - FLUME_CX) - (FLUME_HW + 1.4))
-    return WfBox(vec3f(FLUME_HW + 1.4, lip_y + 3.5, tz - 11.8), vec3f(1.2, 3.5, 13.4), 0.25, MAT_TRIM);
 }
 
 fn evalWaterfallDist(p: vec3f) -> f32 {

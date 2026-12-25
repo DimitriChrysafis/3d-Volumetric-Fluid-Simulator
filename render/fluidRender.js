@@ -1272,7 +1272,7 @@ export class FluidRenderer {
         computePass.setPipeline(this.buildCoarsePipeline);
         computePass.setBindGroup(0, this.buildCoarseBindGroup);
         computePass.dispatchWorkgroups(this.hiZMegaW, this.hiZMegaH, 1);
-        const useTwoStageFluid = this.renderMode === 'fluid' && !!this.prepareCoarseFluidPipeline && this.texW <= 4096 && this.texH <= 4096;
+        const useTwoStageFluid = this.renderMode === 'fluid' && !!this.prepareCoarseFluidPipeline && this.binCullSortPipeline && this.bucketSortPipeline && this.survSortedBuffer && this.texW <= 4096 && this.texH <= 4096;
         if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_bin');
         computePass.setPipeline(useTwoStageFluid ? this.binCullSortPipeline : this.binCullPipeline);
         computePass.setBindGroup(0, this.binCullBindGroup);

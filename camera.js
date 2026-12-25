@@ -28,7 +28,6 @@ export class Camera {
         this.onStateChange = null;
         this.onLockError = null;
         this.onLockedClick = null;
-        this.onActivity = null;
 
         this.isDragging = false;
         this.isPanning = false;
@@ -58,7 +57,6 @@ export class Camera {
         this._ignoreMoveEvents = 0;
         this._lockTimeMs = 0;
         this._lastErrorMs = 0;
-        this._rawMouseUnsupported = false;
         this._touchN = 0;
         this._touchX = 0;
         this._touchY = 0;
@@ -328,11 +326,11 @@ export class Camera {
             const isSelect = tgt && tgt.tagName === 'SELECT';
 
             if (isTextInput || isSelect) {
-                if (!this.isLocked) return;
+                if (!this.isLocked && (isTextInput || this.mode !== 'fly')) return;
                 this.focusCanvas();
             }
 
-            if (onControl(event)) return;
+            if (NAV_KEYS.has(event.code) && onControl(event)) return;
             if (NAV_KEYS.has(event.code)) {
                 event.preventDefault();
                 if (this.isLocked || this.mode === 'fly') {
@@ -386,13 +384,6 @@ export class Camera {
             if (this.mode === 'fly' && pressed !== prev) {
                 this._notifyState();
             }
-            return;
-        }
-        if (this.onActivity) {
-            const k = this.keys;
-            if ((pressed && !prev) || (!pressed && prev && (k.forward !== k.backward || k.right !== k.left || k.up !== k.down))) {
-                this.onActivity();
-            }
         }
     }
 
@@ -432,14 +423,11 @@ export class Camera {
             return;
         }
         try {
-            const p = this._rawMouseUnsupported
-                ? el.requestPointerLock()
-                : el.requestPointerLock({ unadjustedMovement: true });
+            const p = el.requestPointerLock({ unadjustedMovement: true });
             if (p && typeof p.then === 'function') await p;
         } catch (err) {
             if (this.mode !== 'fly' || this.isLocked) return;
-            if (!this._rawMouseUnsupported && (err?.name === 'NotSupportedError' || err?.name === 'TypeError')) {
-                this._rawMouseUnsupported = true;
+            if (err?.name === 'NotSupportedError' || err?.name === 'TypeError') {
                 try {
                     const p2 = el.requestPointerLock();
                     if (p2 && typeof p2.then === 'function') await p2;
@@ -507,16 +495,11 @@ export class Camera {
         this._notifyState();
     }
 
-    setProjection(canvasElement, fov, aspect) {
-        const a = Math.max(
-            0.1,
-            aspect > 0 && Number.isFinite(aspect)
-                ? aspect
-                : canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight)
-        );
+    setProjection(canvasElement, fov) {
+        const aspect = Math.max(0.1, canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight));
         const near = 0.5;
         const fy = 1.0 / Math.tan(fov * 0.5);
-        const fx = fy / a;
+        const fx = fy / aspect;
         const p = this._proj;
         if (p[0] === Math.fround(fx) && p[5] === Math.fround(fy) && p[11] === -1.0 && p[14] === near) return;
         p.fill(0);
@@ -525,7 +508,6 @@ export class Camera {
         ip.fill(0);
         ip[0] = 1.0 / fx; ip[5] = 1.0 / fy; ip[11] = 1.0 / near; ip[14] = -1.0;
         this.dirty = true;
-        if (this.onActivity) this.onActivity();
     }
 
     panByPixels(dx, dy) {
@@ -538,7 +520,7 @@ export class Camera {
         this.recalculateView();
     }
 
-    reset(canvasElement, initDistance, target, fov, xTheta = 0.56 + Math.PI, yTheta = -0.52, aspect) {
+    reset(canvasElement, initDistance, target, fov, xTheta = 0.56 + Math.PI, yTheta = -0.52) {
         this.target = [target[0], target[1], target[2]];
         this.currentXtheta = xTheta;
         this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, yTheta));
@@ -552,17 +534,9 @@ export class Camera {
         this._touchN = 0;
         this._grabbed = false;
 
-        this.setProjection(canvasElement, fov, aspect);
+        this.setProjection(canvasElement, fov);
         this.syncFlyFromOrbit();
         this._notifyState();
-    }
-
-    isMoving() {
-        const k = this.keys;
-        if (k.forward !== k.backward || k.right !== k.left || k.up !== k.down) return true;
-        if (this.mode !== 'fly') return false;
-        const v = this.velocity;
-        return v[0] !== 0 || v[1] !== 0 || v[2] !== 0;
     }
 
     update(deltaTime) {
@@ -666,6 +640,5 @@ export class Camera {
         v[15] = 1;
 
         this.dirty = true;
-        if (this.onActivity) this.onActivity();
     }
 }

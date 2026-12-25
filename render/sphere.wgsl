@@ -99,11 +99,12 @@ fn mark_bins(
     let min_r = min(rx_px, ry_px);
     let cx = (nx * 0.5 + 0.5) * wf;
     let cy = (ny * 0.5 + 0.5) * hf;
-    let max_key = depth_key(max(0.01, d - radius * 0.99));
+    let is_fluid = uniforms.fluid_style != 0u;
+    let max_key = select(depth_key(max(0.501, d - radius * 0.99)), depth_key(max(0.501, d - radius) + 0.01), is_fluid);
     let px_i = i32(floor(cx));
     let py_i = i32(floor(cy));
 
-    if (min_r < 2.0 && px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
+    if (min_r < 5.0 && px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
         let sc = static_cover[u32(py_i >> 1u) * hiz_params.fmin2_w + u32(px_i >> 1u)];
         if (sc != 0u && (hiz_params.gen_base | sc) >= max_key) { return; }
     }
@@ -117,7 +118,10 @@ fn mark_bins(
                 let idx = u32(py_i) * pw + u32(px_i);
                 let cur = atomicLoad(&hiz[idx]);
                 if (cur < max_key) {
-                    let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2) * 0.99));
+                    var key = max_key;
+                    if (!is_fluid) {
+                        key = depth_key(max(0.501, d - radius * sqrt(1.0 - r2) * 0.99));
+                    }
                     if (cur < key) {
                         atomicMax(&hiz[idx], key);
                         mark_mega(u32(px_i) >> 6u, u32(py_i) >> 6u, hiz_params.gen_base);
@@ -167,35 +171,58 @@ fn mark_bins(
         let y0 = max(0, i32(ceil(v - tr_y)));
         let y1 = min(i32(th) - 1, i32(floor(v + tr_y)) - 1);
         if (x0 <= x1 && y0 <= y1) {
-            let inv_trx = 1.0 / tr_x;
             let inv_try = 1.0 / tr_y;
             var wx0 = tw;
             var wx1 = 0u;
             var wy0 = th;
             var wy1 = 0u;
-            for (var ty = y0; ty <= y1; ty++) {
-                let dy_far = (abs(f32(ty) + 0.5 - v) + 0.5) * inv_try;
-                let dy2 = dy_far * dy_far;
-                if (dy2 >= 0.96) { continue; }
-                let x_span = sqrt(0.96 - dy2) * tr_x - 0.5;
-                if (x_span <= 0.0) { continue; }
-                let rx0 = max(x0, i32(ceil(u - x_span - 0.5)));
-                let rx1 = min(x1, i32(floor(u + x_span - 0.5)));
-                let row = t_off + u32(ty) * tw;
-                for (var tx = rx0; tx <= rx1; tx++) {
-                    let dx_far = (abs(f32(tx) + 0.5 - u) + 0.5) * inv_trx;
-                    let r2_far = dx_far * dx_far + dy2;
-                    if (r2_far >= 0.96) { continue; }
-                    let idx = row + u32(tx);
-                    let cur = atomicLoad(&hiz[idx]);
-                    if (cur < max_key) {
-                        let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.98));
-                        if (cur < key) {
-                            atomicMax(&hiz[idx], key);
+            if (is_fluid) {
+                for (var ty = y0; ty <= y1; ty++) {
+                    let dy_far = (abs(f32(ty) + 0.5 - v) + 0.5) * inv_try;
+                    let dy2 = dy_far * dy_far;
+                    if (dy2 >= 0.959) { continue; }
+                    let x_span = sqrt(0.959 - dy2) * tr_x - 0.5;
+                    if (x_span <= 0.0) { continue; }
+                    let rx0 = max(x0, i32(ceil(u - x_span - 0.5)));
+                    let rx1 = min(x1, i32(floor(u + x_span - 0.5)));
+                    let row = t_off + u32(ty) * tw;
+                    for (var tx = rx0; tx <= rx1; tx++) {
+                        let idx = row + u32(tx);
+                        if (atomicLoad(&hiz[idx]) < max_key) {
+                            atomicMax(&hiz[idx], max_key);
                             wx0 = min(wx0, u32(tx));
                             wx1 = max(wx1, u32(tx));
                             wy0 = min(wy0, u32(ty));
                             wy1 = max(wy1, u32(ty));
+                        }
+                    }
+                }
+            } else {
+                let inv_trx = 1.0 / tr_x;
+                for (var ty = y0; ty <= y1; ty++) {
+                    let dy_far = (abs(f32(ty) + 0.5 - v) + 0.5) * inv_try;
+                    let dy2 = dy_far * dy_far;
+                    if (dy2 >= 0.96) { continue; }
+                    let x_span = sqrt(0.96 - dy2) * tr_x - 0.5;
+                    if (x_span <= 0.0) { continue; }
+                    let rx0 = max(x0, i32(ceil(u - x_span - 0.5)));
+                    let rx1 = min(x1, i32(floor(u + x_span - 0.5)));
+                    let row = t_off + u32(ty) * tw;
+                    for (var tx = rx0; tx <= rx1; tx++) {
+                        let dx_far = (abs(f32(tx) + 0.5 - u) + 0.5) * inv_trx;
+                        let r2_far = dx_far * dx_far + dy2;
+                        if (r2_far >= 0.96) { continue; }
+                        let idx = row + u32(tx);
+                        let cur = atomicLoad(&hiz[idx]);
+                        if (cur < max_key) {
+                            let key = depth_key(max(0.501, d - radius * sqrt(1.0 - r2_far) * 0.98));
+                            if (cur < key) {
+                                atomicMax(&hiz[idx], key);
+                                wx0 = min(wx0, u32(tx));
+                                wx1 = max(wx1, u32(tx));
+                                wy0 = min(wy0, u32(ty));
+                                wy1 = max(wy1, u32(ty));
+                            }
                         }
                     }
                 }
@@ -226,28 +253,49 @@ fn mark_bins(
     if (atomicLoad(&hiz[u32(ccy) * pw + u32(ccx)]) >= max_key) { return; }
 
     var wrote = false;
-    let inv_rx = 1.0 / rx_px;
-    let inv_ry = 1.0 / ry_px;
-    for (var py = py0; py <= py1; py++) {
-        let dy_far = (abs(f32(py) + 0.5 - cy) + 0.02) * inv_ry;
-        let dy2 = dy_far * dy_far;
-        if (dy2 >= 0.985) { continue; }
-        let x_span = sqrt(0.985 - dy2) * rx_px - 0.02;
-        if (x_span <= 0.0) { continue; }
-        let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
-        let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
-        let row = u32(py) * pw;
-        for (var px = rx0; px <= rx1; px++) {
-            let dx_far = (abs(f32(px) + 0.5 - cx) + 0.02) * inv_rx;
-            let r2_far = dx_far * dx_far + dy2;
-            if (r2_far >= 0.985) { continue; }
-            let idx = row + u32(px);
-            let cur = atomicLoad(&hiz[idx]);
-            if (cur < max_key) {
-                let key = depth_key(max(0.01, d - radius * sqrt(1.0 - r2_far) * 0.99));
-                if (cur < key) {
-                    atomicMax(&hiz[idx], key);
+    if (is_fluid) {
+        let inv_ry = 1.0 / ry_px;
+        for (var py = py0; py <= py1; py++) {
+            let dy_far = (abs(f32(py) + 0.5 - cy) + 0.02) * inv_ry;
+            let dy2 = dy_far * dy_far;
+            if (dy2 >= 0.984) { continue; }
+            let x_span = sqrt(0.984 - dy2) * rx_px - 0.02;
+            if (x_span <= 0.0) { continue; }
+            let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
+            let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
+            let row = u32(py) * pw;
+            for (var px = rx0; px <= rx1; px++) {
+                let idx = row + u32(px);
+                if (atomicLoad(&hiz[idx]) < max_key) {
+                    atomicMax(&hiz[idx], max_key);
                     wrote = true;
+                }
+            }
+        }
+    } else {
+        let inv_rx = 1.0 / rx_px;
+        let inv_ry = 1.0 / ry_px;
+        for (var py = py0; py <= py1; py++) {
+            let dy_far = (abs(f32(py) + 0.5 - cy) + 0.02) * inv_ry;
+            let dy2 = dy_far * dy_far;
+            if (dy2 >= 0.985) { continue; }
+            let x_span = sqrt(0.985 - dy2) * rx_px - 0.02;
+            if (x_span <= 0.0) { continue; }
+            let rx0 = max(px0, i32(ceil(cx - x_span - 0.5)));
+            let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
+            let row = u32(py) * pw;
+            for (var px = rx0; px <= rx1; px++) {
+                let dx_far = (abs(f32(px) + 0.5 - cx) + 0.02) * inv_rx;
+                let r2_far = dx_far * dx_far + dy2;
+                if (r2_far >= 0.985) { continue; }
+                let idx = row + u32(px);
+                let cur = atomicLoad(&hiz[idx]);
+                if (cur < max_key) {
+                    let key = depth_key(max(0.501, d - radius * sqrt(1.0 - r2_far) * 0.99));
+                    if (cur < key) {
+                        atomicMax(&hiz[idx], key);
+                        wrote = true;
+                    }
                 }
             }
         }

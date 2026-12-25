@@ -47,6 +47,61 @@ var<workgroup> s_cur_pos: vec4f;
 var<workgroup> s_cur_vel: vec3f;
 var<workgroup> s_dv: array<vec3f, 32>;
 
+fn resolveDuckBounds(d_in: Duck) -> Duck {
+    var d = d_in;
+    let duck_r = d.scale * 0.92;
+    let flume_r = d.scale * 0.56;
+    var ql = toFlumeLocal(d.pos);
+    let cnt = min(blocks.count, 8u);
+    let all_planks = select((1u << cnt) - 1u, 0u, cnt == 0u);
+    let wf_bit = select(0u, 0x400u, d.pos.z < blocks.top_z + 3.5 + duck_r);
+    let hit = evalSceneSdfHit(d.pos, ql, 0x100u | all_planks | wf_bit, duck_r);
+    if (hit.x < duck_r) {
+        let n = hit.yzw;
+        d.pos += n * (duck_r - hit.x);
+        let v_obs = sceneObstacleVelocity(d.pos);
+        let v_rel = d.vel - v_obs;
+        let vn = dot(v_rel, n);
+        if (vn < 0.0) {
+            d.vel = (v_rel - 1.32 * vn * n) * 0.92 + v_obs;
+            d.ang_vel += (n.x * v_rel.z - n.z * v_rel.x) * 0.085;
+        }
+        ql = toFlumeLocal(d.pos);
+    }
+
+    let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
+
+    if (ql.z < 134.0 && ql.z > -135.0 && ql.y < flume_r) {
+        d.pos += deck_n * (flume_r - ql.y);
+        let vn = dot(d.vel, deck_n);
+        if (vn < 0.0) {
+            d.vel -= deck_n * (1.28 * vn);
+        }
+    }
+    let duck_back = wfSpillBackZ() + duck_r * 0.65;
+    if (d.pos.z < duck_back) {
+        d.pos.z = duck_back;
+        d.vel.z = abs(d.vel.z) * 0.45;
+    }
+    let min_x = 18.8 + duck_r * 0.75;
+    let max_x_w = 209.2 - duck_r * 0.75;
+    if (d.pos.x < min_x) {
+        d.pos.x = min_x;
+        d.vel.x = abs(d.vel.x) * 0.55;
+        d.ang_vel += 0.14;
+    } else if (d.pos.x > max_x_w) {
+        d.pos.x = max_x_w;
+        d.vel.x = -abs(d.vel.x) * 0.55;
+        d.ang_vel -= 0.14;
+    }
+    let max_y = f32(box_y) - duck_r;
+    if (d.pos.y > max_y) {
+        d.pos.y = max_y;
+        d.vel.y = min(d.vel.y, 0.0);
+    }
+    return d;
+}
+
 @compute @workgroup_size(32)
 fn updateDucks(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -118,7 +173,8 @@ fn updateDucks(
             }
             let gi = brick_base | ((u32(cy) & 7u) << 3u);
             let cv = brick_vel_f16.cells[gi];
-            if ((cv.y >> 16u) > wet_mass_threshold_f16) {
+            let m_bits = cv.y >> 16u;
+            if (m_bits > wet_mass_threshold_f16 && m_bits < 0x7C00u) {
                 if (col_top1 == 0u) {
                     col_top1 = u32(cy + 1);
                 }
@@ -138,7 +194,6 @@ fn updateDucks(
 
     workgroupBarrier();
 
-    var ql = vec3f(0.0);
     var target_pitch = 0.0;
     var target_roll = 0.0;
     let ts = blocks.time_scale;
@@ -251,52 +306,7 @@ fn updateDucks(
         }
 
         d.pos += d.vel * dt;
-
-        let duck_r = d.scale * 0.92;
-        let flume_r = d.scale * 0.56;
-        ql = toFlumeLocal(d.pos);
-        let cnt = min(blocks.count, 8u);
-        let all_planks = select((1u << cnt) - 1u, 0u, cnt == 0u);
-        let wf_bit = select(0u, 0x400u, d.pos.z < blocks.top_z + 3.5 + duck_r);
-        let hit = evalSceneSdfHit(d.pos, ql, 0x100u | all_planks | wf_bit, duck_r);
-        if (hit.x < duck_r) {
-            let n = hit.yzw;
-            d.pos += n * (duck_r - hit.x);
-            let v_obs = sceneObstacleVelocity(d.pos);
-            let v_rel = d.vel - v_obs;
-            let vn = dot(v_rel, n);
-            if (vn < 0.0) {
-                d.vel = (v_rel - 1.32 * vn * n) * 0.92 + v_obs;
-                d.ang_vel += (n.x * v_rel.z - n.z * v_rel.x) * 0.085;
-            }
-            ql = toFlumeLocal(d.pos);
-        }
-
-        let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
-
-        if (ql.z < 134.0 && ql.z > -135.0 && ql.y < flume_r) {
-            d.pos += deck_n * (flume_r - ql.y);
-            let vn = dot(d.vel, deck_n);
-            if (vn < 0.0) {
-                d.vel -= deck_n * (1.28 * vn);
-            }
-        }
-        let duck_back = wfSpillBackZ() + duck_r * 0.65;
-        if (d.pos.z < duck_back) {
-            d.pos.z = duck_back;
-            d.vel.z = abs(d.vel.z) * 0.45;
-        }
-        let min_x = 18.8 + duck_r * 0.75;
-        let max_x_w = 209.2 - duck_r * 0.75;
-        if (d.pos.x < min_x) {
-            d.pos.x = min_x;
-            d.vel.x = abs(d.vel.x) * 0.55;
-            d.ang_vel += 0.14;
-        } else if (d.pos.x > max_x_w) {
-            d.pos.x = max_x_w;
-            d.vel.x = -abs(d.vel.x) * 0.55;
-            d.ang_vel -= 0.14;
-        }
+        d = resolveDuckBounds(d);
 
         if (dcount > 2u) {
             if (dcount <= 17u) {
@@ -323,9 +333,20 @@ fn updateDucks(
                         }
                     }
                 }
+                let dp_acc2 = dot(dp_acc, dp_acc);
+                if (dp_acc2 > 6.25) {
+                    dp_acc *= 2.5 * inverseSqrt(dp_acc2);
+                }
                 d.pos += dp_acc;
                 d.vel += dv_acc;
                 d.ang_vel += da_acc;
+                let spd2_acc = dot(d.vel, d.vel);
+                if (spd2_acc > 14.44) {
+                    d.vel *= 3.8 * inverseSqrt(spd2_acc);
+                }
+                if (dp_acc2 > 0.0) {
+                    d = resolveDuckBounds(d);
+                }
             } else {
                 s_cur_pos = vec4f(d.pos, d.scale);
                 s_cur_vel = d.vel;
@@ -372,9 +393,21 @@ fn updateDucks(
             mp_tot += s_mv[k];
             mv_tot += s_dv[k];
         }
-        d.pos += mp_tot.xyz;
+        var dp = mp_tot.xyz;
+        let dp2 = dot(dp, dp);
+        if (dp2 > 6.25) {
+            dp *= 2.5 * inverseSqrt(dp2);
+        }
+        d.pos += dp;
         d.vel += mv_tot;
         d.ang_vel += mp_tot.w;
+        let spd2 = dot(d.vel, d.vel);
+        if (spd2 > 14.44) {
+            d.vel *= 3.8 * inverseSqrt(spd2);
+        }
+        if (dp2 > 0.0) {
+            d = resolveDuckBounds(d);
+        }
     } else if (lid != 0u || !is_alive) {
         return;
     }
@@ -389,6 +422,7 @@ fn updateDucks(
     d.pitch = mix(d.pitch, target_pitch, rot_alpha);
     d.roll = mix(d.roll, target_roll, rot_alpha);
 
+    let ql = toFlumeLocal(d.pos);
     if (d.pos.y < 8.0 || ql.z > 158.0 || d.pos.z > f32(box_z) - 3.0) {
         d.scale = 0.0;
         d.vel = vec3f(0.0);

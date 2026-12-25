@@ -172,6 +172,7 @@ export async function renderer(canvas,meta,sky,shapes) {
 
   let size=[0,0],targets,flip=0,head=0,last,counter=0,still=0,fluid=true,fresh=4,radius=.024,brightness=1;
   function resize(w,h,ow,oh) {
+    if(canvas.width!==size[2]||canvas.height!==size[3]) still=0;
     if(!(Number.isFinite(w)&&Number.isFinite(h)&&Number.isFinite(ow)&&Number.isFinite(oh)&&w>0&&h>0&&ow>0&&oh>0)) return;
     const maxDim=dev.limits.maxTextureDimension2D,max8=maxDim&~7;
     w=Math.min(max8,Math.max(8,Math.round(w/8)*8));

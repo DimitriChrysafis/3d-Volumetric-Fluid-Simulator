@@ -80,8 +80,8 @@ export class MLSMPMSimulator {
         this.recyclePhase = 0;
         this.bufIdx = 0;
         this.indPhase = 0;
-        this.wasSingleSubstep = false;
-        this.needsFullClear = true;
+        this.needsFullClear = false;
+        this.bricksDirty = false;
         this.sortPending = true;
         this.framesSinceSort = 0;
         this.sortInterval = (this.particleCapacity >= 4000000) ? 4 : 3;
@@ -127,7 +127,7 @@ export class MLSMPMSimulator {
             return buf;
         });
         this.b6CountsBuffer = this._buffer('b6 counts buffer', this.numB6 * 4, STORAGE | COPY_DST);
-        this.b6GroupSumsBuffer = this._buffer('b6 group sums vec4 buffer', 1024 * 16, STORAGE);
+        this.b6GroupSumsBuffer = this._buffer('b6 group sums vec4 buffer', this.numB6Groups * 16, STORAGE);
         this.b6IndirectBuffer = this._buffer('b6 indirect args', 32, STORAGE | INDIRECT | UNIFORM | COPY_DST);
         this.device.queue.writeBuffer(this.b6IndirectBuffer, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]));
         this.sortParamsBuffer = this._buffer('sort params buffer', 16, UNIFORM | COPY_DST);
@@ -145,6 +145,7 @@ export class MLSMPMSimulator {
         const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
         const cells = poolCap * 512;
         this.brickPoolCap = poolCap;
+        this.bricksDirty = false;
         this.cellMassBuffer = this._buffer(`sparse brick mass buffer (${poolCap} cap)`, (BRICK_MAP_WORDS + BRICK_MAX_POOL + 4 + cells) * 4, usage);
         this.cellVelBuffer = this._buffer(`sparse brick momentum buffer (${poolCap} cap)`, cells * 12, usage);
         this.cellVelF16Buffer = this._buffer(`sparse brick vel f16 buffer (${poolCap} cap)`, BRICK_MAP_WORDS * 4 + cells * 8, usage);
@@ -155,13 +156,13 @@ export class MLSMPMSimulator {
         const { STORAGE, VERTEX, INDIRECT, COPY_SRC, COPY_DST } = GPUBufferUsage;
         const n = this.particleCapacity;
         const usage = STORAGE | COPY_SRC | COPY_DST;
-        this.maxActiveBins = this.numB6 + Math.ceil(n / this.maxChunkParticles) + 1024;
+        this.maxActiveBins = this.b6X * this.b6Y * this.b6Z + Math.ceil(n / this.maxChunkParticles) + 1024;
         this.posBufs = [0, 1].map((idx) => this._buffer(`position + speed buffer ${idx} (${n})`, 8 * n, usage | VERTEX));
         this.velCmatBuffer = this._buffer(`unified packed vel + APIC C buffer (${n})`, 16 * n, usage);
         this.groupPermBuffer = this._buffer(`cell-grouped pair permutation (${n})`, 4 * n, STORAGE | VERTEX);
         this.activeBinsBuffer = this._buffer('packed active b6 bins vec4 buffer', this.maxActiveBins * 16, usage);
         this.renderBinBoundsBuffer = this._buffer('exact per-bin render bounds vec2<u32> sidecar', this.maxActiveBins * 8, usage);
-        this.recycleBinsBuffer = this._buffer('recycle bins indirect list', (4 + this.maxActiveBins) * 4, STORAGE | INDIRECT | COPY_DST);
+        this.recycleBinsBuffer = this._buffer('recycle bins indirect list', (4 + Math.min(this.maxActiveBins, 65535)) * 4, STORAGE | INDIRECT | COPY_DST);
         this.device.queue.writeBuffer(this.recycleBinsBuffer, 0, new Uint32Array([0, 1, 1, 0]));
     }
 
@@ -171,7 +172,7 @@ export class MLSMPMSimulator {
         const [sceneSdf, posFns, sortB6, sortB6Sg, clearGrid, allocBricks, p2g_1, p2g_2, updateGrid, g2p, ducks] = await Promise.all([
             load('sceneSdf'),
             load('particlePos'),
-            load('sortB6'),
+            useSortSubgroups ? null : load('sortB6'),
             useSortSubgroups ? load('sortB6_subgroups') : null,
             load('clearGrid'),
             load('allocBricks'),
@@ -182,8 +183,7 @@ export class MLSMPMSimulator {
             load('ducks'),
         ]);
 
-        const markerRe = /\/\*(?:END_)?[A-Z][A-Z0-9_]*\*\//g;
-        const createModule = (label, code) => this.device.createShaderModule({ label, code: code.replace(markerRe, '') });
+        const createModule = (label, code) => this.device.createShaderModule({ label, code });
         const createPipeline = (label, module, entryPoint, constants) => this.device.createComputePipelineAsync({
             label, layout: 'auto', compute: { module, entryPoint, constants },
         });
@@ -281,7 +281,8 @@ export class MLSMPMSimulator {
             ]);
         };
 
-        const compileP2G1 = (code) => (label) => {
+        const compileP2G1 = (sg, half) => (label) => {
+            const code = buildP2G1Code(sg, half);
             const mod0 = createModule(`${label}_sub0`, code.replace(blockRe('P2G1_SUB1'), ''));
             const mod1 = createModule(`${label}_sub1`, code.replace(blockRe('P2G1_SUB0'), ''));
             return Promise.all([
@@ -523,13 +524,13 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         ] = await Promise.all([
             compileFirst(this.device, [
                 ...(sortB6Sg ? [['sortB6_sg', compileSort(sortB6Sg, true)]] : []),
-                ['sortB6', compileSort(sortB6, false)],
+                ['sortB6', async (l) => compileSort(sortB6 ?? await load('sortB6'), false)(l)],
             ]),
             compileFirst(this.device, [
-                ...(subgroupsScan256 && f16 ? [['p2g_1_sg_f16', compileP2G1(buildP2G1Code(true, true))]] : []),
-                ...(subgroupsScan256 ? [['p2g_1_sg', compileP2G1(buildP2G1Code(true, false))]] : []),
-                ...(f16 ? [['p2g_1_f16', compileP2G1(buildP2G1Code(false, true))]] : []),
-                ['p2g_1', compileP2G1(buildP2G1Code(false, false))],
+                ...(subgroupsScan256 && f16 ? [['p2g_1_sg_f16', compileP2G1(true, true)]] : []),
+                ...(subgroupsScan256 ? [['p2g_1_sg', compileP2G1(true, false)]] : []),
+                ...(f16 ? [['p2g_1_f16', compileP2G1(false, true)]] : []),
+                ['p2g_1', compileP2G1(false, false)],
             ]),
             compileFirst(this.device, [
                 ...(f16 ? [['p2g_2_f16', compileP2G2(true)]] : []),
@@ -680,10 +681,26 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
     }
 
     growCapacity(newCapacity) {
+        if (newCapacity <= this.particleCapacity) return;
         const { posBufs, bufIdx, velCmatBuffer, groupPermBuffer, activeBinsBuffer, renderBinBoundsBuffer, recycleBinsBuffer, maxActiveBins } = this;
-        const oldBuffers = [...posBufs, velCmatBuffer, groupPermBuffer, activeBinsBuffer, renderBinBoundsBuffer, recycleBinsBuffer];
+        const copiedOld = [posBufs[bufIdx], velCmatBuffer, activeBinsBuffer, renderBinBoundsBuffer];
+        const poolCap = this._chooseBrickPoolCap(newCapacity);
+        const growBricks = poolCap > this.brickPoolCap;
+        posBufs[bufIdx ^ 1].destroy();
+        groupPermBuffer.destroy();
+        recycleBinsBuffer.destroy();
+        if (growBricks) {
+            this.cellMassBuffer.destroy();
+            this.cellVelBuffer.destroy();
+            this.cellVelF16Buffer.destroy();
+        }
         this.particleCapacity = newCapacity;
+        this.sortInterval = (this.particleCapacity >= 4000000) ? 4 : 3;
         this._createParticleBuffers();
+        if (growBricks) {
+            this._createBrickBuffers(poolCap);
+            this.needsFullClear = false;
+        }
 
         const enc = this.device.createCommandEncoder();
         if (this.numParticles > 0) {
@@ -692,14 +709,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         }
         enc.copyBufferToBuffer(activeBinsBuffer, 0, this.activeBinsBuffer, 0, maxActiveBins * 16);
         enc.copyBufferToBuffer(renderBinBoundsBuffer, 0, this.renderBinBoundsBuffer, 0, maxActiveBins * 8);
-        this.device.queue.submit([enc.finish()]);
-
-        const poolCap = this._chooseBrickPoolCap(newCapacity);
-        if (poolCap > this.brickPoolCap) {
-            oldBuffers.push(this.cellMassBuffer, this.cellVelBuffer, this.cellVelF16Buffer);
-            this._createBrickBuffers(poolCap);
-            this.needsFullClear = true;
+        if (growBricks) {
+            enc.clearBuffer(this.indirectArgsBufs[0], 0, 4);
+            enc.clearBuffer(this.indirectArgsBufs[1], 0, 4);
         }
+        this.device.queue.submit([enc.finish()]);
 
         this.bufIdx = 0;
         this.sortPending = true;
@@ -707,7 +721,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
         this._rebuildAllBindGroups();
         this.device.queue.onSubmittedWorkDone().then(() => {
-            for (const buf of oldBuffers) buf.destroy();
+            for (const buf of copiedOld) buf.destroy();
         }).catch(() => {});
     }
 
@@ -728,6 +742,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
     spawnDuckFlock(ducksList) {
         const count = ducksList.length;
+        if (!count) return;
         const buf = new ArrayBuffer(count * DUCK_STRIDE_FLOATS * 4);
         const f32 = new Float32Array(buf);
         const u32 = new Uint32Array(buf);
@@ -776,6 +791,8 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.recycleRate = config.recycleRate;
         this.numParticles = 0;
         this.initialBurstPending = Math.min(config.initialBurst, this.targetParticles);
+        this.motherBounce = 0;
+        this.duckReadbackQueued = false;
 
         const singleSubstep = this.timeScale <= 0.5;
         this.simUniformsFloats[0] = boxSize[0];
@@ -786,17 +803,16 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.simUniformsUints[5] = singleSubstep ? 1 : 0;
         this.device.queue.writeBuffer(this.simUniformsBuffer, 0, this.simUniformsBufferData);
 
-        this.needsFullClear = true;
+        this.needsFullClear = this.bricksDirty;
         this.sortPending = true;
         this.framesSinceSort = 0;
         this.lastUploadedDt = this.simUniformsFloats[4];
-        this.lastUploadedSingle = -1;
+        this.lastUploadedSingle = singleSubstep ? 1 : 0;
         this.emitCarry = 0;
         this.recycleCarry = 0;
         this.recyclePhase = 0;
         this.bufIdx = 0;
         this.indPhase = 0;
-        this.wasSingleSubstep = singleSubstep;
         this.preHistValid = false;
     }
 
@@ -805,11 +821,6 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         const singleSubstep = ts <= 0.5;
         const simDt = (singleSubstep ? 2 : 1) * TIMESTEP * ts;
         const numSubsteps = singleSubstep ? 1 : 2;
-        if (singleSubstep !== this.wasSingleSubstep) {
-            this.needsFullClear = true;
-            this.indPhase = 0;
-            this.wasSingleSubstep = singleSubstep;
-        }
         this.simTime += (1 / 60) * ts;
         this.frameCounter++;
 
@@ -868,11 +879,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             this.recycleRate,
             Math.ceil(1.15 * this.numParticles * 0.4 * vbar / 256)
         );
-        if (oldCount >= this.recycleThreshold) {
-            this.recycleCarry += baseRecycleRate * ts;
-        }
         // Defer steady-state recycling exclusively to doSort frames with bounded per-sort burst cap
-        const maxSortBurst = Math.round(42000 * activeScale);
+        const maxSortBurst = Math.max(Math.round(42000 * activeScale), Math.ceil(baseRecycleRate * effSortInterval * ts));
+        if (oldCount >= this.recycleThreshold) {
+            this.recycleCarry = Math.min(this.recycleCarry + baseRecycleRate * ts, maxSortBurst);
+        }
         let maxRecycle = 0;
         if (scheduledSort && oldCount >= this.recycleThreshold) {
             maxRecycle = Math.min(maxSortBurst, Math.floor(this.recycleCarry));
@@ -946,9 +957,8 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             && (nextFramesSinceSort >= effSortInterval || (this.sortInterval === 4 && nextFramesSinceSort === effSortInterval / 2));
 
         if (this.needsFullClear) {
-            commandEncoder.clearBuffer(this.cellMassBuffer);
-            commandEncoder.clearBuffer(this.cellVelBuffer);
-            commandEncoder.clearBuffer(this.cellVelF16Buffer);
+            commandEncoder.clearBuffer(this.cellMassBuffer, 0, (BRICK_MAP_WORDS + BRICK_MAX_POOL + 4) * 4);
+            commandEncoder.clearBuffer(this.cellVelF16Buffer, 0, BRICK_MAP_WORDS * 4);
             commandEncoder.clearBuffer(this.indirectArgsBufs[0], 0, 4);
             commandEncoder.clearBuffer(this.indirectArgsBufs[1], 0, 4);
             this.needsFullClear = false;
@@ -1020,7 +1030,8 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
         const bi = this.bufIdx;
         for (let i = 0; i < numSubsteps; i++) {
-            const curInd = singleSubstep ? this.indPhase : i;
+            const curInd = this.indPhase;
+            this.indPhase ^= 1;
             const isLast = (i === numSubsteps - 1);
             const isFreshSorted = doSort && (i === 0);
 
@@ -1098,9 +1109,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             }
             computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
         }
-        if (singleSubstep) {
-            this.indPhase ^= 1;
-        }
+        this.bricksDirty = true;
 
         if (onAfterFinalMass) {
             onAfterFinalMass(computePass);
