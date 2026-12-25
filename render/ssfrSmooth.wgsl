@@ -1,11 +1,3 @@
-struct SmoothParams {
-    w: u32,
-    h: u32,
-    tiles_x: u32,
-    tiles_y: u32,
-    speed_row_words: u32,
-}
-
 const LOG2_WS_COARSE = array<f32, 4>(-0.088, -0.352, -0.785, -1.36);
 const LOG2_WS_FINE   = array<f32, 3>(-0.165, -0.655, -1.38);
 
@@ -36,10 +28,6 @@ fn rawFluidDepth(p: vec2i) -> f32 {
     let bg = textureLoad(bg_depth, p, 0);
     if (hw <= bg) { return 1e5; }
     return uniforms.projection_matrix[3][2] / (hw + uniforms.projection_matrix[2][2]);
-}
-
-fn fluid_splat_radius() -> f32 {
-    return select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
 }
 
 var<workgroup> wg_max_stride: atomic<u32>;
@@ -80,7 +68,7 @@ fn classify_tiles(
         var ms = 0u;
         if (mhw > 0.0) {
             let p22 = uniforms.projection_matrix[2][2];
-            let r_to_px = (uniforms.projection_matrix[1][1] * fluid_splat_radius())
+            let r_to_px = (uniforms.projection_matrix[1][1] * fluidSplatRadius(uniforms.half_size, uniforms.sphere_size))
                         / (uniforms.projection_matrix[3][2] * uniforms.texel_size.y * 2.0);
             let px_r = clamp((mhw + p22) * r_to_px, 1.0, 18.0);
             ms = u32(clamp(i32(round(px_r * filter_params.x)), 1, 5));
@@ -188,7 +176,7 @@ fn smooth_h2(
     }
     workgroupBarrier();
 
-    let r_world = fluid_splat_radius();
+    let r_world = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
     let thr = r_world * filter_params.y;
     let thr2 = thr * thr;
     let sigma_r = r_world * filter_params.z;
@@ -297,7 +285,7 @@ fn smooth_v2(
     }
     workgroupBarrier();
 
-    let r_world = fluid_splat_radius();
+    let r_world = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
     let thr = r_world * filter_params.y;
     let thr2 = thr * thr;
     let sigma_r = r_world * filter_params.z;
@@ -420,7 +408,7 @@ fn smooth_hv1_fused(
     }
     workgroupBarrier();
 
-    let r_world = fluid_splat_radius();
+    let r_world = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
     let thr = r_world * 2.55;
     let thr2 = thr * thr;
     let sigma_r = r_world * 1.25;

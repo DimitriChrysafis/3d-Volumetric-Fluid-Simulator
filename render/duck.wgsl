@@ -44,9 +44,6 @@ const CUBE_IDX = array<u32, 36>(
     1u, 2u, 6u, 1u, 6u, 5u,
 );
 
-const BASE_LIGHT_A = vec3f( 0.6202, 0.6202,  0.4802);
-const BASE_LIGHT_B = vec3f(-0.6514, 0.4209, -0.6313);
-
 fn duckRotInv(d: Duck) -> mat3x3f {
     let cy = cos(d.yaw);   let sy = -sin(d.yaw);
     let cp = cos(d.pitch); let sp = -sin(d.pitch);
@@ -94,18 +91,8 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsO
 
     let ca = uniforms.fluid_params.z;
     let sa = uniforms.fluid_params.w;
-    let light_a_w = vec3f(
-        BASE_LIGHT_A.x * ca - BASE_LIGHT_A.z * sa,
-        BASE_LIGHT_A.y,
-        BASE_LIGHT_A.x * sa + BASE_LIGHT_A.z * ca,
-    );
-    let light_b_w = vec3f(
-        BASE_LIGHT_B.x * ca - BASE_LIGHT_B.z * sa,
-        BASE_LIGHT_B.y,
-        BASE_LIGHT_B.x * sa + BASE_LIGHT_B.z * ca,
-    );
-    let light_a = r_inv * light_a_w;
-    let light_b = r_inv * light_b_w;
+    let light_a = r_inv * rotLightY(BASE_LIGHT_A, ca, sa);
+    let light_b = r_inv * rotLightY(BASE_LIGHT_B, ca, sa);
     let up_local = r_inv[1];
     let vz_row = vec3f(uniforms.view_matrix[0][2], uniforms.view_matrix[1][2], uniforms.view_matrix[2][2]);
     let vz_origin = dot(vz_row, d.pos + vec3f(0.0, 0.0, uniforms.render_z_offset)) + uniforms.view_matrix[3][2];
@@ -283,11 +270,6 @@ fn evalDuckHit(q: vec3f) -> DuckHit {
     return DuckHit(normalize(best_g), part);
 }
 
-fn duckSkyY(ry: f32) -> vec3f {
-    let t = clamp(ry * 0.5 + 0.5, 0.0, 1.0);
-    return mix(vec3f(0.18, 0.25, 0.35), vec3f(0.09, 0.17, 0.29), t);
-}
-
 struct DuckOut {
     @location(0) color: vec4f,
     @builtin(frag_depth) frag_depth: f32,
@@ -403,7 +385,7 @@ fn fs(input: VsOut) -> DuckOut {
 
     let om = 1.0 - clamp(dot(n_loc, view_dir), 0.0, 1.0);
     let fresnel = om * om * om * sqrt(om);
-    let env = duckSkyY(dot(input.up_eps.xyz, reflect(rd_l, n_loc)));
+    let env = mix(vec3f(0.18, 0.25, 0.35), vec3f(0.09, 0.17, 0.29), clamp(dot(input.up_eps.xyz, reflect(rd_l, n_loc)) * 0.5 + 0.5, 0.0, 1.0));
 
     let lit = albedo * (vec3f(0.22, 0.28, 0.38) + vec3f(1.0, 0.91, 0.78) * diff_a * 1.08 + vec3f(0.45, 0.62, 0.84) * diff_b * 0.34);
     let col = mix(lit, env, 0.08 + 0.24 * fresnel) + vec3f(1.0, 0.95, 0.86) * spec;

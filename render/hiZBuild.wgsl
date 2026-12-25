@@ -1,10 +1,3 @@
-// Hi-Z occlusion auxiliary compute kernels + camera submergence probe + tileable foam LUT bake:
-// - bake_static_cover     : Exact 1-texel copy of cachedDepthTex (W x H bottom-up into padW x padH) ONLY on sceneDirty
-// - probe_cam_water       : 1-thread trilinear cell_mass density + gradient probe at camera position
-// - build_coarse          : Single-pass 16x16 Push-Down + Pull-Up pyramid inside ONE unified hiz buffer
-//                           (cover -> coarse -> super -> mega) + pure 4x4 coarse_fmin + pure 2x2 fmin2 + 2D bin_cull args
-// - bake_foam_lut         : One-time 512x512 rgba8unorm periodic tileable foam LUT (Lw=30, Lf=20, exact HNF lattice wrap)
-
 override box_x: i32 = 228;
 override box_y: i32 = 246;
 override box_z: i32 = 318;
@@ -26,11 +19,6 @@ fn bake_static_cover(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    if (lid == 0u) {
-        atomicStore(&wg_has_static, 0u);
-    }
-    workgroupBarrier();
-
     let bx = id.x;
     let by = id.y;
     let f2w = hiz_params.fmin2_w;
@@ -324,50 +312,43 @@ override depth_bucket_count: u32 = 16u;
 @group(0) @binding(22) var<storage, read_write> bs_bucket_args: array<u32>;
 @group(0) @binding(23) var<uniform> bs_cull_params: vec4<u32>;
 
-var<workgroup> wg_fb_pc: array<u32, 16>;
-var<workgroup> wg_fb_poff: array<u32, 16>;
-
-@compute @workgroup_size(16)
-fn finalize_buckets(@builtin(local_invocation_index) lid: u32) {
+fn setup_buckets() -> vec2<u32> {
     let nb = depth_bucket_count;
-    if (lid < nb) {
-        wg_fb_pc[lid] = bs_cnts_rw[nb + lid];
-        bs_cnts_rw[lid] = 0u;
-        bs_cnts_rw[nb + lid] = 0u;
+    let n = min(survive_count_rw[0], arrayLength(&surviving_out) - 1u);
+    survive_count_rw[0] = 0u;
+    var raw_total = 0u;
+    var pad_total = 0u;
+    for (var b = 0u; b < nb; b++) {
+        let pc = bs_cnts_rw[nb + b];
+        raw_total += pc;
+        pad_total += (pc + 7u) & ~7u;
     }
-    workgroupBarrier();
-    if (lid == 0u) {
-        let n = min(survive_count_rw[0], arrayLength(&surviving_out) - 1u);
-        survive_count_rw[0] = 0u;
-        var raw_total = 0u;
-        var pad_total = 0u;
-        for (var b = 0u; b < nb; b++) {
-            let pc = wg_fb_pc[b];
-            raw_total += pc;
-            pad_total += (pc + 7u) & ~7u;
-        }
-        let use_pad = pad_total <= bs_cull_params.x;
-        let collapse = select(0u, 1u, n == 0u || nb <= 1u || raw_total > bs_cull_params.x);
-        var poff = 0u;
-        for (var b = 0u; b < nb; b++) {
-            let raw_pc = wg_fb_pc[b];
-            let pc = select(raw_pc, (raw_pc + 7u) & ~7u, use_pad);
-            wg_fb_poff[b] = select(poff, 0u, collapse != 0u);
-            poff += pc;
-        }
-        surviving_out[0] = vec2<u32>(n, collapse);
-        survive_args[0] = min(n, 32768u);
-        survive_args[1] = (n + 32767u) / 32768u;
-        survive_args[2] = 1u;
-    }
-    workgroupBarrier();
-    if (lid < nb) {
-        let base = lid * 4u;
+    let use_pad = pad_total <= bs_cull_params.x;
+    let collapse = select(0u, 1u, n == 0u || nb <= 1u || raw_total > bs_cull_params.x);
+    let hdr = vec2<u32>(n, collapse);
+    var poff = 0u;
+    for (var b = 0u; b < nb; b++) {
+        let raw_pc = bs_cnts_rw[nb + b];
+        bs_cnts_rw[b] = 0u;
+        bs_cnts_rw[nb + b] = 0u;
+        let pc = select(raw_pc, (raw_pc + 7u) & ~7u, use_pad);
+        let base = b * 4u;
         bs_bucket_args[base + 0u] = 4u;
         bs_bucket_args[base + 1u] = 0u;
         bs_bucket_args[base + 2u] = 0u;
-        bs_bucket_args[base + 3u] = wg_fb_poff[lid];
+        bs_bucket_args[base + 3u] = select(poff, 0u, collapse != 0u);
+        poff += pc;
     }
+    surviving_out[0] = hdr;
+    survive_args[0] = min(n, 32768u);
+    survive_args[1] = (n + 32767u) / 32768u;
+    survive_args[2] = 1u;
+    return hdr;
+}
+
+@compute @workgroup_size(1)
+fn finalize_buckets() {
+    let _hdr = setup_buckets();
 }
 
 var<workgroup> wg_bs_chunk_cur: array<atomic<u32>, 16>;
@@ -381,40 +362,14 @@ fn bucket_sort_bins(
     let nb = depth_bucket_count;
     let cap = arrayLength(&bs_surv_out) - 1u;
     if (lid == 0u) {
-        let n = min(survive_count_rw[0], cap);
-        survive_count_rw[0] = 0u;
-        var raw_total = 0u;
-        var pad_total = 0u;
-        for (var b = 0u; b < nb; b++) {
-            let pc = bs_cnts_rw[nb + b];
-            raw_total += pc;
-            pad_total += (pc + 7u) & ~7u;
-        }
-        let use_pad = pad_total <= bs_cull_params.x;
-        let collapse = select(0u, 1u, n == 0u || nb <= 1u || raw_total > bs_cull_params.x);
-        let hdr_w = vec2<u32>(n, collapse);
-        wg_bs_hdr = hdr_w;
         var coff = 0u;
-        var poff = 0u;
         for (var b = 0u; b < nb; b++) {
-            let cc = bs_cnts_rw[b];
-            let raw_pc = bs_cnts_rw[nb + b];
-            bs_cnts_rw[b] = 0u;
-            bs_cnts_rw[nb + b] = 0u;
-            let pc = select(raw_pc, (raw_pc + 7u) & ~7u, use_pad);
             atomicStore(&wg_bs_chunk_cur[b], coff);
-            coff += cc;
-            bs_bucket_args[b * 4u + 0u] = 4u;
-            bs_bucket_args[b * 4u + 1u] = 0u;
-            bs_bucket_args[b * 4u + 2u] = 0u;
-            bs_bucket_args[b * 4u + 3u] = select(poff, 0u, collapse != 0u);
-            poff += pc;
+            coff += bs_cnts_rw[b];
         }
+        let hdr_w = setup_buckets();
+        wg_bs_hdr = hdr_w;
         bs_surv_out[0] = hdr_w;
-        surviving_out[0] = hdr_w;
-        survive_args[0] = min(n, 32768u);
-        survive_args[1] = (n + 32767u) / 32768u;
-        survive_args[2] = 1u;
     }
     let hdr = workgroupUniformLoad(&wg_bs_hdr);
     let n = hdr.x;

@@ -38,3 +38,37 @@ struct BrickVelF16 {
     map: array<u32, 35964>,
     cells: array<vec2<u32>>,
 }
+
+struct CullParams {
+    particle_count: u32,
+    vis_ctrl: u32,
+}
+
+struct SmoothParams {
+    w: u32,
+    h: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    speed_row_words: u32,
+}
+
+const FULLSCREEN_VERTS = array<vec2f, 3>(
+    vec2f(-1.0, -1.0),
+    vec2f( 3.0, -1.0),
+    vec2f(-1.0,  3.0),
+);
+
+const BASE_LIGHT_A = vec3f( 0.6202, 0.6202,  0.4802);
+const BASE_LIGHT_B = vec3f(-0.6514, 0.4209, -0.6313);
+
+fn rotLightY(v: vec3f, ca: f32, sa: f32) -> vec3f {
+    return vec3f(v.x * ca - v.z * sa, v.y, v.x * sa + v.z * ca);
+}
+
+fn fluidSplatRadius(half_size: f32, sphere_size: f32) -> f32 {
+    return select(max(0.45, half_size * 1.50), sphere_size, sphere_size > 0.0);
+}
+
+fn splatRadius(half_size: f32, sphere_size: f32, is_fluid: bool) -> f32 {
+    return select(half_size, fluidSplatRadius(half_size, sphere_size), is_fluid);
+}

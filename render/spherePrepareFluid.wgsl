@@ -3,14 +3,12 @@ enable subgroups;
 // Two-stage Fluid prepare for 32-wide subgroups: prepare_coarse drops hidden splats against the coarse Hi-Z levels,
 // prepare_fine scans the pixels of the survivors and writes the visible list. spherePrepare.wgsl is the one-pass version.
 
-struct VisibleInstance { pid: u32, packed_color_rim: u32, }
-struct CullParams { particle_count: u32, vis_ctrl: u32, }
 const RECT_PAD_PX: f32 = 0.0625;
 @group(0) @binding(0) var<storage, read> particles: array<vec2<u32>>;
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read> hiz: array<u32>;
-@group(0) @binding(4) var<storage, read_write> visible: array<VisibleInstance>;
+@group(0) @binding(4) var<storage, read_write> visible: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> cand_data: array<vec4<u32>>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
@@ -35,8 +33,7 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         let span_y = raw_span.y & 0x07FFFFFFu;
         let pid = raw_span.x + lid;
         if (lid < (span_y - raw_span.x) && pid < cull_params.particle_count) {
-            let base_r = uniforms.half_size;
-            let radius = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
+            let radius = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
             let submerge = smoothstep(0.26, 0.52, cam_water.x);
             let near_cull = mix(0.5, 2.8, submerge);
             let fx = uniforms.projection_matrix[0][0];
@@ -48,7 +45,7 @@ fn prepare_coarse(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             let edge_hi = select(0.48, 0.23, half_hiz);
             let raw = particles[pid];
             let pos_sim = unpackPos(raw);
-            let spd8 = min(raw.y >> 23u, 255u);
+            let spd8 = min(unpackSpeed9(raw), 255u);
             let vp = (uniforms.view_matrix * vec4f(pos_sim + vec3f(0.0, 0.0, uniforms.render_z_offset), 1.0)).xyz;
             let d = -vp.z;
             if (d > near_cull && d - radius <= 50000.0) {
@@ -196,92 +193,79 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     var rect = 0x00FC0FC0u;
     if (idx < n_cand) {
         let cd = cand_data[idx];
-        let base_r = uniforms.half_size;
-        let radius = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-        let fx = uniforms.projection_matrix[0][0];
-        let fy = uniforms.projection_matrix[1][1];
-        let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
-        let wf = select(f32(hiz_params.w), 0.5 / uniforms.texel_size.x, half_hiz);
-        let hf = select(f32(hiz_params.h), 0.5 / uniforms.texel_size.y, half_hiz);
-        let f2_pad = select(0.52, 0.77, half_hiz);
-        let f2_lo = select(1.5, 1.75, half_hiz);
-        let f2_hi = select(0.5, 0.25, half_hiz);
-        let near_pad = select(0.02, 0.27, half_hiz);
-        let span_pad = select(0.025, 0.275, half_hiz);
-        let rect_lo = select(-RECT_PAD_PX, 0.1875, half_hiz);
-        let rect_hi = select(1.0 + RECT_PAD_PX, 0.8125, half_hiz);
-        let gen_base = hiz_params.gen_base;
-        var do_fine = false;
-        var px0 = 0; var px1 = 0; var py0 = 0; var py1 = 0;
-        var cx = 0.0; var cy = 0.0; var rx_px = 0.0; var ry_px = 0.0; var d_m01 = 0.0; var front_key = 0u;
         is_visible = true;
         emit_pid = cd.x & 0x00FFFFFFu;
         bucket = (cd.x >> 25u) & 15u;
         if ((cd.x & 0x01000000u) != 0u) {
-            do_fine = true;
-            px0 = i32(cd.y & 0xFFFu);
-            py0 = i32((cd.y >> 12u) & 0xFFFu);
-            px1 = px0 + i32((cd.y >> 24u) & 31u);
-            py1 = py0 + i32(((cd.y >> 29u) & 7u) | ((cd.w >> 30u) << 3u));
+            let radius = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
+            let fx = uniforms.projection_matrix[0][0];
+            let fy = uniforms.projection_matrix[1][1];
+            let half_hiz = f32(hiz_params.w) * uniforms.texel_size.x < 0.75;
+            let wf = select(f32(hiz_params.w), 0.5 / uniforms.texel_size.x, half_hiz);
+            let hf = select(f32(hiz_params.h), 0.5 / uniforms.texel_size.y, half_hiz);
+            let f2_pad = select(0.52, 0.77, half_hiz);
+            let f2_lo = select(1.5, 1.75, half_hiz);
+            let f2_hi = select(0.5, 0.25, half_hiz);
+            let near_pad = select(0.02, 0.27, half_hiz);
+            let span_pad = select(0.025, 0.275, half_hiz);
+            let rect_lo = select(-RECT_PAD_PX, 0.1875, half_hiz);
+            let rect_hi = select(1.0 + RECT_PAD_PX, 0.8125, half_hiz);
+            var px0 = i32(cd.y & 0xFFFu);
+            var py0 = i32((cd.y >> 12u) & 0xFFFu);
+            var px1 = px0 + i32((cd.y >> 24u) & 31u);
+            var py1 = py0 + i32(((cd.y >> 29u) & 7u) | ((cd.w >> 30u) << 3u));
             let d = bitcast<f32>((cd.z & 0x00FFFFFFu) << 7u);
             spd8 = cd.z >> 24u;
-            cx = f32(cd.w & 0x7FFFu) * (1.0 / 1024.0) + f32(px0) - 16.0;
-            cy = f32((cd.w >> 15u) & 0x7FFFu) * (1.0 / 1024.0) + f32(py0) - 16.0;
+            let cx = f32(cd.w & 0x7FFFu) * (1.0 / 1024.0) + f32(px0) - 16.0;
+            let cy = f32((cd.w >> 15u) & 0x7FFFu) * (1.0 / 1024.0) + f32(py0) - 16.0;
             let inv_d = 1.0 / d;
-            rx_px = abs(fx) * radius * inv_d * wf * 0.5;
-            ry_px = abs(fy) * radius * inv_d * hf * 0.5;
-            d_m01 = d - 0.01;
-            front_key = depth_key(max(0.01, d_m01 - radius));
-        } else {
-            spd8 = cd.y;
-        }
-        if (do_fine) {
+            let rx_px = abs(fx) * radius * inv_d * wf * 0.5;
+            let ry_px = abs(fy) * radius * inv_d * hf * 0.5;
+            let front_key = depth_key(max(0.01, (d - 0.01) - radius));
             let inv_rx = 1.0 / max(rx_px, 1e-4);
             let inv_ry = 1.0 / max(ry_px, 1e-4);
             var fmin2_open = true;
-            {
-                let f2_off = hiz_params.off_fmin2; let f2w = hiz_params.fmin2_w;
-                let f2x0 = px0 >> 1u; let f2x1 = px1 >> 1u;
-                let f2y0 = py0 >> 1u; let f2y1 = py1 >> 1u;
-                if (f2x0 == f2x1 && f2y0 == f2y1) {
-                    fmin2_open = hiz[f2_off + u32(f2y0) * f2w + u32(f2x0)] <= front_key;
-                } else if ((f2x1 - f2x0) <= 1 && (f2y1 - f2y0) <= 1) {
-                    let br0 = f2_off + u32(f2y0) * f2w;
-                    let br1 = br0 + select(0u, f2w, f2y1 != f2y0);
-                    let m00 = hiz[br0 + u32(f2x0)] <= front_key;
-                    let m10 = (f2x1 != f2x0) && hiz[br0 + u32(f2x1)] <= front_key;
-                    let m01 = (f2y1 != f2y0) && hiz[br1 + u32(f2x0)] <= front_key;
-                    let m11 = (f2x1 != f2x0 && f2y1 != f2y0) && hiz[br1 + u32(f2x1)] <= front_key;
-                    if (!(m00 || m10 || m01 || m11)) {
-                        fmin2_open = false;
-                    } else {
-                        px0 = max(px0, select(f2x1, f2x0, m00 || m01) << 1u);
-                        px1 = min(px1, (select(f2x0, f2x1, m10 || m11) << 1u) + 1);
-                        py0 = max(py0, select(f2y1, f2y0, m00 || m10) << 1u);
-                        py1 = min(py1, (select(f2y0, f2y1, m01 || m11) << 1u) + 1);
-                    }
+            let f2_off = hiz_params.off_fmin2; let f2w = hiz_params.fmin2_w;
+            let f2x0 = px0 >> 1u; let f2x1 = px1 >> 1u;
+            let f2y0 = py0 >> 1u; let f2y1 = py1 >> 1u;
+            if (f2x0 == f2x1 && f2y0 == f2y1) {
+                fmin2_open = hiz[f2_off + u32(f2y0) * f2w + u32(f2x0)] <= front_key;
+            } else if ((f2x1 - f2x0) <= 1 && (f2y1 - f2y0) <= 1) {
+                let br0 = f2_off + u32(f2y0) * f2w;
+                let br1 = br0 + select(0u, f2w, f2y1 != f2y0);
+                let m00 = hiz[br0 + u32(f2x0)] <= front_key;
+                let m10 = (f2x1 != f2x0) && hiz[br0 + u32(f2x1)] <= front_key;
+                let m01 = (f2y1 != f2y0) && hiz[br1 + u32(f2x0)] <= front_key;
+                let m11 = (f2x1 != f2x0 && f2y1 != f2y0) && hiz[br1 + u32(f2x1)] <= front_key;
+                if (!(m00 || m10 || m01 || m11)) {
+                    fmin2_open = false;
                 } else {
-                    var bx2_0 = i32(hiz_params.w); var bx2_1 = -1; var by2_0 = i32(hiz_params.h); var by2_1 = -1;
-                    for (var fy2 = f2y0; fy2 <= f2y1; fy2++) {
-                        let dy_f2 = max(0.0, abs(f32(fy2 << 1u) + 1.0 - cy) - f2_pad) * inv_ry;
-                        let dy2 = dy_f2 * dy_f2;
-                        if (dy2 >= 1.0) { continue; }
-                        let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + 0.025;
-                        let rx2_0 = max(f2x0, i32(ceil((cx - x_span - f2_lo) * 0.5)));
-                        let rx2_1 = min(f2x1, i32(floor((cx + x_span - f2_hi) * 0.5)));
-                        let brow = f2_off + u32(fy2) * f2w;
-                        for (var fx2 = rx2_0; fx2 <= rx2_1; fx2++) {
-                            if (hiz[brow + u32(fx2)] <= front_key) {
-                                bx2_0 = min(bx2_0, fx2); bx2_1 = max(bx2_1, fx2);
-                                by2_0 = min(by2_0, fy2); by2_1 = fy2; fx2 = bx2_1;
-                            }
+                    px0 = max(px0, select(f2x1, f2x0, m00 || m01) << 1u);
+                    px1 = min(px1, (select(f2x0, f2x1, m10 || m11) << 1u) + 1);
+                    py0 = max(py0, select(f2y1, f2y0, m00 || m10) << 1u);
+                    py1 = min(py1, (select(f2y0, f2y1, m01 || m11) << 1u) + 1);
+                }
+            } else {
+                var bx2_0 = i32(hiz_params.w); var bx2_1 = -1; var by2_0 = i32(hiz_params.h); var by2_1 = -1;
+                for (var fy2 = f2y0; fy2 <= f2y1; fy2++) {
+                    let dy_f2 = max(0.0, abs(f32(fy2 << 1u) + 1.0 - cy) - f2_pad) * inv_ry;
+                    let dy2 = dy_f2 * dy_f2;
+                    if (dy2 >= 1.0) { continue; }
+                    let x_span = (1.0 - dy2 * (0.5 + dy2 * (0.125 + 0.0625 * dy2))) * rx_px + 0.025;
+                    let rx2_0 = max(f2x0, i32(ceil((cx - x_span - f2_lo) * 0.5)));
+                    let rx2_1 = min(f2x1, i32(floor((cx + x_span - f2_hi) * 0.5)));
+                    let brow = f2_off + u32(fy2) * f2w;
+                    for (var fx2 = rx2_0; fx2 <= rx2_1; fx2++) {
+                        if (hiz[brow + u32(fx2)] <= front_key) {
+                            bx2_0 = min(bx2_0, fx2); bx2_1 = max(bx2_1, fx2);
+                            by2_0 = min(by2_0, fy2); by2_1 = fy2; fx2 = bx2_1;
                         }
                     }
-                    if (bx2_1 < 0) { fmin2_open = false; }
-                    else {
-                        px0 = max(px0, bx2_0 << 1u); px1 = min(px1, (bx2_1 << 1u) + 1);
-                        py0 = max(py0, by2_0 << 1u); py1 = min(py1, (by2_1 << 1u) + 1);
-                    }
+                }
+                if (bx2_1 < 0) { fmin2_open = false; }
+                else {
+                    px0 = max(px0, bx2_0 << 1u); px1 = min(px1, (bx2_1 << 1u) + 1);
+                    py0 = max(py0, by2_0 << 1u); py1 = min(py1, (by2_1 << 1u) + 1);
                 }
             }
             if (!fmin2_open || px0 > px1 || py0 > py1) {
@@ -301,8 +285,7 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                         let dx_near = max(0.0, abs(f32(px) + 0.5 - cx) - near_pad) * inv_rx;
                         let r2_near = dx_near * dx_near + dy2;
                         if (r2_near >= 1.0) { continue; }
-                        let c = hiz[row + u32(px)];
-                        if (c > gen_base && c > front_key) { continue; }
+                        if (hiz[row + u32(px)] > front_key) { continue; }
                         ox0 = min(ox0, px); ox1 = max(ox1, px); oy0 = min(oy0, py); oy1 = py; px = ox1;
                     }
                 }
@@ -317,6 +300,8 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                     rect = ql6.x | (qh6.x << 6u) | (ql6.y << 12u) | (qh6.y << 18u);
                 }
             }
+        } else {
+            spd8 = cd.y;
         }
     }
     let m = subgroupBallot(is_visible).x;
@@ -351,6 +336,6 @@ fn prepare_fine(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         if (!same_b) {
             slot = atomicAdd(&bucket_args[bucket * 4u + 1u], 1u) + atomicLoad(&bucket_args[bucket * 4u + 3u]);
         }
-        visible[slot] = VisibleInstance(emit_pid, rect | (spd8 << 24u));
+        visible[slot] = vec2<u32>(emit_pid, rect | (spd8 << 24u));
     }
 }

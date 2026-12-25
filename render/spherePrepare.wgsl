@@ -1,16 +1,4 @@
-// Bin-driven Hi-Z visibility prepare + compaction (@workgroup_size(256), dispatchWorkgroupsIndirect):
-// - One workgroup per surviving 256-particle sub-chunk from bin_cull (surviving[0].x = chunk count, 2D grid)
-// - Read-only unified dynamic W x H hiz pyramid: mega (64px), super (16px), coarse (4px), fmin2 (2px), fine cover (1px)
-// - Zero-bypass close-up mega culling + exact near-plane frustum culling + submerged interior culling (Fluid mode)
-// - Pixel-center exact fine scan with fmin2 2x2-min open bbox + circle-span + interior px-skip emitting a per-splat rect (unorm8x4)
-// - Zero-barrier subgroupBallot compaction (subgroups) or portable workgroup atomic compaction
-
 override is_fluid: bool = false;
-
-struct CullParams {
-    particle_count: u32,
-    vis_ctrl: u32,
-}
 
 // Rect edges sit 1/8 px past open pixel centers so rasterizer vertex snapping never drops a covered pixel
 const RECT_LO_OFF: f32 = 0.375;
@@ -51,13 +39,10 @@ fn prepare(
     let n_chunks = hdr.x;
     let chunk_lin = wg.x + wg.y * 32768u;
 
-    let base_r = uniforms.half_size;
-    let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    let radius = select(base_r, fluid_r, is_fluid);
+    let radius = splatRadius(uniforms.half_size, uniforms.sphere_size, is_fluid);
     let max_d = 50000.0 + radius;
     let d_hiz_min = radius + 0.2;
     let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), is_fluid);
-    let submerge_active = is_fluid && submerge > 0.35;
     let near_cull = mix(0.5, 2.8, submerge);
     let fx = uniforms.projection_matrix[0][0];
     let fy = uniforms.projection_matrix[1][1];
@@ -114,7 +99,7 @@ fn prepare(
                 is_visible = false;
             } else if (!(abs(fx * view_pos.x) <= d + abs_fx_r && abs(fy * view_pos.y) <= d + abs_fy_r)) {
                 is_visible = false;
-            } else if (submerge_active && is_submerged_interior(pos_sim)) {
+            } else if (submerge > 0.35 && is_submerged_interior(pos_sim)) {
                 is_visible = false;
             } else if (d > d_hiz_min) {
                 let inv_d = 1.0 / d;
@@ -368,6 +353,7 @@ fn prepare(
         }
     }
 
+    var slot = 0u;
     /*COMPACT_BODY*/
     let vis_w0 = vis_base_pid >> 5u;
     if (is_visible) {
@@ -396,7 +382,11 @@ fn prepare(
     if (is_visible) {
         let w = (vis_pid >> 5u) - vis_w0;
         let b = vis_pid & 31u;
-        let slot = wg_base + wg_word_base[w] + countOneBits(atomicLoad(&wg_vis[w]) & ((1u << b) - 1u));
+        slot = wg_base + wg_word_base[w] + countOneBits(atomicLoad(&wg_vis[w]) & ((1u << b) - 1u));
+    }
+    /*END_COMPACT_BODY*/
+
+    if (is_visible) {
         if (is_fluid) {
             visible[slot] = vec2<u32>(vis_pid, rect | (min(unpackSpeed9(vis_raw), 255u) << 24u));
         } else {
@@ -404,5 +394,4 @@ fn prepare(
             rects[slot] = rect;
         }
     }
-    /*END_COMPACT_BODY*/
 }

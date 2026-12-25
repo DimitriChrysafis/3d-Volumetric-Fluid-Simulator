@@ -37,6 +37,7 @@ struct ConeCtx {
     r: f32,
 }
 
+/*BC_WG_DECLS*/
 var<workgroup> w_mode: u32;
 var<workgroup> w_keep: atomic<u32>;
 var<workgroup> w_smin_x: atomic<u32>;
@@ -45,6 +46,7 @@ var<workgroup> w_smin_y: atomic<u32>;
 var<workgroup> w_smax_y: atomic<u32>;
 var<workgroup> w_sbox: vec4<u32>;
 var<workgroup> w_slot: u32;
+/*END_BC_WG_DECLS*/
 
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
@@ -52,11 +54,6 @@ fn depth_key(dist: f32) -> u32 {
 
 fn non_finite(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u;
-}
-
-fn splat_radius() -> f32 {
-    let fluid_r = select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    return select(uniforms.half_size, fluid_r, uniforms.fluid_style != 0u);
 }
 
 fn make_cone(lo: vec3f, hi: vec3f, zmin: f32, r: f32, fx: f32, fy: f32, inv_w2: f32, inv_h2: f32) -> ConeCtx {
@@ -150,7 +147,7 @@ fn bin_cull(
     let bb = bin_bounds[e];
 
     let fluid = uniforms.fluid_style != 0u;
-    let r = splat_radius();
+    let r = splatRadius(uniforms.half_size, uniforms.sphere_size, fluid);
     let fx = uniforms.projection_matrix[0][0];
     let fy = uniforms.projection_matrix[1][1];
 
@@ -362,27 +359,28 @@ fn bin_cull(
         /*END_BC_HIZ_TEST*/
     }
 
-    /*BC_EMIT*/
     let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
-    if (keep && lid == 0u) {
-        w_slot = atomicAdd(&survive_count[0], n_sub);
+    let is_elect = /*BC_ELECT*/lid == 0u/*END_BC_ELECT*/;
+    var slot0 = 0u;
+    if (keep && is_elect) {
+        slot0 = atomicAdd(&survive_count[0], n_sub);
         if (depth_bucket_count > 1u) {
             if (count_bucket_chunks) {
                 atomicAdd(&bucket_cnts[bucket], n_sub);
             }
             atomicAdd(&bucket_cnts[depth_bucket_count + bucket], min(ab.z - ab.y, n_sub << 8u));
         }
+        /*BC_SLOT_STORE*/w_slot = slot0;/*END_BC_SLOT_STORE*/
     }
-    workgroupBarrier();
+    /*BC_SLOT_SYNC*/workgroupBarrier(); slot0 = w_slot;/*END_BC_SLOT_SYNC*/
     if (keep) {
         let b_shift = select(0u, bucket << 27u, depth_bucket_count > 1u);
         for (var j = lid; j < n_sub; j += 32u) {
-            let slot = 1u + w_slot + j;
+            let slot = 1u + slot0 + j;
             let s0 = ab.y + (j << 8u);
             if (slot < arrayLength(&surviving)) {
                 surviving[slot] = vec2<u32>(s0, min(s0 + 256u, ab.z) | b_shift);
             }
         }
     }
-    /*END_BC_EMIT*/
 }

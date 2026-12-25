@@ -1,33 +1,7 @@
-// High-performance Photorealistic Screen-Space Fluid Rendering (SSFR)
-// Pipeline:
-//   1. Minimal-MRT 5 B/px Fluid Depth+Speed pass (fluidSpeedA r8 + fluidZ depth32f; BG+Ducks pass skipped when 0 ducks)
-//      Raw linear fluid depth reconstructed directly from depth32float in ssfrSmooth.wgsl
-//   3. Single-pass tiled compute narrow-range filter in ssfrSmooth.wgsl (classify -> H2 -> V2 -> fused H1+V1)
-//   4. Physically-based water composite (optional f16 color path): above-water PBR + underwater Beer-Lambert/caustics/Snell's Window
-
-/*COMP_F16_ALIAS*/alias cf = f32; alias c3 = vec3f;/*END_COMP_F16_ALIAS*/
-
-const FULLSCREEN_VERTS = array<vec2f, 3>(
-    vec2f(-1.0, -1.0),
-    vec2f( 3.0, -1.0),
-    vec2f(-1.0,  3.0),
-);
-
-const BASE_SUN_DIR  = vec3f( 0.6202, 0.6202,  0.4802);
-const BASE_FILL_DIR = vec3f(-0.6514, 0.4209, -0.6313);
+/*COMP_F16_ALIAS*/alias cf = f32; alias c2 = vec2f; alias c3 = vec3f;/*END_COMP_F16_ALIAS*/
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
-
 @group(0) @binding(13) var<storage, read> splat_particles: array<vec2<u32>>;
-
-fn load_view_position(pid: u32) -> vec3f {
-    let world = unpackPos(splat_particles[pid]) + vec3f(0.0, 0.0, uniforms.render_z_offset);
-    return (uniforms.view_matrix * vec4f(world, 1.0)).xyz;
-}
-
-fn fluid_splat_radius() -> f32 {
-    return select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-}
 
 fn linearize_depth(hw_depth: f32) -> f32 {
     if (hw_depth <= 1e-6) {
@@ -36,14 +10,10 @@ fn linearize_depth(hw_depth: f32) -> f32 {
     return uniforms.projection_matrix[3][2] / (hw_depth + uniforms.projection_matrix[2][2]);
 }
 
-// =========================================================================
-// 1. FLUID SURFACE DEPTH + SPEED SPLAT (5 B/px: r8unorm speed + depth32float)
-// =========================================================================
-
 struct DepthVsOut {
     @builtin(position) position: vec4f,
-    @location(0) uv: /*DEPTH_UV_T*/vec2f/*END_DEPTH_UV_T*/,
-    @location(1) @interpolate(flat) speed_norm: /*DEPTH_SPD_T*/f32/*END_DEPTH_SPD_T*/,
+    @location(0) uv: c2,
+    @location(1) @interpolate(flat) speed_norm: cf,
 }
 
 // packed_rect_spd packs 4x6-bit open-tile quad rect (x0, x1, y0, y1) in bits 0..23 and 8-bit speed_norm in bits 24..31
@@ -53,31 +23,32 @@ fn vs_depth(
     @location(0) pid: u32,
     @location(1) packed_rect_spd: u32,
 ) -> DepthVsOut {
-    let view_position = load_view_position(pid);
+    let world = unpackPos(splat_particles[pid]) + vec3f(0.0, 0.0, uniforms.render_z_offset);
+    let view_position = (uniforms.view_matrix * vec4f(world, 1.0)).xyz;
     if (!(view_position.z < -0.5)) {
-        return DepthVsOut(vec4f(2.0, 2.0, 2.0, 1.0), /*DEPTH_UV_T*/vec2f/*END_DEPTH_UV_T*/(2.0, 2.0), /*DEPTH_SPD_T*/f32/*END_DEPTH_SPD_T*/(0.0));
+        return DepthVsOut(vec4f(2.0, 2.0, 2.0, 1.0), c2(2.0, 2.0), cf(0.0));
     }
     let bx = select(packed_rect_spd & 63u, (packed_rect_spd >> 6u) & 63u, (vertex_index & 2u) == 0u);
     let by = select((packed_rect_spd >> 12u) & 63u, (packed_rect_spd >> 18u) & 63u, (vertex_index & 1u) != 0u);
     let c = vec2f(f32(bx), f32(by)) * (2.0 / 63.0) - 1.0;
     let speed_norm = f32(packed_rect_spd >> 24u) * (1.0 / 255.0);
-    let r = fluid_splat_radius();
+    let r = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
     let p = uniforms.projection_matrix;
     let vx = view_position.x + c.x * r;
     let vy = view_position.y + c.y * r;
     let vz = view_position.z;
     let z_front = min(vz + r, -0.501);
     let out_pos = vec4f(p[0][0] * vx, p[1][1] * vy, (p[2][2] * z_front + p[3][2]) * (vz / z_front), -vz);
-    return DepthVsOut(out_pos, /*DEPTH_UV_T*/vec2f/*END_DEPTH_UV_T*/(c), /*DEPTH_SPD_T*/f32/*END_DEPTH_SPD_T*/(speed_norm));
+    return DepthVsOut(out_pos, c2(c), cf(speed_norm));
 }
 
 @fragment
 fn fs_depth(input: DepthVsOut) -> @location(0) vec4f {
-    /*DEPTH_FS_BODY*/let r2 = dot(input.uv, input.uv);
-    if (!(r2 <= 1.0)) {
+    let r2 = dot(input.uv, input.uv);
+    if (!(r2 <= cf(1.0))) {
         discard;
     }
-    return vec4f(input.speed_norm, 0.0, 0.0, 1.0);/*END_DEPTH_FS_BODY*/
+    return vec4f(f32(input.speed_norm), 0.0, 0.0, 1.0);
 }
 
 @vertex
@@ -101,16 +72,8 @@ struct CompositeVsOut {
 fn composite_vertex(p: vec2f, uv: vec2f) -> CompositeVsOut {
     let ca = uniforms.fluid_params.z;
     let sa = uniforms.fluid_params.w;
-    let sun_dir = vec3f(
-        BASE_SUN_DIR.x * ca - BASE_SUN_DIR.z * sa,
-        BASE_SUN_DIR.y,
-        BASE_SUN_DIR.x * sa + BASE_SUN_DIR.z * ca,
-    );
-    let fill_dir = vec3f(
-        BASE_FILL_DIR.x * ca - BASE_FILL_DIR.z * sa,
-        BASE_FILL_DIR.y,
-        BASE_FILL_DIR.x * sa + BASE_FILL_DIR.z * ca,
-    );
+    let sun_dir = rotLightY(BASE_LIGHT_A, ca, sa);
+    let fill_dir = rotLightY(BASE_LIGHT_B, ca, sa);
     let ray_view_raw = vec3f(
         p.x * uniforms.inv_projection_matrix[0][0],
         p.y * uniforms.inv_projection_matrix[1][1],
@@ -126,14 +89,6 @@ fn vs_composite(@builtin(vertex_index) vid: u32) -> CompositeVsOut {
     let p = FULLSCREEN_VERTS[vid];
     let uv = vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return composite_vertex(p, uv);
-}
-
-struct SmoothParams {
-    w: u32,
-    h: u32,
-    tiles_x: u32,
-    tiles_y: u32,
-    speed_row_words: u32,
 }
 
 @group(0) @binding(1) var comp_depth_tex: texture_2d<f32>;
@@ -309,8 +264,7 @@ fn highlight_rolloff(c: c3) -> c3 {
 }
 
 fn edge_tap(q: vec2i, hw_occ: f32) -> f32 {
-    if (load_fluid_depth(q) <= 9e4) { return 1.0; }
-    return select(0.0, 1.0, textureLoad(comp_bg_depth_tex, q, 0) > hw_occ);
+    return edge_tap_known(load_fluid_depth(q), q, hw_occ);
 }
 
 fn edge_tap_known(d_nb: f32, q: vec2i, hw_occ: f32) -> f32 {
@@ -459,7 +413,7 @@ fn composite(input: CompositeVsOut, d0: f32, cw: vec4f) -> vec4f {
     let dims = vec2i(i32(smooth_params.w), i32(smooth_params.h));
     let max_pix = dims - vec2i(1);
     let texel = uniforms.texel_size;
-    let r_world = fluid_splat_radius();
+    let r_world = fluidSplatRadius(uniforms.half_size, uniforms.sphere_size);
 
     // --- 1. Zero-division algebraic silhouette-safe view-space normal ---
     let sx = 2.0 * texel.x * inv_p00;

@@ -1,8 +1,4 @@
-struct CullParams {
-    particle_count: u32,
-    vis_ctrl: u32,
-}
-
+/*F16_ALIAS*/alias sf = f32; alias s2 = vec2f; alias s3 = vec3f; alias s4 = vec4f;/*END_F16_ALIAS*/
 
 @group(0) @binding(0) var<storage, read> particles: array<vec2<u32>>;
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
@@ -48,9 +44,7 @@ fn mark_particle(pid: u32) {
     let c_off = hiz_params.off_coarse;
 
     let is_fluid = uniforms.fluid_style != 0u;
-    let base_r = uniforms.half_size;
-    let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    let radius = select(base_r, fluid_r, is_fluid);
+    let radius = splatRadius(uniforms.half_size, uniforms.sphere_size, is_fluid);
     let p_sim = unpackPos(particles[pid]);
     let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
@@ -255,8 +249,7 @@ fn mark_bins(
             if (wi < num_words) { w = vis_bits[wi]; }
             if (w != 0u) {
                 atomicStore(&wg_any, 1u);
-                let base_r = uniforms.half_size;
-                let rad = select(base_r, select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0), uniforms.fluid_style != 0u);
+                let rad = splatRadius(uniforms.half_size, uniforms.sphere_size, uniforms.fluid_style != 0u);
                 if (rad < 0.52) { w |= 0x55555555u; } else if (rad < 0.65) { w |= 0x11111111u; }
             }
             wg_w[lid] = w;
@@ -291,8 +284,8 @@ fn mark_bins(
 
 struct VertexOutput {
     @builtin(position) position: vec4f,
-    @location(0) uv: /*F16_UV_T*/vec2f/*END_F16_UV_T*/,
-    @location(1) @interpolate(flat) color_rim: /*F16_COLOR_T*/vec4f/*END_F16_COLOR_T*/,
+    @location(0) uv: s2,
+    @location(1) @interpolate(flat) color_rim: s4,
 }
 
 const QUAD_CORNERS = array<vec2f, 4>(
@@ -367,33 +360,31 @@ fn vs(
     let speed = f32(unpackSpeed9(raw)) * (1.0 / 89.25);
     let color_rim = unpack4x8unorm(pack4x8unorm(vec4f(value_to_color(clamp((speed - 0.45) * 0.32786885, 0.0, 1.0)), speed * 0.35)));
     return VertexOutput(
-        out_position, /*F16_UV_OUT*/c/*END_F16_UV_OUT*/,
-        /*F16_COLOR_OUT*/vec4f(color_rim.rgb * uniforms.fluid_params.x, color_rim.a * uniforms.fluid_params.y * rim_fade)/*END_F16_COLOR_OUT*/,
+        out_position, s2(c),
+        s4(s3(color_rim.rgb * uniforms.fluid_params.x), sf(color_rim.a * uniforms.fluid_params.y * rim_fade)),
     );
 }
 
 @fragment
 fn fs(input: VertexOutput) -> @location(0) vec4f {
-    /*F16_FS_SHADE*/
     let normalxy = input.uv;
     let r2 = dot(normalxy, normalxy);
-    if (!(r2 <= 1.0)) {
+    if (!(r2 <= sf(1.0))) {
         discard;
     }
-    let normalz = sqrt(1.0 - r2);
+    let normalz = sqrt(sf(1.0) - r2);
 
-    let ca = uniforms.fluid_params.z;
-    let sa = uniforms.fluid_params.w;
+    let ca = sf(uniforms.fluid_params.z);
+    let sa = sf(uniforms.fluid_params.w);
     let cm = ca - sa;
     let cp = ca + sa;
-    let total_lighting = 0.4
-        + max(0.0, normalxy.x * (L1_S * cm) + normalxy.y * L1_S + normalz * (L1_S * cp))
-        + max(0.0, normalxy.x * (L2_X * cm) + normalxy.y * L2_Y + normalz * (L2_X * cp))
-        + max(0.0, normalxy.y * L3_Y + normalz * L3_Z);
+    let total_lighting = sf(0.4)
+        + max(sf(0.0), normalxy.x * (sf(L1_S) * cm) + normalxy.y * sf(L1_S) + normalz * (sf(L1_S) * cp))
+        + max(sf(0.0), normalxy.x * (sf(L2_X) * cm) + normalxy.y * sf(L2_Y) + normalz * (sf(L2_X) * cp))
+        + max(sf(0.0), normalxy.y * sf(L3_Y) + normalz * sf(L3_Z));
 
-    let rim_base = 1.0 - normalz;
+    let rim_base = sf(1.0) - normalz;
     let rim_lighting = rim_base * rim_base * input.color_rim.a;
 
-    return vec4f(input.color_rim.rgb * total_lighting + vec3f(rim_lighting), 1.0);
-    /*END_F16_FS_SHADE*/
+    return vec4f(vec3f(input.color_rim.rgb * total_lighting + s3(rim_lighting)), 1.0);
 }

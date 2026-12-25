@@ -1,11 +1,5 @@
 import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225d';
 
-// High-performance Dual-Mode Renderer (Particles Mode + Photorealistic SSFR Fluid Mode):
-// 1. Dynamic W x H pixel-center exact 6-level Hi-Z pyramid buffer (padW x padH: cover -> coarse -> super -> mega + coarse_fmin + fmin2)
-//    seeded from static cachedDepthTex, push-down/pull-up build, exact row-slab B6 bin cull -> indirect sub-chunk prepare
-//    with fmin2 fast reject and per-splat open-pixel quad rects, live cell_mass submergence probe
-// 2. Cached raymarched static scene pre-pass (runs ONLY when camera, slope, or wood planks change!)
-// 3. Particles Mode: Single TBDR-friendly render pass with optional shader-f16 flat varyings (32B vs 52B)
 // brick_mass cells are scaled by fp * particleMass in p2g_1, so rest-density water is REST_DENSITY * fp per cell
 // at every particle count (mirrors mls-mpm.js restDensity)
 const REST_DENSITY = 4.0;
@@ -26,7 +20,6 @@ export class FluidRenderer {
         this.cullParamsData = new Uint32Array(4);
         this.hiZParamsData = new Uint32Array(16);
         this.hiZGenView = this.hiZParamsData.subarray(13, 14);
-        this.smoothParamsData = new Uint32Array(8);
         this.smoothTilesX = 0;
         this.smoothTilesY = 0;
         this.hiZPadW = 0;
@@ -43,14 +36,12 @@ export class FluidRenderer {
         this.prevDuckBuffer = null;
         this.cullValid = false;
         this.renderMode = 'particles';
-        this.wantMode = 'particles';
         this.fluidInitialized = false;
         this.fluidTargetsAllocated = false;
         this.fastSmooth = false;
         this.visIdx = 0;
         this.visMarkIdx = 0;
         this.visValid = false;
-        this.visCarryActive = false;
         this.visBitsBufs = null;
     }
 
@@ -75,9 +66,9 @@ export class FluidRenderer {
         return this.device.createTexture({ label, size: [width, height, 1], format, usage });
     }
 
-    _bindGroup(layout, bindings) {
+    _bindGroup(target, bindings) {
         return this.device.createBindGroup({
-            layout,
+            layout: target.getBindGroupLayout ? target.getBindGroupLayout(0) : target,
             entries: Object.entries(bindings).map(([binding, resource]) => ({
                 binding: Number(binding),
                 resource: resource instanceof GPUBuffer ? { buffer: resource } : resource,
@@ -105,7 +96,6 @@ export class FluidRenderer {
         const createModule = (label, ...code) => device.createShaderModule({ label, code: [...code, shared].join('\n') });
         const splatFns = [posFns, submerge];
 
-        // --- Dynamic W x H Hi-Z pyramid uniform params + bin cull + submergence probe buffers ---
         const { STORAGE, UNIFORM, INDIRECT, COPY_SRC, COPY_DST } = GPUBufferUsage;
         this.hiZParamsBuffer = this._buffer('hi-z params uniform buffer', 64, UNIFORM | COPY_DST);
         this.depthBuckets = this.device.features.has('indirect-first-instance') ? 16 : 1;
@@ -113,50 +103,15 @@ export class FluidRenderer {
         this.bucketCountsBuffer = this._buffer('depth-bucket counts buffer', 8 * this.depthBuckets, STORAGE | COPY_DST);
         this.bucketArgsBuffer = this._buffer('depth-bucket drawIndirect buffer', 16 * this.depthBuckets, STORAGE | INDIRECT | COPY_SRC);
         this.survCountBuffer = this._buffer('surviving sub-chunk counter', 4, STORAGE | COPY_DST);
-        this.survArgsBuffer = this._buffer('prepare 2D dispatch args', 16, STORAGE | INDIRECT | COPY_DST);
+        this.survArgsBuffer = this._buffer('prepare 2D dispatch args', 16, STORAGE | INDIRECT);
         this.candCountBuffer = this._buffer('coarse survivor counter', 4, STORAGE | COPY_DST);
-        this.candArgsBuffer = this._buffer('coarse survivor 2D dispatch args + fallback args', 32, STORAGE | INDIRECT | COPY_SRC);
+        this.candArgsBuffer = this._buffer('coarse survivor 2D dispatch args + fallback args', 32, STORAGE | INDIRECT);
         this.camWaterBuffer = this._buffer('camera water submergence probe buffer', 16, STORAGE | UNIFORM);
         this.cullParamsBuffer = this._buffer('cull params buffer', 16, UNIFORM | COPY_DST);
         this.smoothTileIndirectBuf = this._buffer('ssfr smooth tile indirect buffer', 16, STORAGE | INDIRECT | COPY_DST);
-        this.smoothCompArgsBuf = this._buffer('ssfr composite draw indirect args', 48, STORAGE | INDIRECT | COPY_DST);
+        this.smoothCompArgsBuf = this._buffer('ssfr composite draw indirect args', 48, STORAGE | INDIRECT);
         this.smoothParamsBuf = this._buffer('ssfr smooth params uniform buffer', 32, UNIFORM | COPY_DST);
 
-        // --- Shared Scene / Particles Render Layouts ---
-        const sceneLayout = this.device.createBindGroupLayout({
-            entries: [
-                { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-                { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-            ],
-        });
-        this.blitLayout = this.device.createBindGroupLayout({
-            entries: [
-                { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-                { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
-            ],
-        });
-        this.duckLayout = this.device.createBindGroupLayout({
-            entries: [
-                { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-                { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-                { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
-            ],
-        });
-        this.duckRestoreLayout = this.device.createBindGroupLayout({
-            entries: [
-                { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
-                { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-                { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
-                { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-            ],
-        });
-        this.sphereLayout = this.device.createBindGroupLayout({
-            entries: [
-                { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-            ],
-        });
-
-        // --- Photorealistic SSFR Fluid Mode Layouts ---
         this.linearSampler = this.device.createSampler({
             magFilter: 'linear',
             minFilter: 'linear',
@@ -176,12 +131,6 @@ export class FluidRenderer {
             addressModeV: 'repeat',
         });
 
-        this.ssfrSplatLayout = this.device.createBindGroupLayout({
-            entries: [
-                { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-                { binding: 13, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-            ],
-        });
         this.ssfrCompositeLayout = this.device.createBindGroupLayout({
             entries: [
                 { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
@@ -201,7 +150,6 @@ export class FluidRenderer {
         });
 
         const pipelineLayout = (layout) => device.createPipelineLayout({ bindGroupLayouts: [layout] });
-        const ssfrSplatPipelineLayout = pipelineLayout(this.ssfrSplatLayout);
         const ssfrCompositePipelineLayout = pipelineLayout(this.ssfrCompositeLayout);
 
         const boxConstants = {
@@ -255,7 +203,7 @@ export class FluidRenderer {
         const compute = (label, module, entryPoint, constants, layout = 'auto') => window.loader.track('shaders', device.createComputePipelineAsync({
             label, layout, compute: { module, entryPoint, constants },
         }));
-        const draw = (label, layout, module, vs, fs, { format = presentationFormat, depthCompare, topology = 'triangle-list', cullMode, buffers } = {}) => window.loader.track('shaders', device.createRenderPipelineAsync({
+        const draw = (label, module, vs, fs, { layout = 'auto', format = presentationFormat, depthCompare, topology = 'triangle-list', cullMode, buffers } = {}) => window.loader.track('shaders', device.createRenderPipelineAsync({
             label,
             layout,
             vertex: { module, entryPoint: vs, buffers },
@@ -289,11 +237,11 @@ export class FluidRenderer {
             const mod = createModule(label, code);
             return Promise.all(['classify_tiles', 'smooth_h2', 'smooth_v2', 'finalize_smooth_args', 'smooth_hv1_fused'].map((entry) => compute(`${label} ${entry}`, mod, entry)));
         };
-        const sgLid = (code) => code.replace(
-            `    @builtin(local_invocation_index) lid: u32,\n) {`,
-            `    @builtin(subgroup_id) sg_id: u32,\n    @builtin(subgroup_invocation_id) sg_lid: u32,\n    @builtin(subgroup_size) sg_size: u32,\n) {\n    let lid = sg_id * sg_size + sg_lid;`,
-        );
-        const sgSmoothCode = (ssfrSmooth) => 'enable subgroups;\nrequires subgroup_id;\n' + sgLid(sgLid(ssfrSmooth))
+        const sgSmoothCode = (ssfrSmooth) => 'enable subgroups;\nrequires subgroup_id;\n' + ssfrSmooth
+            .replaceAll(
+                `    @builtin(local_invocation_index) lid: u32,\n) {`,
+                `    @builtin(subgroup_id) sg_id: u32,\n    @builtin(subgroup_invocation_id) sg_lid: u32,\n    @builtin(subgroup_size) sg_size: u32,\n) {\n    let lid = sg_id * sg_size + sg_lid;`,
+            )
             .replace(blockRe('CLASSIFY_MAX_BODY'), `let hw_sg = subgroupMax(max_hw);
     if (subgroupElect() && hw_sg > 0.0) {
         let hw_u = bitcast<u32>(hw_sg);
@@ -348,15 +296,7 @@ export class FluidRenderer {
         }
     }
     let base = subgroupBroadcastFirst(sg_base);
-    if (is_visible) {
-        let slot = base + sg_rank;
-        if (is_fluid) {
-            visible[slot] = vec2<u32>(vis_pid, rect | (min(unpackSpeed9(vis_raw), 255u) << 24u));
-        } else {
-            visible[slot] = vis_raw;
-            rects[slot] = rect;
-        }
-    }` : `
+    slot = base + sg_rank;` : `
     let flag = select(0u, 1u, is_visible);
     let sg_rank = subgroupExclusiveAdd(flag);
     let sg_cnt = subgroupAdd(flag);
@@ -379,15 +319,7 @@ export class FluidRenderer {
         atomicOr(&vis_bits[v_word], v_bit);
     }
     let base = subgroupBroadcastFirst(sg_base);
-    if (is_visible) {
-        let slot = base + sg_rank;
-        if (is_fluid) {
-            visible[slot] = vec2<u32>(vis_pid, rect | (min(unpackSpeed9(vis_raw), 255u) << 24u));
-        } else {
-            visible[slot] = vis_raw;
-            rects[slot] = rect;
-        }
-    }`;
+    slot = base + sg_rank;`;
         const sgPrepareCode = () => 'enable subgroups;\n' + spherePrepare
             .replace(blockRe('WG_DECLS'), '')
             .replace(blockRe('PREP_BUILTIN'), sg32 ? '@builtin(subgroup_invocation_id) sg_lid: u32,' : '')
@@ -406,55 +338,25 @@ export class FluidRenderer {
             ]);
         };
 
-        const spherePipelineLayout = pipelineLayout(this.sphereLayout);
-        const compileSphere = (code) => (label) => draw(label, spherePipelineLayout, createModule(label, code, ...splatFns), 'vs', 'fs', {
+        const compileSphere = (code) => (label) => draw(label, createModule(label, code, ...splatFns), 'vs', 'fs', {
             depthCompare: 'greater', topology: 'triangle-strip', buffers: [rawStream, rectStream],
         });
         const f16SphereCode = () => 'enable f16;\n' + sphere
-            .replace(blockRe('F16_UV_T'), 'vec2h')
-            .replace(blockRe('F16_UV_OUT'), 'vec2h(c)')
-            .replace(blockRe('F16_COLOR_T'), 'vec4h')
-            .replace(blockRe('F16_COLOR_OUT'), 'vec4h(vec3h(color_rim.rgb * uniforms.fluid_params.x), f16(color_rim.a * uniforms.fluid_params.y * rim_fade))')
-            .replace(blockRe('F16_FS_SHADE'), `let normalxy = input.uv;
-    let r2 = dot(normalxy, normalxy);
-    if (!(r2 <= 1.0h)) {
-        discard;
-    }
-    let normalz = sqrt(1.0h - r2);
-
-    let ca = f16(uniforms.fluid_params.z);
-    let sa = f16(uniforms.fluid_params.w);
-    let cm = ca - sa;
-    let cp = ca + sa;
-    let total_lighting = 0.4h
-        + max(0.0h, normalxy.x * (f16(L1_S) * cm) + normalxy.y * f16(L1_S) + normalz * (f16(L1_S) * cp))
-        + max(0.0h, normalxy.x * (f16(L2_X) * cm) + normalxy.y * f16(L2_Y) + normalz * (f16(L2_X) * cp))
-        + max(0.0h, normalxy.y * f16(L3_Y) + normalz * f16(L3_Z));
-
-    let rim_base = 1.0h - normalz;
-    let rim_lighting = rim_base * rim_base * input.color_rim.a;
-
-    return vec4f(vec3f(input.color_rim.rgb * total_lighting + vec3h(rim_lighting)), 1.0);`);
+            .replace(blockRe('F16_ALIAS'), 'alias sf = f16; alias s2 = vec2h; alias s3 = vec3h; alias s4 = vec4h;');
 
         const compileSsfr = (code) => (label) => {
             const mod = createModule(label, code, ...splatFns);
             return Promise.all([
-                draw(`${label} fluid depth + speed`, ssfrSplatPipelineLayout, mod, 'vs_depth', 'fs_depth', {
+                draw(`${label} fluid depth + speed`, mod, 'vs_depth', 'fs_depth', {
                     format: 'r8unorm', depthCompare: 'greater', topology: 'triangle-strip', buffers: [visibleStream],
                 }),
-                draw(`${label} water composite`, ssfrCompositePipelineLayout, mod, 'vs_composite', 'fs_composite'),
-                draw(`${label} water composite above tile`, ssfrCompositePipelineLayout, mod, 'vs_composite_tile', 'fs_composite_above_tile', { topology: 'triangle-strip' }),
-                draw('ssfr bg copy pipeline', ssfrCompositePipelineLayout, mod, 'vs_fullscreen', 'fs_bg_copy'),
+                draw(`${label} water composite`, mod, 'vs_composite', 'fs_composite', { layout: ssfrCompositePipelineLayout }),
+                draw(`${label} water composite above tile`, mod, 'vs_composite_tile', 'fs_composite_above_tile', { layout: ssfrCompositePipelineLayout, topology: 'triangle-strip' }),
+                draw('ssfr bg copy pipeline', mod, 'vs_fullscreen', 'fs_bg_copy', { layout: ssfrCompositePipelineLayout }),
             ]);
         };
         const f16SsfrCode = (ssfr) => 'enable f16;\n' + ssfr
-            .replace(blockRe('COMP_F16_ALIAS'), 'alias cf = f16;\nalias c3 = vec3h;')
-            .replace(blockRe('DEPTH_UV_T'), 'vec2h')
-            .replace(blockRe('DEPTH_SPD_T'), 'f16')
-            .replace(
-                blockRe('DEPTH_FS_BODY'),
-                'let r2 = dot(input.uv, input.uv);\n    if (!(r2 <= 1.0h)) {\n        discard;\n    }\n    return vec4f(f32(input.speed_norm), 0.0, 0.0, 1.0);',
-            );
+            .replace(blockRe('COMP_F16_ALIAS'), 'alias cf = f16; alias c2 = vec2h; alias c3 = vec3h;');
 
         const sgHiZCode = () => 'enable subgroups;\nrequires subgroup_id;\n' + hiZBuild
             .replace(
@@ -479,6 +381,7 @@ export class FluidRenderer {
     }`);
 
         const sgBinCullCode = () => 'enable subgroups;\n' + binCull
+            .replace(blockRe('BC_WG_DECLS'), '')
             .replace(blockRe('BC_LID'), '@builtin(subgroup_invocation_id) lid: u32,')
             .replace(blockRe('BC_HIZ_TEST'), `var alive = true;
         if (sw >= 3u || sh >= 3u) {
@@ -573,29 +476,9 @@ export class FluidRenderer {
         } else {
             keep = hit0;
         }`)
-            .replace(blockRe('BC_EMIT'), `let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
-    let is_elect = subgroupElect();
-    var base_slot = 0u;
-    if (keep && is_elect) {
-        base_slot = atomicAdd(&survive_count[0], n_sub);
-        if (depth_bucket_count > 1u) {
-            if (count_bucket_chunks) {
-                atomicAdd(&bucket_cnts[bucket], n_sub);
-            }
-            atomicAdd(&bucket_cnts[depth_bucket_count + bucket], min(ab.z - ab.y, n_sub << 8u));
-        }
-    }
-    let slot0 = subgroupBroadcastFirst(base_slot);
-    if (keep) {
-        let b_shift = select(0u, bucket << 27u, depth_bucket_count > 1u);
-        for (var j = lid; j < n_sub; j += 32u) {
-            let slot = 1u + slot0 + j;
-            let s0 = ab.y + (j << 8u);
-            if (slot < arrayLength(&surviving)) {
-                surviving[slot] = vec2<u32>(s0, min(s0 + 256u, ab.z) | b_shift);
-            }
-        }
-    }`);
+            .replace(blockRe('BC_ELECT'), 'subgroupElect()')
+            .replace(blockRe('BC_SLOT_STORE'), '')
+            .replace(blockRe('BC_SLOT_SYNC'), 'slot0 = subgroupBroadcastFirst(slot0);');
         const compileBinCull = (code) => (label) => {
             const mod = createModule(label, code);
             return Promise.all((sg32 ? [0, 1] : [0]).map((count_bucket_chunks) => compute(
@@ -607,41 +490,30 @@ export class FluidRenderer {
             .replace(blockRe('BS_BUILTIN'), '@builtin(subgroup_invocation_id) sg_lid: u32,')
             .replace(blockRe('BS_SCATTER_BODY'), `for (var base = 0u; base < n; base += 256u) {
             let i = base + lid;
-            let valid = i < n;
+            var rem = i < n;
             var s = vec2<u32>(0u);
             var b = 0xFFFFFFFFu;
-            if (valid) {
+            if (rem) {
                 s = surviving_out[1u + i];
                 b = s.y >> 27u;
             }
-            let b0 = subgroupMin(b);
-            let m0 = valid && (b == b0);
-            let mask0 = subgroupBallot(m0).x;
-            let cnt0 = countOneBits(mask0);
-            let rank0 = countOneBits(mask0 & ((1u << sg_lid) - 1u));
-            var base0_raw = 0u;
-            if (subgroupElect() && cnt0 > 0u) {
-                base0_raw = atomicAdd(&wg_bs_chunk_cur[b0], cnt0);
+            for (var k = 0u; k < 2u; k++) {
+                let bk = subgroupMin(select(0xFFFFFFFFu, b, rem));
+                let mk = rem && (b == bk);
+                let mask = subgroupBallot(mk).x;
+                let cnt = countOneBits(mask);
+                let rank = countOneBits(mask & ((1u << sg_lid) - 1u));
+                var base_raw = 0u;
+                if (subgroupElect() && cnt > 0u) {
+                    base_raw = atomicAdd(&wg_bs_chunk_cur[bk], cnt);
+                }
+                let dst = subgroupBroadcastFirst(base_raw) + rank;
+                if (mk && dst < cap) {
+                    bs_surv_out[1u + dst] = s;
+                }
+                rem = rem && !mk;
             }
-            let dst0 = subgroupBroadcastFirst(base0_raw) + rank0;
-            if (m0 && dst0 < cap) {
-                bs_surv_out[1u + dst0] = s;
-            }
-            let rem1 = valid && !m0;
-            let b1 = subgroupMin(select(0xFFFFFFFFu, b, rem1));
-            let m1 = rem1 && (b == b1);
-            let mask1 = subgroupBallot(m1).x;
-            let cnt1 = countOneBits(mask1);
-            let rank1 = countOneBits(mask1 & ((1u << sg_lid) - 1u));
-            var base1_raw = 0u;
-            if (subgroupElect() && cnt1 > 0u) {
-                base1_raw = atomicAdd(&wg_bs_chunk_cur[b1], cnt1);
-            }
-            let dst1 = subgroupBroadcastFirst(base1_raw) + rank1;
-            if (m1 && dst1 < cap) {
-                bs_surv_out[1u + dst1] = s;
-            }
-            if (rem1 && !m1) {
+            if (rem) {
                 let dst = atomicAdd(&wg_bs_chunk_cur[b], 1u);
                 if (dst < cap) {
                     bs_surv_out[1u + dst] = s;
@@ -698,32 +570,11 @@ export class FluidRenderer {
             compute('bake static cover pipeline', hiZBuildModule, 'bake_static_cover'),
             compute('finalize cand args pipeline', hiZBuildModule, 'finalize_cand_args'),
             compute('bake foam LUT pipeline', hiZBuildModule, 'bake_foam_lut'),
-            draw('cached deck + wood planks pipeline', pipelineLayout(sceneLayout), sceneModule, 'vs_scene', 'fs_opaque', { depthCompare: 'always' }),
-            draw('static scene color+depth blit pipeline', pipelineLayout(this.blitLayout), sceneModule, 'vs', 'fs_blit', { depthCompare: 'always' }),
-            draw('local-space rubber ducks pipeline', pipelineLayout(this.duckLayout), duckModule, 'vs', 'fs', { depthCompare: 'greater', cullMode: 'front' }),
-            draw('dirty duck restore pipeline', pipelineLayout(this.duckRestoreLayout), duckModule, 'vs_restore', 'fs_restore', { depthCompare: 'always', cullMode: 'front' }),
+            draw('cached deck + wood planks pipeline', sceneModule, 'vs_scene', 'fs_opaque', { depthCompare: 'always' }),
+            draw('static scene color+depth blit pipeline', sceneModule, 'vs', 'fs_blit', { depthCompare: 'always' }),
+            draw('local-space rubber ducks pipeline', duckModule, 'vs', 'fs', { depthCompare: 'greater', cullMode: 'front' }),
+            draw('dirty duck restore pipeline', duckModule, 'vs_restore', 'fs_restore', { depthCompare: 'always', cullMode: 'front' }),
         ]);
-
-        // Bake 512x512 tileable foam noise LUT into staging texture, copy to pure TEXTURE_BINDING for lossless compression
-        this._bakeFoamLut = () => {
-            this.foamNoiseTex = this._texture('ssfr tileable foam LUT', 512, 512, 'rgba8unorm', GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
-            this.foamNoiseView = this.foamNoiseTex.createView();
-            const tempLutTex = this._texture('ssfr tileable foam LUT staging', 512, 512, 'rgba8unorm', GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
-            const lutBG = this._bindGroup(this.bakeFoamLutPipeline.getBindGroupLayout(0), { 6: tempLutTex.createView() });
-            const enc = this.device.createCommandEncoder();
-            const pass = enc.beginComputePass();
-            pass.setPipeline(this.bakeFoamLutPipeline);
-            pass.setBindGroup(0, lutBG);
-            pass.dispatchWorkgroups(32, 32, 1);
-            pass.end();
-            enc.copyTextureToTexture(
-                { texture: tempLutTex },
-                { texture: this.foamNoiseTex },
-                [512, 512, 1],
-            );
-            this.device.queue.submit([enc.finish()]);
-            tempLutTex.destroy();
-        };
 
         this._loadFluid = async () => {
             const pause = () => this.wantMode === 'fluid'
@@ -766,24 +617,37 @@ export class FluidRenderer {
             [this.smoothClassifyPipeline, this.smoothH2Pipeline, this.smoothV2Pipeline, this.smoothFinalizePipeline, this.smoothHV1Pipeline] = smoothP;
             [this.prepareCoarseFluidPipeline, this.prepareFineFluidPipeline] = prepP;
             [this.fluidDepthPipeline, this.fluidCompositePipeline, this.compositeAboveTilePipeline, this.bgCopyPipeline] = ssfrP;
-            this._bakeFoamLut();
-            this.smoothFinalizeBG = this._bindGroup(this.smoothFinalizePipeline.getBindGroupLayout(0), {
+            // Bake 512x512 tileable foam noise LUT into staging texture, copy to pure TEXTURE_BINDING for lossless compression
+            this.foamNoiseTex = this._texture('ssfr tileable foam LUT', 512, 512, 'rgba8unorm', GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
+            this.foamNoiseView = this.foamNoiseTex.createView();
+            const tempLutTex = this._texture('ssfr tileable foam LUT staging', 512, 512, 'rgba8unorm', GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+            const lutBG = this._bindGroup(this.bakeFoamLutPipeline, { 6: tempLutTex.createView() });
+            const enc = this.device.createCommandEncoder();
+            const pass = enc.beginComputePass();
+            pass.setPipeline(this.bakeFoamLutPipeline);
+            pass.setBindGroup(0, lutBG);
+            pass.dispatchWorkgroups(32, 32, 1);
+            pass.end();
+            enc.copyTextureToTexture({ texture: tempLutTex }, { texture: this.foamNoiseTex }, [512, 512, 1]);
+            this.device.queue.submit([enc.finish()]);
+            tempLutTex.destroy();
+            this.smoothFinalizeBG = this._bindGroup(this.smoothFinalizePipeline, {
                 7: this.smoothTileIndirectBuf, 15: this.camWaterBuffer, 16: this.smoothCompArgsBuf,
             });
             this.fluidInitialized = true;
             this._rebuildCullBindGroups();
+            this._rebuildParticleRenderBindGroups();
             if (this.hiZPyramidBuffer) this._rebuildHiZBindGroups();
         };
 
         this._rebuildCullBindGroups();
 
-        this.sceneBindGroup = this._bindGroup(sceneLayout, {
+        this.sceneBindGroup = this._bindGroup(this.scenePipeline, {
             0: this.renderUniformBuffer, 1: this.blockBuffer,
         });
-        this.sphereBindGroup = this._bindGroup(this.sphereLayout, {
+        this.sphereBindGroup = this._bindGroup(this.spherePipeline, {
             1: this.renderUniformBuffer,
         });
-        this._rebuildParticleRenderBindGroups();
 
         // Hoisted reusable pass descriptors (zero per-frame JS allocations)
         this._cachePassDesc = {
@@ -861,21 +725,21 @@ export class FluidRenderer {
     }
 
     _rebuildCullBindGroups() {
-        this.probeCamWaterBindGroup = this._bindGroup(this.probeCamWaterPipeline.getBindGroupLayout(0), {
+        this.probeCamWaterBindGroup = this._bindGroup(this.probeCamWaterPipeline, {
             0: this.renderUniformBuffer, 10: this.cellMassBuffer, 11: this.camWaterBuffer,
         });
-        this.finalizeBucketsBindGroup = this._bindGroup(this.finalizeBucketsPipeline.getBindGroupLayout(0), {
+        this.finalizeBucketsBindGroup = this._bindGroup(this.finalizeBucketsPipeline, {
             12: this.survCountBuffer, 13: this.survivingBuffer, 14: this.survArgsBuffer,
             20: this.bucketCountsBuffer, 22: this.bucketArgsBuffer, 23: this.cullParamsBuffer,
         });
         if (this.prepareCoarseFluidPipeline && this.survSortedBuffer) {
-            this.finalizeCandBindGroup = this._bindGroup(this.finalizeCandPipeline.getBindGroupLayout(0), {
+            this.finalizeCandBindGroup = this._bindGroup(this.finalizeCandPipeline, {
                 12: this.candCountBuffer, 13: this.rectBuffer, 14: this.candArgsBuffer,
                 21: this.survSortedBuffer,
             });
         }
         if (this.bucketSortPipeline && this.survSortedBuffer) {
-            this.bucketSortBindGroup = this._bindGroup(this.bucketSortPipeline.getBindGroupLayout(0), {
+            this.bucketSortBindGroup = this._bindGroup(this.bucketSortPipeline, {
                 12: this.survCountBuffer, 13: this.survivingBuffer, 14: this.survArgsBuffer,
                 20: this.bucketCountsBuffer, 21: this.survSortedBuffer, 22: this.bucketArgsBuffer,
                 23: this.cullParamsBuffer,
@@ -885,14 +749,14 @@ export class FluidRenderer {
 
     _rebuildDuckBindGroup() {
         if (!this.cachedDepthView) return;
-        this.duckBindGroup = this._bindGroup(this.duckLayout, {
+        this.duckBindGroup = this._bindGroup(this.duckPipeline, {
             0: this.renderUniformBuffer, 1: this.duckBuffer, 2: this.cachedDepthView,
         });
     }
 
     _rebuildDuckRestoreBindGroup() {
         if (!this.cachedDepthView || !this.cachedColorView || !this.prevDuckBuffer) return;
-        this.duckRestoreBindGroup = this._bindGroup(this.duckRestoreLayout, {
+        this.duckRestoreBindGroup = this._bindGroup(this.duckRestorePipeline, {
             0: this.renderUniformBuffer, 1: this.prevDuckBuffer, 2: this.cachedDepthView,
             3: this.cachedColorView,
         });
@@ -905,7 +769,8 @@ export class FluidRenderer {
     }
 
     _rebuildParticleRenderBindGroups() {
-        this.ssfrSplatBindGroups = [0, 1].map((idx) => this._bindGroup(this.ssfrSplatLayout, {
+        if (!this.fluidDepthPipeline) return;
+        this.ssfrSplatBindGroups = [0, 1].map((idx) => this._bindGroup(this.fluidDepthPipeline, {
             0: this.renderUniformBuffer, 13: this.posBufs[idx],
         }));
     }
@@ -961,13 +826,7 @@ export class FluidRenderer {
 
         this.smoothTilesX = tilesX;
         this.smoothTilesY = tilesY;
-        const sp = this.smoothParamsData;
-        sp[0] = w;
-        sp[1] = h;
-        sp[2] = tilesX;
-        sp[3] = tilesY;
-        sp[4] = speedRowWords;
-        this.device.queue.writeBuffer(this.smoothParamsBuf, 0, sp);
+        this.device.queue.writeBuffer(this.smoothParamsBuf, 0, new Uint32Array([w, h, tilesX, tilesY, speedRowWords, 0, 0, 0]));
 
         const renderUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
         const storageUsage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
@@ -991,22 +850,22 @@ export class FluidRenderer {
         this.fluidSpeedAView = this.fluidSpeedA.createView();
 
         const bgDepthViews = [this.cachedDepthView, this.bgDepthZView];
-        this.smoothClassifyBG = bgDepthViews.map((bgDepthView) => this._bindGroup(this.smoothClassifyPipeline.getBindGroupLayout(0), {
+        this.smoothClassifyBG = bgDepthViews.map((bgDepthView) => this._bindGroup(this.smoothClassifyPipeline, {
             0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 5: this.smoothTileMaskBuf,
             6: this.smoothActiveTilesBuf, 7: this.smoothTileIndirectBuf, 13: this.fluidZView,
             14: bgDepthView, 17: this.nearestSampler,
         }));
-        this.smoothH2BG = bgDepthViews.map((bgDepthView) => this._bindGroup(this.smoothH2Pipeline.getBindGroupLayout(0), {
+        this.smoothH2BG = bgDepthViews.map((bgDepthView) => this._bindGroup(this.smoothH2Pipeline, {
             0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 3: this.fluidSpeedAView,
             4: this.fluidDepthBView, 9: this.smoothActiveTilesBuf, 11: this.fluidSpeedBufB,
             12: this.smoothTileIndirectBuf, 13: this.fluidZView, 14: bgDepthView,
         }));
-        this.smoothV2BG = this._bindGroup(this.smoothV2Pipeline.getBindGroupLayout(0), {
+        this.smoothV2BG = this._bindGroup(this.smoothV2Pipeline, {
             0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 2: this.fluidDepthBView,
             4: this.fluidDepthAView, 8: this.smoothTileMaskBuf, 9: this.smoothActiveTilesBuf,
             10: this.fluidSpeedBufB, 11: this.fluidSpeedBufA, 12: this.smoothTileIndirectBuf,
         });
-        this.smoothHV1BG = this._bindGroup(this.smoothHV1Pipeline.getBindGroupLayout(0), {
+        this.smoothHV1BG = this._bindGroup(this.smoothHV1Pipeline, {
             0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 2: this.fluidDepthAView,
             4: this.fluidDepthBView, 8: this.smoothTileMaskBuf, 9: this.smoothActiveTilesBuf,
             12: this.smoothTileIndirectBuf,
@@ -1041,13 +900,13 @@ export class FluidRenderer {
     }
 
     _rebuildHiZBindGroups() {
-        this.markBinsBindGroups = [0, 1].map((idx) => [0, 1, 2].map((vi) => this._bindGroup(this.markBinsPipeline.getBindGroupLayout(0), {
+        this.markBinsBindGroups = [0, 1].map((idx) => [0, 1, 2].map((vi) => this._bindGroup(this.markBinsPipeline, {
             0: this.posBufs[idx], 1: this.renderUniformBuffer, 2: this.cullParamsBuffer,
             3: this.hiZPyramidBuffer, 7: this.camWaterBuffer,
             8: this.cellMassBuffer, 9: this.hiZParamsBuffer, 10: this.visBitsBufs[vi],
             11: this.staticCoverBuffer,
         })));
-        this.buildCoarseBindGroup = this._bindGroup(this.buildCoarsePipeline.getBindGroupLayout(0), {
+        this.buildCoarseBindGroup = this._bindGroup(this.buildCoarsePipeline, {
             2: this.staticCoverBuffer, 3: this.hiZPyramidBuffer, 7: this.hiZParamsBuffer,
         });
         this.binCullBindGroup = this._bindGroup(this.binCullBindGroupLayout, {
@@ -1064,13 +923,13 @@ export class FluidRenderer {
             10: this.cellMassBuffer, 11: this.visBitsBufs[vi], 12: this.bucketArgsBuffer,
         })));
         if (this.prepareCoarseFluidPipeline) {
-            this.prepareCoarseFluidBGs = [0, 1].map((idx) => this._bindGroup(this.prepareCoarseFluidPipeline.getBindGroupLayout(0), {
+            this.prepareCoarseFluidBGs = [0, 1].map((idx) => this._bindGroup(this.prepareCoarseFluidPipeline, {
                 0: this.posBufs[idx], 1: this.renderUniformBuffer, 2: this.cullParamsBuffer,
                 3: this.hiZPyramidBuffer, 6: this.survSortedBuffer, 7: this.rectBuffer,
                 8: this.hiZParamsBuffer, 9: this.camWaterBuffer, 10: this.cellMassBuffer,
                 12: this.candCountBuffer,
             }));
-            this.prepareFineFluidBGs = [0, 1].map((idx) => [0, 1].map((vi) => this._bindGroup(this.prepareFineFluidPipeline.getBindGroupLayout(0), {
+            this.prepareFineFluidBGs = [0, 1].map((idx) => [0, 1].map((vi) => this._bindGroup(this.prepareFineFluidPipeline, {
                 1: this.renderUniformBuffer,
                 3: this.hiZPyramidBuffer, 4: this.posBufs[idx ^ 1], 7: this.rectBuffer,
                 8: this.hiZParamsBuffer, 11: this.visBitsBufs[vi], 12: this.candCountBuffer,
@@ -1112,30 +971,17 @@ export class FluidRenderer {
             throw new Error(`Hi-Z pyramid (${totalBytes} B for ${w}x${h}) exceeds device storage buffer limit (${limit} B).`);
         }
 
-        const p = this.hiZParamsData;
-        p[0] = hw;
-        p[1] = hh;
-        p[2] = padW;
-        p[3] = padH;
-        p[4] = coarseW;
-        p[5] = coarseH;
-        p[6] = superW;
-        p[7] = superH;
-        p[8] = megaW;
-        p[9] = megaH;
-        p[10] = offCoarse;
-        p[11] = offSuper;
-        p[12] = offMega;
-        p[13] = (this.hiZGen << 24) >>> 0;
-        p[14] = offFmin2;
-        p[15] = fmin2W;
-        this.device.queue.writeBuffer(this.hiZParamsBuffer, 0, p);
+        this.hiZParamsData.set([
+            hw, hh, padW, padH, coarseW, coarseH, superW, superH,
+            megaW, megaH, offCoarse, offSuper, offMega, (this.hiZGen << 24) >>> 0, offFmin2, fmin2W,
+        ]);
+        this.device.queue.writeBuffer(this.hiZParamsBuffer, 0, this.hiZParamsData);
 
         if (padW !== this.hiZPadW || padH !== this.hiZPadH || !this.hiZPyramidBuffer) {
             this.hiZPyramidBuffer?.destroy();
             this.staticCoverBuffer?.destroy();
             this.hiZPyramidBuffer = this._buffer('unified hi-z pyramid buffer', totalBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-            this.staticCoverBuffer = this._buffer('static scene fmin2 cover buffer', staticBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+            this.staticCoverBuffer = this._buffer('static scene fmin2 cover buffer', staticBytes, GPUBufferUsage.STORAGE);
             this.hiZPadW = padW;
             this.hiZPadH = padH;
             this.hiZMegaW = megaW;
@@ -1183,10 +1029,10 @@ export class FluidRenderer {
         this.cachedColorView = this.cachedColorTex.createView();
         this.cachedDepthView = this.cachedDepthTex.createView();
 
-        this.blitBindGroup = this._bindGroup(this.blitLayout, {
+        this.blitBindGroup = this._bindGroup(this.blitPipeline, {
             0: this.cachedColorView, 1: this.cachedDepthView,
         });
-        this.bakeStaticCoverBindGroup = this._bindGroup(this.bakeStaticCoverPipeline.getBindGroupLayout(0), {
+        this.bakeStaticCoverBindGroup = this._bindGroup(this.bakeStaticCoverPipeline, {
             0: this.renderUniformBuffer, 1: this.cachedDepthView, 2: this.staticCoverBuffer,
             7: this.hiZParamsBuffer,
         });
@@ -1227,6 +1073,11 @@ export class FluidRenderer {
         }
     }
 
+    _useTwoStageFluid() {
+        return this.renderMode === 'fluid' && !!this.prepareCoarseFluidPipeline && !!this.binCullSortPipeline
+            && !!this.bucketSortPipeline && !!this.survSortedBuffer && this.texW <= 4096 && this.texH <= 4096;
+    }
+
     // Hoisted into the simulator's single pre-pass blit batch!
     prepareCull(commandEncoder, numParticles, willSort = false, cameraChanged = false) {
         const d = this.cullParamsData;
@@ -1238,10 +1089,10 @@ export class FluidRenderer {
             this.device.queue.writeBuffer(this.cullParamsBuffer, 0, d);
         }
         if (numParticles > 0) {
-            this.visCarryActive = !!(willSort && !markAll);
-            this.visMarkIdx = this.visCarryActive ? 2 : this.visIdx;
+            const carryVis = !!(willSort && !markAll);
+            this.visMarkIdx = carryVis ? 2 : this.visIdx;
             commandEncoder.clearBuffer(this.visBitsBufs[this.visIdx ^ 1]);
-            if (this.visCarryActive) {
+            if (carryVis) {
                 commandEncoder.clearBuffer(this.visBitsBufs[2]);
             }
             this.hiZGen++;
@@ -1252,10 +1103,10 @@ export class FluidRenderer {
             }
             this.hiZParamsData[13] = (this.hiZGen << 24) >>> 0;
             this.device.queue.writeBuffer(this.hiZParamsBuffer, 52, this.hiZGenView);
-            if (this.renderMode === 'fluid' && this.prepareCoarseFluidPipeline && this.texW <= 4096 && this.texH <= 4096) {
+            if (this._useTwoStageFluid()) {
                 commandEncoder.clearBuffer(this.candCountBuffer, 0, 4);
             }
-            return { carryVis: this.visCarryActive, visInIdx: this.visIdx };
+            return { carryVis, visInIdx: this.visIdx };
         }
         return null;
     }
@@ -1279,7 +1130,7 @@ export class FluidRenderer {
         computePass.setPipeline(this.buildCoarsePipeline);
         computePass.setBindGroup(0, this.buildCoarseBindGroup);
         computePass.dispatchWorkgroups(this.hiZMegaW, this.hiZMegaH, 1);
-        const useTwoStageFluid = this.renderMode === 'fluid' && !!this.prepareCoarseFluidPipeline && this.binCullSortPipeline && this.bucketSortPipeline && this.survSortedBuffer && this.texW <= 4096 && this.texH <= 4096;
+        const useTwoStageFluid = this._useTwoStageFluid();
         if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_bin');
         computePass.setPipeline(useTwoStageFluid ? this.binCullSortPipeline : this.binCullPipeline);
         computePass.setBindGroup(0, this.binCullBindGroup);
