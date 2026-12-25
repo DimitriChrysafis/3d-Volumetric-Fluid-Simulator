@@ -214,7 +214,7 @@
         }
         #loader.over { background: none; }
         #loader.gone { opacity: 0; visibility: hidden; transition: opacity 250ms 150ms, visibility 0s 400ms; }
-        #loader div { position: relative; width: 64px; height: 92px; animation: appear 150ms 100ms both; }
+        #loader div { position: relative; width: 64px; height: 92px; animation: appear 150ms both; }
         #loader.over div { animation-delay: 400ms; }
         #loader.gone div { animation: none; }
         #loader span { position: absolute; inset: 0; overflow: hidden; background: #f8fafc; clip-path: path('M32 2C32 2 61 41 61 61A29 29 0 0 1 3 61C3 41 32 2 32 2Z'); }
@@ -222,6 +222,9 @@
         #loader i { position: absolute; inset: -5px -64px 0 0; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='110'%3E%3Cpath d='M0 5Q16 0 32 5T64 5V110H0Z' fill='%232fa1d6'/%3E%3C/svg%3E") repeat-x; animation: drift 1.6s linear infinite; }
         #loader.gone i { animation-play-state: paused; }
         #loader svg { position: absolute; inset: 0; fill: none; stroke: #333; stroke-width: 1.5; }
+        #loader p { position: absolute; top: 100%; left: 50%; margin: 14px 0 0; transform: translateX(-50%); color: #333; font: 13px/1.5 'Lucida Grande', sans-serif; text-align: center; white-space: nowrap; }
+        #loader small { display: block; min-height: 1.5em; font-size: 11px; }
+        #loader.over p { padding: 5px 10px; background: #1a1a1a; color: #eee; }
         @keyframes appear { from { opacity: 0; } }
         @keyframes drift { to { transform: translateX(-64px); } }
         @media (prefers-reduced-motion: reduce) { #loader i { animation: none; } }
@@ -279,10 +282,11 @@
     <div id="status"><span id="fps-badge"></span><span id="particle-counter"></span></div>
     <a id="back-link" href="https://dimitrichrysafis.github.io/">Back</a>
     <canvas id="fluidCanvas" tabindex="0"></canvas>
-    <div id="loader" role="status" aria-label="Loading">
+    <div id="loader" role="status">
         <div>
             <span><b><i></i></b></span>
             <svg viewBox="0 0 64 92"><path d="M32 2C32 2 61 41 61 61A29 29 0 0 1 3 61C3 41 32 2 32 2Z"/></svg>
+            <p>Loading<small aria-hidden="true"></small></p>
         </div>
     </div>
     <script type="module">
@@ -292,34 +296,78 @@
         if (!hud) document.body.classList.add('bare');
         if (name) document.title = name === 'waves' ? 'Wave Tank' : 'Dam Break';
         const loader = window.loader = (() => {
-            const box = document.getElementById('loader'), water = box.querySelector('b');
-            const jobs = { files: [0, 0, 0.4], shaders: [0, 0, 0.5] };
-            let level = 0;
+            const box = document.getElementById('loader'), water = box.querySelector('b'), text = box.querySelector('small');
+            const need = new Map(), have = new Map();
+            let level = 0, jobs, first, seen, end, timer;
             const fill = v => {
                 if (v <= level) return;
                 level = v;
                 water.style.transform = `translateY(${100 - 100 * v}%)`;
             };
+            const size = () => {
+                let got = 0, all = 0;
+                for (const [name, n] of need) { got += Math.min(n, have.get(name) ?? 0); all += n; }
+                return { got, all };
+            };
+            const share = kind => {
+                const { got, all } = size();
+                return kind === 'files' && all ? got / all : jobs[kind].all && jobs[kind].done / jobs[kind].all;
+            };
+            const count = () => {
+                const now = performance.now(), left = [], { got, all } = size();
+                if (got < all && !(seen && now - first > 500)) return;
+                if (got < all) left.push((all - got) * (now - first) / seen);
+                for (const kind of all ? ['shaders'] : ['files', 'shaders']) {
+                    const { done, all, from } = jobs[kind];
+                    if (done > 1) left.push((all - done) * (now - from) / (done - 1));
+                }
+                if (!left.length) return;
+                const next = now + Math.max(...left);
+                end = end ? end + (next - end) * 0.5 : next;
+                const s = Math.max(1, Math.ceil((end - now) / 1000));
+                text.textContent = s > 90 ? `About ${Math.round(s / 60)} minutes left` : `About ${s} second${s > 1 ? 's' : ''} left`;
+            };
+            const begin = () => {
+                jobs = { files: { done: 0, all: 0 }, shaders: { done: 0, all: 0 } };
+                need.clear();
+                first = seen = end = 0;
+                text.textContent = '';
+                timer = setInterval(count, 250);
+            };
+            const update = () => fill(box.className ? share('files') : 0.4 * share('files') + 0.5 * share('shaders'));
+            begin();
             return {
                 fill,
                 track(kind, promise) {
                     const job = jobs[kind];
-                    const done = () => {
-                        job[0]++;
-                        if (!box.className) fill(Object.values(jobs).reduce((sum, [n, all, part]) => sum + (all && n / all * part), 0));
-                    };
-                    job[1]++;
+                    const done = () => { job.done++; job.from ??= performance.now(); update(); };
+                    job.all++;
                     promise.then(done, done);
                     return promise;
+                },
+                need(name, all) { need.set(name, all); },
+                got(name, n) {
+                    if (first) seen += Math.max(0, n - (have.get(name) ?? 0));
+                    first ||= performance.now();
+                    have.set(name, n);
+                    if (!box.classList.contains('gone')) update();
+                },
+                read(name, response) {
+                    let n = 0;
+                    return new Response(response.body.pipeThrough(new TransformStream({
+                        transform(data, out) { n += data.length; loader.got(name, n); out.enqueue(data); },
+                    })), { headers: response.headers });
                 },
                 show() {
                     if (!box.classList.contains('gone')) return;
                     level = -1;
                     fill(0);
                     box.className = 'over';
+                    begin();
                 },
                 hide() {
                     if (box.classList.contains('gone')) return;
+                    clearInterval(timer);
                     fill(1);
                     box.classList.add('gone');
                 },
@@ -388,16 +436,16 @@
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
                     const rawAdapterP = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).catch(() => null);
                     const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
+                    const needT0 = !(Number(params.get('t')) > 0);
                     const loadMeta = base => {
                         const list = n => fetch(base + n, { cache: 'no-cache' });
-                        return list('frames.json').then(r => r.ok ? r : list('wave.json')).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                        return list('frames.json').then(r => r.ok ? r : list('wave.json')).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
                     };
                     const loadChunk0 = base => {
                         const stop = new AbortController();
                         boot.chunk0Stop = stop;
                         return fetch(base + 'first.wave', { signal: stop.signal, cache: 'no-cache' }).then(r => r.ok ? r.arrayBuffer() : null, () => null).then(b => { if (!boot.dead) worker.postMessage({ chunk: -1, data: b }, b ? [b] : []); });
                     };
-                    const needT0 = !(Number(params.get('t')) > 0);
                     boot.adapterP = rawAdapterP.then(a => {
                         if (boot.dead) return a;
                         if (name === 'dambreak' && !askSize && !isPhone) {
@@ -424,8 +472,10 @@
                         boot.metaP = chosenP.then(loadMeta);
                         boot.chunk0P = needT0 ? chosenP.then(loadChunk0) : null;
                     }
-                    boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return r.blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
-                    boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
+                    loader.need('sky', 624500);
+                    loader.need('shapes', 541057);
+                    boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return loader.read('sky', r).blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
+                    boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
                     import('./wave/main.js?v=20261225c').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });

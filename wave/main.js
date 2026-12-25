@@ -66,7 +66,8 @@ let onMeta,failMeta,onShapes,failShapes;
 let shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
 shapesMsg.catch(()=>{});
 const onMsg=data=>{
-  if(data.meta) {const r=onMeta;onMeta=failMeta=null;r?.(data.meta);}
+  if(data.part!==undefined) loader.got(data.part,data.got);
+  else if(data.meta) {const r=onMeta;onMeta=failMeta=null;r?.(data.meta);}
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
   else if('shapesError' in data) {const r=failShapes;onShapes=failShapes=null;r?.(Error(data.shapesError));}
   else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; if(failMeta) {const r=failMeta;onMeta=failMeta=null;r(Error(data.error||'Decode failed'));} else fail(Error(data.error||'Decode failed'));}
@@ -240,7 +241,9 @@ function loading(v) {
   busy=v;
   if(!v) return;
   loader.show();
-  loader.fill(warming?(warming.k-warming.from)/(warming.to+1-warming.from):.5);
+  const from=warming?warming.k:frame(t),to=Math.min(warming?warming.to+1:from+1,meta.frames-1),group=meta.group||30;
+  for(let i=Math.floor(from/group);i*group<=to;i++) loader.need(i,meta.chunks[i]);
+  if(warming) loader.fill((warming.k-warming.from)/(warming.to+1-warming.from));
 }
 function tick(now) {
   raf=0;

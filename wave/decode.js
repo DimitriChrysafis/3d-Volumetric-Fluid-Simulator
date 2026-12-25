@@ -91,9 +91,13 @@ function chunk(i) {
     const name=i<0?'first':String(i).padStart(3,'0'),stop=new AbortController();
     const data=fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'}).then(r=>{
       if(!r.ok) throw Error('Could not load wave chunk '+name);
-      return r.arrayBuffer();
-    });
-    const e={data,stop,done:false};
+      return new Response(r.body.pipeThrough(new TransformStream({transform(b,out) {
+        e.got+=b.length;
+        postMessage({part:i,got:e.got});
+        out.enqueue(b);
+      }}))).arrayBuffer();
+    }).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
+    const e={data,stop,done:false,got:0};
     data.then(()=>{e.done=true;},()=>{if(chunks.get(i)===e) chunks.delete(i);});
     chunks.set(i,e);
   }
