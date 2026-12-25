@@ -4,7 +4,7 @@
 
 Run `npm run serve` and open [the live river](http://localhost:8000/). The WebGPU river starts in Particles mode against a white studio background. Move the wooden planks, drop ducks into the current, or press **F** to render water.
 
-The **Pre-simulated demos** button at the top of the page opens two larger simulations. They were computed offline by the same MLS-MPM method and are ray traced live in the browser, so you can orbit, fly, scrub and slow them down.
+The **Live / Calculated** switch at the top of the page opens two larger simulations. They were computed offline by the same MLS-MPM method and are ray traced live in the browser, so you can orbit, fly, scrub and slow them down.
 
 - [Dam Break](http://localhost:8000/?scene=dambreak): a dragon, a bunny and a bowling ball drop into a dry tank, then three dams sink one after another. 60 seconds, in 10, 40 or 82 million particles.
 - [Wave Tank](http://localhost:8000/?scene=waves): a moving wall sends breaking waves up a ramp. 56 seconds, 70 million particles.

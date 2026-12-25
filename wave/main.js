@@ -1,6 +1,6 @@
-import { Camera } from '../camera.js?v=20261225a';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225a';
-import { renderer } from './gpu.js?v=20261225a';
+import { Camera } from '../camera.js?v=20261225b';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225b';
+import { renderer } from './gpu.js?v=20261225b';
 
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
@@ -14,7 +14,7 @@ let sceneId=boot?.activeId??(query.get('scene')==='waves'?'waves':'dambreak'+({1
 const coarse=()=>matchMedia('(pointer:coarse)').matches;
 const isSmall=a=>!a?.limits||a.limits.maxBufferSize<536870912||a.limits.maxStorageBufferBindingSize<268435456;
 let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
-const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225a',import.meta.url),{type:'module'});
+const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225b',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};

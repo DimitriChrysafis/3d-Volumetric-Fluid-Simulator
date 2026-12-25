@@ -10,7 +10,7 @@ The simulations run offline. The browser ray traces the result live. From the re
 npm run serve
 ```
 
-Open `http://localhost:8000/?scene=dambreak` or `http://localhost:8000/?scene=waves`, or use the **Pre-simulated demos** button at the top of the page, which starts with the 40M dam break. The camera and controls are the river's: **P** pauses, **V** switches between orbit and fly, **R** restarts. Pause and hold still, and the picture keeps refining for about a second.
+Open `http://localhost:8000/?scene=dambreak` or `http://localhost:8000/?scene=waves`, or use the **Live / Calculated** switch at the top of the page, which starts with the 40M dam break. The camera and controls are the river's: **P** pauses, **V** switches between orbit and fly, **R** restarts. Pause and hold still, and the picture keeps refining for about a second.
 
 Needs WebGPU. Phones start with the 10M dam break at a lower resolution.
 

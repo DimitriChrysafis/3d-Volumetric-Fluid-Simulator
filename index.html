@@ -108,7 +108,7 @@
             display: none;
         }
         #profile-hud {
-            top: calc(10px + env(safe-area-inset-top, 0px));
+            top: calc(62px + env(safe-area-inset-top, 0px));
             left: calc(10px + env(safe-area-inset-left, 0px));
             display: none;
             color: #fcd34d;
@@ -168,61 +168,60 @@
             left: 50%;
             transform: translateX(-50%);
             display: flex;
-            background: #111;
-            color: #8d8a80;
-            font: 11px/16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-            text-transform: uppercase;
+            background: #1a1a1a;
+            color: #888;
+            font: 11px/16px 'Lucida Grande', sans-serif;
             white-space: nowrap;
             z-index: 110;
         }
+        #bar button { display: flex; align-items: center; gap: 8px; margin: 0; padding: 5px 10px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+        #bar i { width: 26px; height: 12px; background: #303030; }
+        #bar i::before { content: ''; display: block; width: 12px; height: 12px; background: #2fa1d6; transition: transform 120ms; }
+        #bar [aria-checked=true] i::before { transform: translateX(14px); }
+        #bar [aria-checked=false] span:first-child, #bar [aria-checked=true] span:last-child { color: #eee; }
         #bar a, #bar summary { display: block; padding: 5px 10px; color: inherit; text-decoration: none; cursor: pointer; list-style: none; }
-        #bar summary { color: #e8e4d8; }
+        #bar summary { color: #eee; border-left: 1px solid #303030; }
         #bar summary::-webkit-details-marker { display: none; }
         #bar summary::after { content: ' \25BE'; }
-        #bar :is(a, summary):hover { color: #fff; }
-        #bar a[aria-current] { background: #e8e4d8; color: #111; }
-        #bar :focus-visible { outline: 1px solid #e8e4d8; outline-offset: 2px; }
+        #bar a:hover { background: #111; color: #eee; }
+        #bar a[aria-current] { color: #2fa1d6; }
+        #bar :focus-visible { outline: 1px solid #2fa1d6; }
         #bar details { position: relative; }
-        #bar details div { position: absolute; top: 26px; right: 0; min-width: 100%; background: #111; }
+        #bar details div { position: absolute; top: 26px; right: 0; min-width: 100%; background: #1a1a1a; }
         #bar details a { display: flex; }
         #bar b { margin-left: auto; padding-left: 14px; font-weight: 400; }
         #status {
             position: fixed;
-            top: calc(42px + env(safe-area-inset-top, 0px));
-            left: 50%;
-            transform: translateX(-50%);
-            color: #475569;
-            font: 10px/14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-            text-transform: uppercase;
-            white-space: nowrap;
+            top: calc(10px + env(safe-area-inset-top, 0px));
+            left: calc(12px + env(safe-area-inset-left, 0px));
+            color: #333;
+            font: 11px/15px 'Lucida Grande', sans-serif;
+            font-variant-numeric: tabular-nums;
+            white-space: pre;
             pointer-events: none;
             z-index: 100;
         }
-        body.demo #status { color: #fff; text-shadow: 0 0 3px #000; }
-        #fps-badge:not(:empty) + #particle-counter:not(:empty)::before { content: ' / '; }
+        #status span { display: block; }
+        body.demo #status { color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7); }
         .dg.ac { z-index: 100 !important; }
-        body.demo .dg.ac { right: auto !important; top: env(safe-area-inset-top, 0px); left: env(safe-area-inset-left, 0px); }
+        body.demo .dg.ac { right: auto !important; top: calc(48px + env(safe-area-inset-top, 0px)); left: env(safe-area-inset-left, 0px); }
         body.demo .dg.main.a { float: left; margin: 0 0 0 15px; }
         @media (max-width: 860px) {
             .dg.ac { top: calc(64px + env(safe-area-inset-top, 0px)) !important; }
         }
         @media (max-width: 860px), (max-height: 500px) {
             body.demo #bar { top: calc(10px + env(safe-area-inset-top, 0px)); }
-            body.demo #status { top: calc(40px + env(safe-area-inset-top, 0px)); }
-            body.demo .dg.ac { top: calc(58px + env(safe-area-inset-top, 0px)) !important; }
+            body.demo .dg.ac { top: calc(48px + env(safe-area-inset-top, 0px)) !important; }
             body.demo .dg.main {
-                max-height: calc(100dvh - 74px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+                max-height: calc(100dvh - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
                 overflow-y: auto;
                 touch-action: pan-y;
             }
         }
-        @media (max-height: 500px) {
-            body.demo .dg.ac { top: calc(40px + env(safe-area-inset-top, 0px)) !important; }
-            body.demo .dg.main { max-height: calc(100dvh - 56px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
-        }
-        @media (max-width: 420px) {
-            body.demo #bar { font-size: 10px; }
-            body.demo #bar a, body.demo #bar summary { padding: 5px 7px; }
+        @media (max-width: 600px) {
+            #status { top: calc(46px + env(safe-area-inset-top, 0px)); }
+            body.demo .dg.ac { top: calc(84px + env(safe-area-inset-top, 0px)) !important; }
+            body.demo .dg.main { max-height: calc(100dvh - 100px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
         }
         body.bare :is(.hud-pill, #bar, #status, #back-link, #crosshair) { display: none !important; }
     </style>
@@ -244,8 +243,7 @@
     <div id="fly-hint" class="hud-pill"></div>
     <div id="crosshair"></div>
     <nav id="bar">
-        <a href="./" data-scene="river">Live</a>
-        <a href="./?scene=dambreak#menu" id="demos">Pre-simulated demos</a>
+        <button type="button" role="switch" aria-checked="false" aria-label="Calculated demos"><span>Live</span><i></i><span>Calculated</span></button>
         <details hidden>
             <summary></summary>
             <div>
@@ -289,13 +287,15 @@
         let activeId = setCurrent(size);
         document.body.classList.toggle('demo', !!name);
         if (name) {
-            const demosLink = document.getElementById('demos');
-            demosLink.setAttribute('aria-current', 'true');
             menu.hidden = false;
             menu.open = location.hash === '#menu';
             history.replaceState(null, '', location.pathname + location.search);
-            demosLink.addEventListener('click', e => { e.preventDefault(); menu.open = !menu.open; });
         }
+        const mode = document.querySelector('#bar button');
+        const setMode = v => mode.setAttribute('aria-checked', v);
+        setMode(!!name);
+        mode.addEventListener('click', () => { setMode(!name); location.href = name ? './' : './?scene=dambreak#menu'; });
+        addEventListener('pageshow', e => { if (e.persisted) setMode(!!name); });
         document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
         document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
         const preload = list => list.forEach(href => document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href })));
@@ -318,8 +318,8 @@
                 let boot;
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261225a', './wave/gpu.js?v=20261225a', './wave/shaders.js?v=20261225a', './camera.js?v=20261225a', './common.js?v=20261225a']);
-                    const worker = new Worker('./wave/decode.js?v=20261225a', { type: 'module' });
+                    preload(['./wave/main.js?v=20261225b', './wave/gpu.js?v=20261225b', './wave/shaders.js?v=20261225b', './camera.js?v=20261225b', './common.js?v=20261225b']);
+                    const worker = new Worker('./wave/decode.js?v=20261225b', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, size, activeId };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
@@ -365,7 +365,7 @@
                     boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) p?.catch(() => {});
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261225a').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
+                    import('./wave/main.js?v=20261225b').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
                 } catch (e) {
                     if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
                     fail(e?.message ?? e);
@@ -373,12 +373,12 @@
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, fetch(`./${p}.wgsl?v=20261225a`).then(r => r.ok ? r.text() : null, () => null));
+            const grab = p => pref.set(p, fetch(`./${p}.wgsl?v=20261225b`).then(r => r.ok ? r.text() : null, () => null));
             if (pref) {
                 preload([
-                    './main.js?v=20261225a', './camera.js?v=20261225a', './mls-mpm/mls-mpm.js?v=20261225a',
-                    './render/fluidRender.js?v=20261225a', './common.js?v=20261225a', './scenes.js?v=20261216b',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225a'] : []),
+                    './main.js?v=20261225b', './camera.js?v=20261225b', './mls-mpm/mls-mpm.js?v=20261225b',
+                    './render/fluidRender.js?v=20261225b', './common.js?v=20261225b', './scenes.js?v=20261216b',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225b'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -387,7 +387,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && import('./main.js?v=20261225a');
+            const river = navigator.gpu && import('./main.js?v=20261225b');
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1
