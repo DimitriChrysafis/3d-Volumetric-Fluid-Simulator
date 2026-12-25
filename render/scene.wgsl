@@ -131,20 +131,23 @@ fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3
     let t2 = mid + rad_t;
     let tN = max(max(t1.x, t1.y), t1.z);
     let tF = min(min(t2.x, t2.y), t2.z);
+    let t0 = max(tN, 0.0);
     let t_end = min(tF, best_t);
-    if (tN < 0.0 || tN > t_end || t_end <= 0.0) {
+    if (t0 > t_end || t_end <= 0.0) {
         return -1.0;
     }
 
     // Flat-face fast path (~96-99% of box hits: 0 sqrt, 0 loops!)
-    let p0 = (ro - c) + rd * tN;
-    let fc = abs(p0) > b;
-    if (!(fc.x && fc.y) && !(fc.y && fc.z) && !(fc.z && fc.x)) {
-        return tN;
+    let p0 = (ro - c) + rd * t0;
+    if (tN >= 0.0) {
+        let fc = abs(p0) > b;
+        if (!(fc.x && fc.y) && !(fc.y && fc.z) && !(fc.z && fc.x)) {
+            return tN;
+        }
     }
 
     // Origin-shifted bevel/corner solver (immune to f32 cancellation up to dist = 900)
-    let u_end = t_end - tN;
+    let u_end = t_end - t0;
     let s = select(vec3f(1.0), vec3f(-1.0), rd > vec3f(0.0));
     let r_o = p0 * s;
     let r_d = rd * s;
@@ -168,7 +171,7 @@ fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3
         let Bq = dot(o_v, d_v);
         let C = dot(o_v, o_v) - r * r;
         if (A < 1e-10) {
-            if (C <= 0.0) { return tN + ua; }
+            if (C <= 0.0) { return t0 + ua; }
         } else {
             let disc = Bq * Bq - A * C;
             if (disc >= 0.0) {
@@ -177,7 +180,7 @@ fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3
                 let r_lo = (-Bq - sq) * invA;
                 let r_hi = (-Bq + sq) * invA;
                 if (r_hi >= ua - 1e-4 && r_lo <= ub + 1e-4) {
-                    return tN + max(ua, r_lo);
+                    return t0 + max(ua, r_lo);
                 }
             }
         }

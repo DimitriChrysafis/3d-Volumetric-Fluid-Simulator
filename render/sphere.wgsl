@@ -8,7 +8,6 @@ struct CullParams {
 @group(0) @binding(1) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(2) var<uniform> cull_params: CullParams;
 @group(0) @binding(3) var<storage, read_write> hiz: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<uniform> cam_water: vec4f;
 @group(0) @binding(8) var<storage, read> brick_vel_f16: BrickVelF16;
 @group(0) @binding(9) var<uniform> hiz_params: HiZParams;
@@ -38,59 +37,41 @@ fn f2b_reversed() -> bool {
     );
 }
 
-// Hi-Z mark over the surviving sub-chunks from bin_pre_cull (2D indirect grid, one workgroup per sub-chunk)
-@compute @workgroup_size(256)
-fn mark_bins(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>,
-) {
-    let lid = lid_v.x;
-    let n_chunks = surviving[0].x;
-    let chunk_lin = wg.x + wg.y * 32768u;
-    let rev = f2b_reversed();
-    var pid = 0u;
-    var alive = false;
-    if (chunk_lin < n_chunks) {
-        let span = surviving[1u + select(chunk_lin, n_chunks - 1u - chunk_lin, rev)];
-        let cnt = span.y - span.x;
-        pid = select(span.x + lid, span.y - 1u - lid, rev);
-        alive = lid < cnt && pid < cull_params.particle_count;
-    }
-    if (!alive) { return; }
+var<workgroup> wg_w: array<u32, 32>;
+var<workgroup> wg_any: atomic<u32>;
+var<workgroup> wg_cnt: atomic<u32>;
+var<workgroup> wg_pids: array<u32, 1024>;
 
-    let vc = cull_params.vis_ctrl;
-    if ((vc & 1u) == 0u && (((pid >> 5u) + (vc >> 1u)) & 15u) != 0u) {
-        if (((vis_bits[pid >> 5u] >> (pid & 31u)) & 1u) == 0u) {
-            return;
-        }
-    }
-
+fn mark_particle(pid: u32) {
     let pw = hiz_params.pad_w;
     let cw = hiz_params.coarse_w;
     let c_off = hiz_params.off_coarse;
 
+    let is_fluid = uniforms.fluid_style != 0u;
     let base_r = uniforms.half_size;
     let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-    let radius = select(base_r, fluid_r, uniforms.fluid_style != 0u);
+    let radius = select(base_r, fluid_r, is_fluid);
     let p_sim = unpackPos(particles[pid]);
     let real_position = p_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
     let view_pos = (uniforms.view_matrix * vec4f(real_position, 1.0)).xyz;
     let d = -view_pos.z;
 
-    let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), uniforms.fluid_style != 0u);
+    let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), is_fluid);
     let min_d = max(radius + 0.2, mix(0.5, 2.8, submerge));
     if (!(d > min_d && d < 50000.0)) { return; }
 
-    let inv_d = 1.0 / d;
     let fx = uniforms.projection_matrix[0][0];
     let fy = uniforms.projection_matrix[1][1];
+    let abs_fx_r = abs(fx) * radius;
+    let abs_fy_r = abs(fy) * radius;
+    if (!(abs(fx * view_pos.x) <= d + abs_fx_r && abs(fy * view_pos.y) <= d + abs_fy_r)) { return; }
+    if (submerge > 0.35 && is_submerged_interior(p_sim)) { return; }
+
+    let inv_d = 1.0 / d;
     let nx = fx * view_pos.x * inv_d;
     let ny = fy * view_pos.y * inv_d;
-    let rx = abs(fx) * radius * inv_d;
-    let ry = abs(fy) * radius * inv_d;
-
-    if (!(nx + rx >= -1.0 && nx - rx <= 1.0 && ny + ry >= -1.0 && ny - ry <= 1.0)) { return; }
-    if (submerge > 0.35 && is_submerged_interior(p_sim)) { return; }
+    let rx = abs_fx_r * inv_d;
+    let ry = abs_fy_r * inv_d;
 
     let wf = f32(hiz_params.w);
     let hf = f32(hiz_params.h);
@@ -99,12 +80,11 @@ fn mark_bins(
     let min_r = min(rx_px, ry_px);
     let cx = (nx * 0.5 + 0.5) * wf;
     let cy = (ny * 0.5 + 0.5) * hf;
-    let is_fluid = uniforms.fluid_style != 0u;
     let max_key = select(depth_key(max(0.501, d - radius * 0.99)), depth_key(max(0.501, d - radius) + 0.01), is_fluid);
     let px_i = i32(floor(cx));
     let py_i = i32(floor(cy));
 
-    if (min_r < 5.0 && px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
+    if (min_r < 12.0 && px_i >= 0 && px_i < i32(hiz_params.w) && py_i >= 0 && py_i < i32(hiz_params.h)) {
         let sc = static_cover[u32(py_i >> 1u) * hiz_params.fmin2_w + u32(px_i >> 1u)];
         if (sc != 0u && (hiz_params.gen_base | sc) >= max_key) { return; }
     }
@@ -240,7 +220,7 @@ fn mark_bins(
                 }
             }
         }
-        if (min_r >= 10.0) { return; }
+        if (min_r >= select(10.0, 6.0, is_fluid)) { return; }
     }
 
     let px0 = max(0, max(i32(ceil(cx - rx_px - 0.52)), px_i - 8));
@@ -309,6 +289,57 @@ fn mark_bins(
         for (var my = my0; my <= my1; my++) {
             for (var mx = mx0; mx <= mx1; mx++) {
                 mark_mega(mx, my, gb);
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn mark_bins(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let n_p = cull_params.particle_count;
+    let n_blocks = (n_p + 1023u) >> 10u;
+    let blk_lin = wg.x + wg.y * 32768u;
+    if (blk_lin >= n_blocks) { return; }
+    let lid = lid_v.x;
+    let rev = f2b_reversed();
+    let blk = select(blk_lin, n_blocks - 1u - blk_lin, rev);
+    let base_pid = blk << 10u;
+
+    if ((cull_params.vis_ctrl & 1u) == 0u) {
+        let num_words = (n_p + 31u) >> 5u;
+        let w0 = blk << 5u;
+        if (lid < 32u) {
+            let wi = w0 + lid;
+            let w = select(0u, vis_bits[wi], wi < num_words);
+            wg_w[lid] = w;
+            if (w != 0u) { atomicStore(&wg_any, 1u); }
+        }
+        workgroupBarrier();
+        let steps = select(0u, 4u, atomicLoad(&wg_any) != 0u);
+        for (var k = 0u; k < steps; k++) {
+            let off = k * 256u + lid;
+            let loc = select(off, 1023u - off, rev);
+            let pid = base_pid + loc;
+            if (pid < n_p && ((wg_w[loc >> 5u] >> (loc & 31u)) & 1u) != 0u) {
+                let s = atomicAdd(&wg_cnt, 1u);
+                wg_pids[s] = pid;
+            }
+        }
+        workgroupBarrier();
+        let n_vis = atomicLoad(&wg_cnt);
+        for (var i = lid; i < n_vis; i += 256u) {
+            mark_particle(wg_pids[i]);
+        }
+    } else {
+        for (var k = 0u; k < 4u; k++) {
+            let off = k * 256u + lid;
+            let loc = select(off, 1023u - off, rev);
+            let pid = base_pid + loc;
+            if (pid < n_p) {
+                mark_particle(pid);
             }
         }
     }

@@ -23,7 +23,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         maxBufferSize:adapter.limits.maxBufferSize,
         maxTextureDimension2D:adapter.limits.maxTextureDimension2D,
       },
-    }).then(d=>dead?(d.destroy(),null):d);
+    }).then(d=>dead?(d.destroy(),null):(dev=d));
     [dev,meta]=await Promise.all([devP,meta]);
     dev.onuncapturederror=e=>{if(dead) {e.preventDefault();return;} if(errors.length<64) errors.push(e.error.message);console.error(e.error.message);};
     ctx=canvas.getContext('webgpu');

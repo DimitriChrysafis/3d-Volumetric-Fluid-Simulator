@@ -1,19 +1,9 @@
 // 32-wide 2D coarse-tile B6 bin cull (@workgroup_size(32), one workgroup per active bin, 2D indirect grid):
 // - Bin box = floor-decoded integer AABB of the bin's final particle centers (g2p_sub1)
-// - Whole-box near-plane / screen bounds check; near, oversized, non-finite or garbage bins are kept
+// - Whole-box near-plane / frustum / screen bounds check; near, oversized, non-finite or garbage bins are kept
 // - Parallel mega + super Hi-Z scans with open-super bbox clamp, then 32-wide 2D coarse-tile cone test
 // - A bin is culled only when every particle in it would fail prepare's fine-tile test, so the visible set is unchanged
 // - Survivors are split into <= 256-particle sub-chunks appended to `surviving` for the indirect prepare dispatch
-// bin_pre_cull (before mark, same grid): whole-bin frustum cull in both modes plus, in Fluid mode above water,
-// a buried-interior cull when both 1-cell shells around the bin are dense water; writes bin_keep and the
-// survivor sub-chunks that mark_bins walks. bin_cull skips the bins it rejected.
-
-override box_x: i32 = 228;
-override box_y: i32 = 246;
-override box_z: i32 = 318;
-override blocks_y: u32 = 31u;
-override blocks_z: u32 = 40u;
-override shell_mass_thresh: u32 = 0x42CDu;
 
 const MAX_SUB_CHUNKS: u32 = 64u;
 
@@ -26,9 +16,6 @@ const MAX_SUB_CHUNKS: u32 = 64u;
 @group(0) @binding(6) var<storage, read_write> surviving: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> survive_count: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> hiz_params: HiZParams;
-@group(0) @binding(9) var<storage, read> brick_vel_f16: BrickVelF16;
-@group(0) @binding(10) var<storage, read_write> bin_keep: array<u32>;
-@group(0) @binding(10) var<storage, read> bin_keep_ro: array<u32>;
 @group(0) @binding(12) var<storage, read_write> bucket_cnts: array<atomic<u32>>;
 override depth_bucket_count: u32 = 16u;
 override count_bucket_chunks: bool = false;
@@ -50,7 +37,6 @@ struct ConeCtx {
     r: f32,
 }
 
-var<workgroup> wc: array<vec3f, 8>;
 var<workgroup> w_mode: u32;
 var<workgroup> w_keep: atomic<u32>;
 var<workgroup> w_smin_x: atomic<u32>;
@@ -59,7 +45,6 @@ var<workgroup> w_smin_y: atomic<u32>;
 var<workgroup> w_smax_y: atomic<u32>;
 var<workgroup> w_sbox: vec4<u32>;
 var<workgroup> w_slot: u32;
-var<workgroup> w_open: atomic<u32>;
 
 fn depth_key(dist: f32) -> u32 {
     return hiz_params.gen_base | (((0x7f800000u - bitcast<u32>(dist)) + 127u) >> 7u);
@@ -72,33 +57,6 @@ fn non_finite(x: f32) -> bool {
 fn splat_radius() -> f32 {
     let fluid_r = select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
     return select(uniforms.half_size, fluid_r, uniforms.fluid_style != 0u);
-}
-
-fn load_mass(c: vec3<i32>) -> u32 {
-    let u = vec3<u32>(c);
-    let bi = ((u.x >> 3u) * blocks_y + (u.y >> 3u)) * blocks_z + (u.z >> 3u);
-    let s1 = brick_vel_f16.map[bi];
-    if (s1 == 0u) { return 0u; }
-    let ci = ((s1 - 1u) << 9u) | ((u.x & 7u) << 6u) | ((u.y & 7u) << 3u) | (u.z & 7u);
-    return brick_vel_f16.cells[ci].y >> 16u;
-}
-
-// Survivors: split [ab.y, ab.z) into 256-particle sub-chunks (<= 8 for <= 2048-particle bins)
-fn emit_survivors(keep: bool, ab: vec4<u32>, lid: u32) {
-    let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
-    if (keep && lid == 0u) {
-        w_slot = atomicAdd(&survive_count[0], n_sub);
-    }
-    workgroupBarrier();
-    if (keep) {
-        for (var j = lid; j < n_sub; j += 32u) {
-            let slot = 1u + w_slot + j;
-            let s0 = ab.y + (j << 8u);
-            if (slot < arrayLength(&surviving)) {
-                surviving[slot] = vec2<u32>(s0, min(s0 + 256u, ab.z));
-            }
-        }
-    }
 }
 
 fn make_cone(lo: vec3f, hi: vec3f, zmin: f32, r: f32, fx: f32, fy: f32, inv_w2: f32, inv_h2: f32) -> ConeCtx {
@@ -184,8 +142,6 @@ fn bin_cull(
 ) {
     let e = wg.x + wg.y * 32768u;
     if (e >= bin_args.w) { return; }
-    let state = bin_keep_ro[e];
-    if (state == 0u) { return; }
     let ab = active_bins[e];
     if (ab.z <= ab.y) { return; }
     let bb = bin_bounds[e];
@@ -194,16 +150,30 @@ fn bin_cull(
     let r = splat_radius();
     let fx = uniforms.projection_matrix[0][0];
     let fy = uniforms.projection_matrix[1][1];
-    let bad = state == 2u;
 
-    let lo = vec3f(f32((bb.x >> 20u) & 1023u), f32((bb.x >> 10u) & 1023u), f32(bb.x & 1023u));
-    let hi = vec3f(f32((bb.y >> 20u) & 1023u), f32((bb.y >> 10u) & 1023u), f32(bb.y & 1023u)) + 1.0;
+    let lo_i = vec3<i32>(vec3<u32>((bb.x >> 20u) & 1023u, (bb.x >> 10u) & 1023u, bb.x & 1023u));
+    let hi_i = vec3<i32>(vec3<u32>((bb.y >> 20u) & 1023u, (bb.y >> 10u) & 1023u, bb.y & 1023u));
+    let lo = vec3f(lo_i);
+    let hi = vec3f(hi_i) + 1.0;
 
     let v000 = (uniforms.view_matrix * vec4f(lo + vec3f(0.0, 0.0, uniforms.render_z_offset), 1.0)).xyz;
     let dvx = uniforms.view_matrix[0].xyz * (hi.x - lo.x);
     let dvy = uniforms.view_matrix[1].xyz * (hi.y - lo.y);
     let dvz = uniforms.view_matrix[2].xyz * (hi.z - lo.z);
     let zmin = -v000.z - max(dvx.z, 0.0) - max(dvy.z, 0.0) - max(dvz.z, 0.0);
+    let zmax = -v000.z - min(dvx.z, 0.0) - min(dvy.z, 0.0) - min(dvz.z, 0.0);
+
+    let bad = bb.x == 0x3FFFFFFFu || (bb.x == 0u && bb.y == 0u)
+        || any(lo_i > hi_i)
+        || !(fx > 0.0) || !(fy > 0.0)
+        || non_finite(fx) || non_finite(fy) || non_finite(r) || non_finite(cam_water.x)
+        || non_finite(zmin) || non_finite(zmax) || non_finite(v000.x) || non_finite(v000.y)
+        || non_finite(dvx.x) || non_finite(dvx.y) || non_finite(dvy.x) || non_finite(dvy.y)
+        || non_finite(dvz.x) || non_finite(dvz.y);
+
+    let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), fluid);
+    let near_cull = mix(0.5, 2.8, submerge);
+    if (!bad && zmax + r < near_cull - 1e-3) { return; }
 
     var bucket = 0u;
     if (depth_bucket_count > 1u && !bad) {
@@ -219,10 +189,32 @@ fn bin_cull(
         bucket = min(u32(max(f_b, 0.0)), depth_bucket_count - 1u);
     }
 
-    let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), fluid);
-    let near_cull = mix(0.5, 2.8, submerge);
     let keep_near = bad || zmin <= max(near_cull, r + 0.2) + 1e-3;
     var keep = keep_near;
+
+    if (!bad && keep_near) {
+        let rp = r + 1e-3;
+        let p000 = (uniforms.view_matrix * vec4f(lo - rp + vec3f(0.0, 0.0, uniforms.render_z_offset), 1.0)).xyz;
+        let pdx = uniforms.view_matrix[0].xyz * (hi.x - lo.x + 2.0 * rp);
+        let pdy = uniforms.view_matrix[1].xyz * (hi.y - lo.y + 2.0 * rp);
+        let pdz = uniforms.view_matrix[2].xyz * (hi.z - lo.z + 2.0 * rp);
+        var out_l = true;
+        var out_r = true;
+        var out_b = true;
+        var out_t = true;
+        for (var i = 0u; i < 8u; i++) {
+            var v = p000;
+            if ((i & 1u) != 0u) { v += pdx; }
+            if ((i & 2u) != 0u) { v += pdy; }
+            if ((i & 4u) != 0u) { v += pdz; }
+            let d = -v.z;
+            out_l = out_l && (fx * v.x < -d - 1e-3);
+            out_r = out_r && (fx * v.x > d + 1e-3);
+            out_b = out_b && (fy * v.y < -d - 1e-3);
+            out_t = out_t && (fy * v.y > d + 1e-3);
+        }
+        if (out_l || out_r || out_b || out_t) { return; }
+    }
 
     if (!keep_near) {
         var nx0 = 1e30;
@@ -387,178 +379,4 @@ fn bin_cull(
         }
     }
     /*END_BC_EMIT*/
-}
-
-fn test_shell_k(k: i32, lo_i: vec3<i32>, hi_i: vec3<i32>, thr: u32, lid: u32) {
-    let a0 = lo_i - vec3<i32>(k);
-    let a1 = hi_i + vec3<i32>(k);
-    let dim = a1 - a0 + vec3<i32>(1);
-    let dy = u32(dim.y);
-    let dz = u32(dim.z);
-    let dx_in = u32(dim.x - 2);
-    let dy_in = u32(dim.y - 2);
-    var open = false;
-    let nx = dy * dz;
-    for (var i = lid; i < nx; i += 32u) {
-        let vz = i32(i / dy);
-        let uy = i32(i - u32(vz) * dy);
-        if (load_mass(vec3<i32>(a0.x, a0.y + uy, a0.z + vz)) < thr
-            || load_mass(vec3<i32>(a1.x, a0.y + uy, a0.z + vz)) < thr) {
-            open = true;
-            break;
-        }
-    }
-    if (!open && atomicLoad(&w_open) == 0u) {
-        let ny = dx_in * dz;
-        for (var i = lid; i < ny; i += 32u) {
-            let vz = i32(i / dx_in);
-            let ux = i32(i - u32(vz) * dx_in);
-            if (load_mass(vec3<i32>(a0.x + 1 + ux, a0.y, a0.z + vz)) < thr
-                || load_mass(vec3<i32>(a0.x + 1 + ux, a1.y, a0.z + vz)) < thr) {
-                open = true;
-                break;
-            }
-        }
-    }
-    if (!open && atomicLoad(&w_open) == 0u) {
-        let nz = dx_in * dy_in;
-        for (var i = lid; i < nz; i += 32u) {
-            let vy = i32(i / dx_in);
-            let ux = i32(i - u32(vy) * dx_in);
-            if (load_mass(vec3<i32>(a0.x + 1 + ux, a0.y + 1 + vy, a0.z)) < thr
-                || load_mass(vec3<i32>(a0.x + 1 + ux, a0.y + 1 + vy, a1.z)) < thr) {
-                open = true;
-                break;
-            }
-        }
-    }
-    if (open) { atomicStore(&w_open, 1u); }
-}
-
-@compute @workgroup_size(32)
-fn bin_pre_cull(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let e = wg.x + wg.y * 32768u;
-    if (e >= bin_args.w) { return; }
-    let ab = active_bins[e];
-    if (ab.z <= ab.y) {
-        if (lid == 0u) { bin_keep[e] = 0u; }
-        return;
-    }
-    let bb = bin_bounds[e];
-
-    let fluid = uniforms.fluid_style != 0u;
-    let r = splat_radius();
-    let fx = uniforms.projection_matrix[0][0];
-    let fy = uniforms.projection_matrix[1][1];
-
-    let lo_i = vec3<i32>(vec3<u32>((bb.x >> 20u) & 1023u, (bb.x >> 10u) & 1023u, bb.x & 1023u));
-    let hi_i = vec3<i32>(vec3<u32>((bb.y >> 20u) & 1023u, (bb.y >> 10u) & 1023u, bb.y & 1023u));
-    let lo = vec3f(lo_i);
-    let hi = vec3f(hi_i) + 1.0;
-
-    if (lid < 8u) {
-        let s = vec3<bool>((lid & 1u) != 0u, (lid & 2u) != 0u, (lid & 4u) != 0u);
-        let p = select(lo - (r + 1e-3), hi + (r + 1e-3), s) + vec3f(0.0, 0.0, uniforms.render_z_offset);
-        wc[lid] = (uniforms.view_matrix * vec4f(p, 1.0)).xyz;
-    }
-    if (lid == 0u) {
-        atomicStore(&w_open, 0u);
-    }
-    workgroupBarrier();
-
-    var state = 1u;
-    // mode: 0 cull, 1 keep, 2 run the buried-interior shell test
-    if (lid == 0u) {
-        var bad = bb.x == 0x3FFFFFFFu || (bb.x == 0u && bb.y == 0u)
-            || any(lo_i > hi_i)
-            || !(fx > 0.0) || !(fy > 0.0)
-            || non_finite(fx) || non_finite(fy) || non_finite(r) || non_finite(cam_water.x);
-        var zmin = 1e30;
-        var zmax = -1e30;
-        var out_l = true;
-        var out_r = true;
-        var out_b = true;
-        var out_t = true;
-        for (var i = 0u; i < 8u; i++) {
-            let v = wc[i];
-            bad = bad || non_finite(v.x) || non_finite(v.y) || non_finite(v.z);
-            let d = -v.z;
-            zmin = min(zmin, d);
-            zmax = max(zmax, d);
-            out_l = out_l && (fx * v.x < -d - 1e-3);
-            out_r = out_r && (fx * v.x > d + 1e-3);
-            out_b = out_b && (fy * v.y < -d - 1e-3);
-            out_t = out_t && (fy * v.y > d + 1e-3);
-        }
-        let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), fluid);
-        let near_cull = mix(0.5, 2.8, submerge);
-
-        state = select(1u, 2u, bad);
-        var mode = 1u;
-        if (bad) {
-            mode = 1u;
-        } else if (out_l || out_r || out_b || out_t || zmax < near_cull - 1e-3) {
-            mode = 0u;
-        } else if (fluid && cam_water.x < 0.05 && r <= 2.0) {
-            // Interior candidate: away from the box walls, <= 12 cells wide (shells <= 16), camera and near plane far away
-            let cam_sim = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
-            let lim = vec3<i32>(box_x - 4, box_y - 4, box_z - 4);
-            if (all(lo_i >= vec3<i32>(3)) && all(hi_i <= lim) && all((hi_i - lo_i) <= vec3<i32>(11))
-                && (any(cam_sim < lo - 18.0) || any(cam_sim > hi + 18.0))
-                && zmin > max(near_cull, r + 2.0) + 18.0) {
-                mode = 2u;
-            }
-        }
-        w_mode = mode;
-    }
-    let mode = workgroupUniformLoad(&w_mode);
-
-    if (mode == 2u) {
-        let thr = shell_mass_thresh;
-        let mid = (lo_i + hi_i) >> vec3<u32>(1u);
-        if (lid < 28u) {
-            let k = select(1, 2, lid >= 14u);
-            let j = select(lid, lid - 14u, lid >= 14u);
-            let a0 = lo_i - vec3<i32>(k);
-            let a1 = hi_i + vec3<i32>(k);
-            var c: vec3<i32>;
-            if (j < 8u) {
-                c = vec3<i32>(
-                    select(a0.x, a1.x, (j & 1u) != 0u),
-                    select(a0.y, a1.y, (j & 2u) != 0u),
-                    select(a0.z, a1.z, (j & 4u) != 0u),
-                );
-            } else {
-                let f = j - 8u;
-                let s = (f & 1u) != 0u;
-                if (f < 2u) {
-                    c = vec3<i32>(select(a0.x, a1.x, s), mid.y, mid.z);
-                } else if (f < 4u) {
-                    c = vec3<i32>(mid.x, select(a0.y, a1.y, s), mid.z);
-                } else {
-                    c = vec3<i32>(mid.x, mid.y, select(a0.z, a1.z, s));
-                }
-            }
-            if (load_mass(c) < thr) {
-                atomicStore(&w_open, 1u);
-            }
-        }
-        workgroupBarrier();
-        if (atomicLoad(&w_open) == 0u) {
-            test_shell_k(1, lo_i, hi_i, thr, lid);
-        }
-        workgroupBarrier();
-        if (atomicLoad(&w_open) == 0u) {
-            test_shell_k(2, lo_i, hi_i, thr, lid);
-        }
-        workgroupBarrier();
-    }
-    let keep = mode == 1u || (mode == 2u && atomicLoad(&w_open) != 0u);
-    if (lid == 0u) {
-        bin_keep[e] = select(0u, state, keep);
-    }
-    emit_survivors(keep, ab, lid);
 }
