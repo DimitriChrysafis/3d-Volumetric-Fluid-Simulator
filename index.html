@@ -328,7 +328,7 @@
         const loader = window.loader = (() => {
             const box = document.getElementById('loader'), water = box.querySelector('b'), text = box.querySelector('small');
             const need = new Map(), have = new Map();
-            let level = 0, jobs, first, seen, end, timer;
+            let level = 0, jobs, began, last = 0, bytes = 0, busy = 0, end, timer;
             const fill = v => {
                 if (v <= level) return;
                 level = v;
@@ -339,20 +339,22 @@
                 for (const [name, n] of need) { got += Math.min(n, have.get(name) ?? 0); all += n; }
                 return { got, all };
             };
+            const speed = () => busy > 150 ? bytes / busy : 0;
             const share = kind => {
-                const { got, all } = size();
-                return kind === 'files' && all ? got / all : jobs[kind].all && jobs[kind].done / jobs[kind].all;
+                const { got, all } = size(), gone = performance.now() - began;
+                return kind === 'files' && all ? got / all * gone / (gone + loader.wait()) : jobs[kind].all && jobs[kind].done / jobs[kind].all;
             };
             const count = () => {
                 const now = performance.now(), left = [], { got, all } = size();
-                if (got < all && !(seen && now - first > 500)) return;
-                if (got < all) left.push((all - got) * (now - first) / seen);
+                if (got < all) left.push((all - got) / speed());
+                left.push(loader.wait());
                 for (const kind of all ? ['shaders'] : ['files', 'shaders']) {
                     const { done, all, from } = jobs[kind];
                     if (done > 1) left.push((all - done) * (now - from) / (done - 1));
                 }
-                if (!left.length) return;
-                const next = now + Math.max(...left);
+                const most = Math.max(...left);
+                if (!most || most === Infinity) return;
+                const next = now + most;
                 end = end ? end + (next - end) * 0.5 : next;
                 const s = Math.max(1, Math.ceil((end - now) / 1000));
                 text.textContent = s > 90 ? `About ${Math.round(s / 60)} minutes left` : `About ${s} second${s > 1 ? 's' : ''} left`;
@@ -360,7 +362,8 @@
             const begin = () => {
                 jobs = { files: { done: 0, all: 0 }, shaders: { done: 0, all: 0 } };
                 need.clear();
-                first = seen = end = 0;
+                began = performance.now();
+                end = 0;
                 text.textContent = '';
                 timer = setInterval(count, 250);
             };
@@ -376,9 +379,17 @@
                     return promise;
                 },
                 need(name, all) { need.set(name, all); },
+                have: name => have.get(name) ?? 0,
+                speed,
+                wait: () => 0,
                 got(name, n) {
-                    if (first) seen += Math.max(0, n - (have.get(name) ?? 0));
-                    first ||= performance.now();
+                    const now = performance.now();
+                    if (last && n) {
+                        bytes += Math.max(0, n - (have.get(name) ?? 0));
+                        busy += Math.min(now - last, 1000);
+                        if (busy > 4000) { bytes /= 2; busy /= 2; }
+                    }
+                    if (n) last = now;
                     have.set(name, n);
                     if (!box.classList.contains('gone')) update();
                 },
@@ -471,7 +482,7 @@
                     const worker = new Worker('./wave/decode.js?v=20261225e', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, activeId };
                     worker.onerror = () => { boot.workerError = true; };
-                    worker.onmessage = ({ data }) => boot.msgs.push(data);
+                    worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
                     const rawAdapterP = requestAdapter();
                     const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
                     const needT0 = !(Number(params.get('t')) > 0);

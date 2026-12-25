@@ -27,7 +27,7 @@ const settings={
   camera:'orbit',fly:120,restart:()=>seek(0),view:home,
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
-let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0;
+let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0,gate=0;
 let line,gui={},moved=true,hint='',hintTimer,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
 let gateTimer,gateDone=false,pendingRestart=false;
@@ -72,11 +72,11 @@ worker.onerror=()=>{const e=Error('Could not load decode.js');if(failShapes) {co
 for(const d of boot.msgs) onMsg(d);
 boot.msgs.length=0;
 const ready=boot.metaP.then(m=>{
-  meta=m; meta.grain=128;
+  meta=m; meta.grain=128; meta.group||=30;
   seek(Number(query.get('t'))||0);
   if(pendingRestart) {pendingRestart=false;seek(0);}
-  if(warming.k===warming.to) want(warming.k,false,false);
-  else if(!boot.chunk0P) worker.postMessage({preload:warming.k});
+  if(warming.k===warming.to) want(warming.k,false,!settings.paused);
+  worker.postMessage({preload:warming.k,prefetch:!settings.paused});
   return meta;
 });
 boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
@@ -179,8 +179,23 @@ function resize() {
 }
 const duration=()=>(meta.frames-1)/meta.fps;
 const frame=t=>Math.min(meta.frames-2,Math.floor(t*meta.fps));
+const hold=()=>{gate||=performance.now();};
+loader.wait=()=>{
+  if(!meta||settings.paused||!gate) return 0;
+  const c=Math.floor(frame(t)/meta.group),miss=i=>i<meta.chunks.length?Math.max(0,meta.chunks[i]-loader.have(i)):0,most=gate+12000-performance.now();
+  let left=0,wait=0;
+  for(let i=c;i<meta.chunks.length;i++) {
+    const n=miss(i);
+    if(!n) continue;
+    left+=n;
+    const beside=[1,2,3].reduce((sum,j)=>sum+Math.min(n,miss(i+j)),0);
+    const late=1.05*(left+beside)/loader.speed()+800-(i*meta.group/meta.fps-t)/settings.speed*1000;
+    wait=Math.max(wait,i<c+3?late:Math.min(late,most));
+  }
+  return wait;
+};
 function seek(v,lead=75) {
-  goal=undefined;
+  goal=undefined; gate=0; hold();
   t=Math.min(duration(),Math.max(0,v));
   settings.time=t;
   gui.time?.updateDisplay();
@@ -198,7 +213,7 @@ function release(v) {
   camera.focusCanvas();
 }
 function setPaused(v) {
-  settings.paused=v;
+  settings.paused=v; hold();
   gui.pause?.updateDisplay();
   gui.time?.updateDisplay();
   if(!v) {frames=0;since=performance.now();gov.reset(false);wake();}
@@ -231,7 +246,7 @@ function loading(v) {
   busy=v;
   if(!v) return;
   loader.show();
-  const from=warming?warming.k:frame(t),to=Math.min(warming?warming.to+1:from+1,meta.frames-1),group=meta.group||30;
+  const from=warming?warming.k:frame(t),to=Math.min(warming?warming.to+1:from+1,meta.frames-1),{group}=meta;
   for(let i=Math.floor(from/group);i*group<=to;i++) loader.need(i,meta.chunks[i]);
   if(warming) loader.fill((warming.k-warming.from)/(warming.to+1-warming.from));
 }
@@ -253,18 +268,19 @@ function stepFrame(now) {
   const dt=manual||(wakeSkip?1/60:Math.min(.1,rawDt/1000));
   wakeSkip=false;
   let step=0;
-  const firstOnly=playing&&!manual&&t===0&&!gpu.has(1)&&!cache.has(1);
+  const ahead=lowLimits||coarse()?6:14,keep=ahead+4,lead=Math.min(frame(t)+ahead-1,meta.frames-1);
+  if(playing&&!manual&&gate&&!loader.wait()&&(gpu.has(lead)||cache.has(lead))) gate=0;
+  const firstOnly=playing&&!manual&&!!gate;
   if(playing&&!firstOnly) {
     step=dt*settings.speed;
     if(t+step>=duration()) {gpu.reset();t=shown=0;idle=0;}
   }
   const next=t+step,k=frame(next),needNext=(playing&&!firstOnly)||next*meta.fps-k>=1e-5;
-  const ahead=lowLimits||coarse()?6:14,keep=ahead+4;
   want(k,undefined,playing);
   if(playing||needNext) want(k+1,undefined,playing);
   if(playing) for(let i=2;i<ahead;i++) want((k+i)%meta.frames,undefined,true);
-  if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {loading(true);return;}
-  loading(false);
+  if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {hold();loading(true);return;}
+  loading(firstOnly);
   let spawn;
   for(let i=shown+1;i<=k;i++) if(cache.has(i)) spawn=cache.get(i);
   if(!gpu.has(k)) gpu.load(cache.get(k));
@@ -272,7 +288,7 @@ function stepFrame(now) {
   t=next;
   shown=k;
   for(const i of cache.keys()) if((i<=k||i>k+keep)&&!(i<ahead&&k>meta.frames-keep)) cache.delete(i);
-  const autoActive=settings.scale==='Auto'&&!useQs&&playing&&!manual;
+  const autoActive=settings.scale==='Auto'&&!useQs&&playing&&!manual&&!firstOnly;
   const panicNext=gov.frame(rawDt,now,autoActive);
   if(panicNext>=0) applyAuto(panicNext);
   const eye=view(dt);

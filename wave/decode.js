@@ -1,6 +1,7 @@
 let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
 let genP=new Promise(r=>{wakeGen=r;});
-const chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
+let misses=0;
+const AHEAD=32,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
 const D=new Int8Array(256*3);
 for(let c=0;c<256;c++) for(let a=0,q=c;a<3;a++,q=q/6|0) D[c*3+a]=q%6<5?zig(q%6):127;
@@ -93,33 +94,36 @@ function chunk(i) {
       if(!r.ok) throw Error('Could not load wave chunk '+name);
       return new Response(r.body.pipeThrough(new TransformStream({transform(b,out) {
         e.got+=b.length;
-        postMessage({part:i,got:e.got});
+        if(chunks.get(i)===e) postMessage({part:i,got:e.got});
         out.enqueue(b);
       }}))).arrayBuffer();
     }).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
     const e={data,stop,done:false,got:0};
-    data.then(()=>{e.done=true;},()=>{if(chunks.get(i)===e) chunks.delete(i);});
+    data.then(()=>{e.done=true;},()=>{if(chunks.get(i)===e) {chunks.delete(i);postMessage({part:i,got:0});}});
     chunks.set(i,e);
   }
   return chunks.get(i).data;
 }
 function drop(test) {
-  for(const [i,e] of chunks) if(e&&test(i)) {chunks.delete(i);e.stop.abort();}
+  for(const [i,e] of chunks) if(e&&test(i)) {chunks.delete(i);e.stop.abort();postMessage({part:i,got:0});}
 }
 function ahead(c) {
   const n=meta.chunks.length;
   focus=c;
-  drop(i=>(i-c+n)%n>7&&(c-i+n)%n>2);
+  drop(i=>(i-c+n)%n>=AHEAD&&(c-i+n)%n>2);
   more();
 }
 function more() {
   if(!prefetch) return;
-  let room=(chunks.get(focus)?.done?3:1)-[...chunks.values()].filter(e=>e&&!e.done).length;
-  for(let i=0;i<7&&room>0;i++) {
+  let room=4-[...chunks.values()].filter(e=>e&&!e.done).length;
+  for(let i=0;i<AHEAD&&room>0;i++) {
     const k=(focus+i)%meta.chunks.length;
     if(chunks.has(k)) continue;
     room--;
-    chunk(k).then(more,()=>{});
+    chunk(k).then(()=>{misses=0;more();},e=>{
+      if(e?.name==='AbortError') return;
+      if(++misses>5) postMessage({gen,error:e.message}); else setTimeout(more,1000);
+    });
   }
 }
 const cl=(v,m)=>{const r=Math.floor(v*0.125);return r<0?0:r>=m?m-1:r;};
@@ -322,14 +326,16 @@ onmessage=({data})=>{
       postMessage({meta});
     }).catch(e=>postMessage({error:e?.message||String(e)}));
   } else if(data.preload!==undefined) {
-    chunk(meta.table[data.preload][0]).catch(()=>{});
+    prefetch=data.prefetch;
+    const c=meta.table[data.preload][0];
+    chunk(c).catch(()=>{});
+    ahead(c);
   } else {
     if(data.prefetch!==undefined) prefetch=data.prefetch;
     if(data.gen!==gen) {
-      const n=meta.chunks.length;
       gen=data.gen; queue.length=0;
       const r=wakeGen; genP=new Promise(f=>{wakeGen=f;}); r();
-      if(data.frames.length) {focus=meta.table[data.frames[0]][0]; drop(i=>i>=0&&(i-focus+n)%n>7&&(focus-i+n)%n>2);}
+      if(data.frames.length) ahead(meta.table[data.frames[0]][0]);
     }
     for(const k of data.frames) queue.push(k);
     drain();

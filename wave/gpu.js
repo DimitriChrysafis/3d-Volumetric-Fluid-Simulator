@@ -1,4 +1,4 @@
-import * as code from './shaders.js?v=20261225d';
+import * as code from './shaders.js?v=20261225e';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
