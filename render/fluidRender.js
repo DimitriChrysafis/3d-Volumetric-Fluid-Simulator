@@ -1,4 +1,4 @@
-import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261222a';
+import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261224c';
 
 // High-performance Dual-Mode Renderer (Particles Mode + Photorealistic SSFR Fluid Mode):
 // 1. Dynamic W x H pixel-center exact 6-level Hi-Z pyramid buffer (padW x padH: cover -> coarse -> super -> mega + coarse_fmin + fmin2)
@@ -43,6 +43,8 @@ export class FluidRenderer {
         this.prevDuckBuffer = null;
         this.cullValid = false;
         this.renderMode = 'particles';
+        this.wantMode = 'particles';
+        this.fluidInitialized = false;
         this.fluidTargetsAllocated = false;
         this.fastSmooth = false;
         this.visIdx = 0;
@@ -88,7 +90,8 @@ export class FluidRenderer {
         const { device, gpuCaps, presentationFormat } = this;
         const sg32 = gpuCaps.subgroups && gpuCaps.sgMin === 32 && gpuCaps.sgMax === 32;
         this.sg32 = sg32;
-        const [shared, submerge, posFns, sceneSdf, scene, duck, sphere, spherePrepare, prepareFluid, hiZBuild, ssfr, ssfrSmooth, binCull] = await Promise.all([
+        this.wantMode = this.renderMode;
+        const [shared, submerge, posFns, sceneSdf, scene, duck, sphere, spherePrepare, hiZBuild, binCull] = await Promise.all([
             loadShader('render/common'),
             loadShader('render/submerge'),
             loadShader('mls-mpm/particlePos'),
@@ -97,10 +100,7 @@ export class FluidRenderer {
             loadShader('render/duck'),
             loadShader('render/sphere'),
             loadShader('render/spherePrepare'),
-            sg32 ? loadShader('render/spherePrepareFluid') : null,
             loadShader('render/hiZBuild'),
-            loadShader('render/ssfr'),
-            loadShader('render/ssfrSmooth'),
             loadShader('render/binCull'),
         ]);
         const createModule = (label, ...code) => device.createShaderModule({ label, code: [...code, shared].join('\n') });
@@ -122,10 +122,6 @@ export class FluidRenderer {
         this.smoothTileIndirectBuf = this._buffer('ssfr smooth tile indirect buffer', 16, STORAGE | INDIRECT | COPY_DST);
         this.smoothCompArgsBuf = this._buffer('ssfr composite draw indirect args', 48, STORAGE | INDIRECT | COPY_DST);
         this.smoothParamsBuf = this._buffer('ssfr smooth params uniform buffer', 32, UNIFORM | COPY_DST);
-
-        // --- One-time 512x512 Tileable Foam Noise LUT (1 MB, pure TEXTURE_BINDING for lossless compression) ---
-        this.foamNoiseTex = this._texture('ssfr tileable foam LUT', 512, 512, 'rgba8unorm', GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
-        this.foamNoiseView = this.foamNoiseTex.createView();
 
         // --- Shared Scene / Particles Render Layouts ---
         const sceneLayout = this.device.createBindGroupLayout({
@@ -298,7 +294,7 @@ export class FluidRenderer {
             `    @builtin(local_invocation_index) lid: u32,\n) {`,
             `    @builtin(subgroup_id) sg_id: u32,\n    @builtin(subgroup_invocation_id) sg_lid: u32,\n    @builtin(subgroup_size) sg_size: u32,\n) {\n    let lid = sg_id * sg_size + sg_lid;`,
         );
-        const sgSmoothCode = () => 'enable subgroups;\nrequires subgroup_id;\n' + sgLid(sgLid(ssfrSmooth))
+        const sgSmoothCode = (ssfrSmooth) => 'enable subgroups;\nrequires subgroup_id;\n' + sgLid(sgLid(ssfrSmooth))
             .replace(blockRe('CLASSIFY_MAX_BODY'), `let hw_sg = subgroupMax(max_hw);
     if (subgroupElect() && hw_sg > 0.0) {
         let hw_u = bitcast<u32>(hw_sg);
@@ -311,7 +307,7 @@ export class FluidRenderer {
     let h = p + subgroupShuffleDown(p, 1u);
     let q2x2 = h + subgroupShuffleDown(h, 16u);
     let cnt = q2x2 >> 16u;
-    let v = select(0u, ((q2x2 & 0xFFFFu) + (cnt >> 1u)) / cnt, cnt > 0u);
+    let v = select(0u, ((q2x2 & 0xFFFFu) + (cnt >> 1u)) / max(cnt, 1u), cnt > 0u);
     let b1 = subgroupShuffleDown(v, 2u);
     let b2 = subgroupShuffleDown(v, 4u);
     let b3 = subgroupShuffleDown(v, 6u);
@@ -403,7 +399,7 @@ export class FluidRenderer {
                 `${label} ${is_fluid ? 'fluid' : 'particles'}`, mod, 'prepare', { ...submergeConstants, is_fluid }, preparePipelineLayout,
             )));
         };
-        const compilePrepareFluid = (label) => {
+        const compilePrepareFluid = (prepareFluid) => (label) => {
             const mod = createModule(label, prepareFluid, ...splatFns);
             return Promise.all([
                 compute(`${label} coarse`, mod, 'prepare_coarse', submergeConstants),
@@ -452,7 +448,7 @@ export class FluidRenderer {
                 draw('ssfr bg copy pipeline', ssfrCompositePipelineLayout, mod, 'vs_fullscreen', 'fs_bg_copy'),
             ]);
         };
-        const f16SsfrCode = () => 'enable f16;\n' + ssfr
+        const f16SsfrCode = (ssfr) => 'enable f16;\n' + ssfr
             .replace(blockRe('COMP_F16_ALIAS'), 'alias cf = f16;\nalias c3 = vec3h;')
             .replace(blockRe('DEPTH_UV_T'), 'vec2h')
             .replace(blockRe('DEPTH_SPD_T'), 'f16')
@@ -662,11 +658,8 @@ export class FluidRenderer {
         const sphereMarkModule = createModule('sphere', sphere, ...splatFns);
 
         [
-            [this.smoothClassifyPipeline, this.smoothH2Pipeline, this.smoothV2Pipeline, this.smoothFinalizePipeline, this.smoothHV1Pipeline],
             [this.prepareFluidPipeline, this.prepareParticlesPipeline],
-            [this.prepareCoarseFluidPipeline, this.prepareFineFluidPipeline],
             this.spherePipeline,
-            [this.fluidDepthPipeline, this.fluidCompositePipeline, this.compositeAboveTilePipeline, this.bgCopyPipeline],
             this.buildCoarsePipeline,
             [this.binCullPipeline, this.binCullSortPipeline],
             this.bucketSortPipeline,
@@ -682,24 +675,12 @@ export class FluidRenderer {
             this.duckRestorePipeline,
         ] = await Promise.all([
             compileFirst(device, [
-                ...(gpuCaps.subgroupsScan256 && gpuCaps.sgMin >= 32 ? [['ssfrSmooth_sg', compileSmooth(sgSmoothCode())]] : []),
-                ['ssfrSmooth', compileSmooth(ssfrSmooth)],
-            ]),
-            compileFirst(device, [
                 ...(gpuCaps.subgroups ? [['spherePrepare_sg', compilePrepare(sgPrepareCode())]] : []),
                 ['spherePrepare', compilePrepare(spherePrepare)],
             ]),
             compileFirst(device, [
-                ...(sg32 ? [['spherePrepareFluid', compilePrepareFluid]] : []),
-                ['one-pass fluid prepare', async () => []],
-            ]),
-            compileFirst(device, [
                 ...(gpuCaps.f16 ? [['sphere_f16', compileSphere(f16SphereCode())]] : []),
                 ['sphere', compileSphere(sphere)],
-            ]),
-            compileFirst(device, [
-                ...(gpuCaps.f16 ? [['ssfr_f16', compileSsfr(f16SsfrCode())]] : []),
-                ['ssfr', compileSsfr(ssfr)],
             ]),
             compileFirst(device, [
                 ...(gpuCaps.subgroupsScan256 ? [['hiZBuild_sg', (label) => compute(label, createModule(label, sgHiZCode()), 'build_coarse')]] : []),
@@ -727,7 +708,9 @@ export class FluidRenderer {
         ]);
 
         // Bake 512x512 tileable foam noise LUT into staging texture, copy to pure TEXTURE_BINDING for lossless compression
-        {
+        this._bakeFoamLut = () => {
+            this.foamNoiseTex = this._texture('ssfr tileable foam LUT', 512, 512, 'rgba8unorm', GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
+            this.foamNoiseView = this.foamNoiseTex.createView();
             const tempLutTex = this._texture('ssfr tileable foam LUT staging', 512, 512, 'rgba8unorm', GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
             const lutBG = this._bindGroup(this.bakeFoamLutPipeline.getBindGroupLayout(0), { 6: tempLutTex.createView() });
             const enc = this.device.createCommandEncoder();
@@ -743,12 +726,59 @@ export class FluidRenderer {
             );
             this.device.queue.submit([enc.finish()]);
             tempLutTex.destroy();
-        }
+        };
+
+        this._loadFluid = async () => {
+            const pause = () => this.wantMode === 'fluid'
+                ? Promise.resolve()
+                : new Promise((r) => {
+                    const done = () => { this._wakeFluid = null; r(); };
+                    const id = (window.requestIdleCallback ?? setTimeout)(done, { timeout: 200 });
+                    this._wakeFluid = () => { (window.cancelIdleCallback ?? clearTimeout)(id); done(); };
+                });
+            const [ssfr, ssfrSmooth, prepareFluid] = await Promise.all([
+                loadShader('render/ssfr'), loadShader('render/ssfrSmooth'),
+                sg32 ? loadShader('render/spherePrepareFluid') : null,
+            ]);
+            if (this.disposed) return;
+            const smoothTask = () => compileFirst(device, [
+                ...(gpuCaps.subgroupsScan256 && gpuCaps.sgMin >= 32 ? [['ssfrSmooth_sg', compileSmooth(sgSmoothCode(ssfrSmooth))]] : []),
+                ['ssfrSmooth', compileSmooth(ssfrSmooth)],
+            ]);
+            const prepTask = () => compileFirst(device, [
+                ...(sg32 ? [['spherePrepareFluid', compilePrepareFluid(prepareFluid)]] : []),
+                ['one-pass fluid prepare', async () => []],
+            ]);
+            const ssfrTask = () => compileFirst(device, [
+                ...(gpuCaps.f16 ? [['ssfr_f16', compileSsfr(f16SsfrCode(ssfr))]] : []),
+                ['ssfr', compileSsfr(ssfr)],
+            ]);
+            let smoothP, prepP, ssfrP;
+            if (this.wantMode === 'fluid') {
+                [smoothP, prepP, ssfrP] = await Promise.all([smoothTask(), prepTask(), ssfrTask()]);
+            } else {
+                await pause();
+                smoothP = await smoothTask();
+                await pause();
+                prepP = await prepTask();
+                await pause();
+                ssfrP = await ssfrTask();
+                await pause();
+            }
+            if (this.disposed) return;
+            [this.smoothClassifyPipeline, this.smoothH2Pipeline, this.smoothV2Pipeline, this.smoothFinalizePipeline, this.smoothHV1Pipeline] = smoothP;
+            [this.prepareCoarseFluidPipeline, this.prepareFineFluidPipeline] = prepP;
+            [this.fluidDepthPipeline, this.fluidCompositePipeline, this.compositeAboveTilePipeline, this.bgCopyPipeline] = ssfrP;
+            this._bakeFoamLut();
+            this.smoothFinalizeBG = this._bindGroup(this.smoothFinalizePipeline.getBindGroupLayout(0), {
+                7: this.smoothTileIndirectBuf, 15: this.camWaterBuffer, 16: this.smoothCompArgsBuf,
+            });
+            this.fluidInitialized = true;
+            this._rebuildCullBindGroups();
+            if (this.hiZPyramidBuffer) this._rebuildHiZBindGroups();
+        };
 
         this._rebuildCullBindGroups();
-        this.smoothFinalizeBG = this._bindGroup(this.smoothFinalizePipeline.getBindGroupLayout(0), {
-            7: this.smoothTileIndirectBuf, 15: this.camWaterBuffer, 16: this.smoothCompArgsBuf,
-        });
 
         this.sceneBindGroup = this._bindGroup(sceneLayout, {
             0: this.renderUniformBuffer, 1: this.blockBuffer,
@@ -783,11 +813,26 @@ export class FluidRenderer {
             colorAttachments: [{ view: null, clearValue: this.clearColor, loadOp: 'clear', storeOp: 'store' }],
         };
 
+        if (this.renderMode === 'fluid') await this.ensureFluid();
         this.allocateTargets(this.canvas.width, this.canvas.height);
     }
 
-    setRenderMode(mode) {
+    ensureFluid() {
+        if (this.fluidInitialized) return Promise.resolve();
+        return this.fluidReady ??= this._loadFluid().catch((e) => { this.fluidReady = null; throw e; });
+    }
+
+    setRenderMode(mode, onReady) {
         const next = mode === 'fluid' ? 'fluid' : 'particles';
+        this.wantMode = next;
+        if (next === 'fluid') this._wakeFluid?.();
+        if (next === 'fluid' && !this.fluidInitialized) {
+            this.modeReady = this.ensureFluid().then(
+                () => { if (this.wantMode === 'fluid') { this.setRenderMode('fluid'); onReady?.(); } },
+                (e) => { if (this.wantMode === 'fluid') { this.wantMode = this.renderMode; onReady?.(e); } },
+            );
+            return;
+        }
         if (next === this.renderMode) return;
         this.renderMode = next;
         this.bgCacheValid = false;
@@ -881,7 +926,7 @@ export class FluidRenderer {
         this.invalidateCull();
         this.device.queue.onSubmittedWorkDone().then(() => {
             for (const b of old) b.destroy();
-        });
+        }).catch(() => {});
     }
 
     invalidateCull() {

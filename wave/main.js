@@ -1,5 +1,5 @@
-import { Camera } from '../camera.js?v=20261222a';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261222a';
+import { Camera } from '../camera.js?v=20261224c';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261224c';
 import { renderer } from './gpu.js?v=20261224a';
 
 const $=id=>document.getElementById(id);
@@ -23,8 +23,14 @@ const settings={
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
 let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0;
-let gui={},moved=true,hint='',hintTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
+let gui={},moved=true,hint='',hintTimer,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
+let gateTimer,gateDone=false,pendingRestart=false;
+function cancelBoot() {
+  clearTimeout(gateTimer); clearTimeout(prefTimer);
+  if(boot) {boot.dead=true;boot.chunk0Stop?.abort();}
+  const fs=failShapes;onShapes=failShapes=null;fs?.(Error('cancelled'));
+}
 function stopRaf() {
   if(!raf) return;
   cancelAnimationFrame(raf);
@@ -33,14 +39,14 @@ function stopRaf() {
 function fail(e) {
   if(failed) return;
   failed=true; stopRaf();
-  if(boot) boot.dead=true;
+  cancelBoot();
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
   worker.terminate(); note('');
   $('error-message').style.display='block';
   $('error-reason').textContent=e?.message??e;
   console.error(e);
 }
-addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;if(boot) boot.dead=true;skyP?.then(s=>s?.close?.(),()=>{});skyP=null;worker.terminate();gpu?.dev.destroy();}});
+addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;cancelBoot();skyP?.then(s=>s?.close?.(),()=>{});skyP=null;worker.terminate();gpu?.dev.destroy();}});
 async function asset(name) {
   const r=await fetch(new URL('./assets/'+name,import.meta.url));
   if(!r.ok) throw Error('Could not load '+name);
@@ -48,6 +54,7 @@ async function asset(name) {
 }
 let onMeta,failMeta,onShapes,failShapes;
 let shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
+shapesMsg.catch(()=>{});
 const onMsg=data=>{
   if(data.meta) {const r=onMeta;onMeta=failMeta=null;r?.(data.meta);}
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
@@ -61,14 +68,21 @@ if(boot) {for(const d of boot.msgs) onMsg(d); boot.msgs.length=0;}
 const ready=(boot?boot.metaP:new Promise((resolve,reject)=>{onMeta=resolve;failMeta=reject;})).then(m=>{
   meta=m; meta.grain=128;
   seek(Number(query.get('t'))||0);
-  if(warming.k===warming.to) want(warming.k,false,!settings.paused);
+  if(pendingRestart) {pendingRestart=false;seek(0);}
+  if(warming.k===warming.to) want(warming.k,false,false);
   else if(!boot?.chunk0P) worker.postMessage({preload:warming.k});
   return meta;
 });
 if(boot) {
   boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
-  let gateTimer;
-  chunk0Gate=boot.chunk0P?Promise.race([boot.chunk0P.catch(()=>null),new Promise(r=>{gateTimer=setTimeout(()=>{if(!failed) worker.postMessage({chunk:-1,data:null});r();},500);})]).finally(()=>{clearTimeout(gateTimer);chunk0Gate=null;}):null;
+  chunk0Gate=boot.chunk0P?Promise.race([
+    boot.chunk0P.catch(()=>null),
+    ready.then(m=>{
+      if(gateDone||failed) return;
+      if(!m.first) {boot.chunk0Stop?.abort();return;}
+      return new Promise(r=>{gateTimer=setTimeout(()=>{if(!failed) {boot.chunk0Stop?.abort();worker.postMessage({chunk:-1,data:null});}r();},500);});
+    },()=>{}),
+  ]).finally(()=>{gateDone=true;clearTimeout(gateTimer);chunk0Gate=null;}):null;
 } else {
   worker.postMessage({base:new URL(query.get('data')??new URL(scene.data,import.meta.url),location.href).href});
   worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
@@ -121,11 +135,20 @@ camera.onLockError=()=>{
   clearTimeout(hintTimer);
   hintTimer=setTimeout(()=>{hint='';hud();},3000);
 };
+home();
+camera.setFlySpeed(settings.fly);
+camera.dirty=false;
+addEventListener('keydown',e=>{
+  if(failed||e.repeat||e.metaKey||e.ctrlKey||e.altKey||e.target.matches?.('input[type=text],select')) return;
+  if(e.code==='KeyP') setPaused(!settings.paused);
+  if(e.code==='KeyV') setCamera(camera.mode==='fly'?'orbit':'fly');
+  if(e.code==='KeyR') {if(meta) seek(0);else pendingRestart=true;}
+});
 
 function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
   if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
   pending.add(k);
-  if(chunk0Gate&&k===0) {const g=gen;chunk0Gate.then(()=>{if(!failed&&g===gen&&pending.has(k)) worker.postMessage({gen:g,frames:[k],prefetch});});}
+  if(chunk0Gate&&(k===0||pending.has(0))) {const g=gen;chunk0Gate.then(()=>{if(!failed&&g===gen&&pending.has(k)) worker.postMessage({gen:g,frames:[k],prefetch});});}
   else worker.postMessage({gen,frames:[k],prefetch});
 }
 function resize() {
@@ -273,6 +296,13 @@ try {
   let s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
   skyP=null;
   let shapesReady=Promise.all([ready,shapesMsg]).then(([m,sh])=>{m.reach=sh.reachNorm.map(r=>r*2*m.half*1.12+.02);return sh.shapes;});
+  const assetsDone=Promise.all([s.then(()=>{}),(boot?.shapesGzP??shapesReady).then(()=>{})]).catch(()=>{});
+  Promise.all([ready,Promise.race([assetsDone,new Promise(r=>{prefTimer=setTimeout(r,1500);})])]).then(()=>{
+    clearTimeout(prefTimer);
+    if(!failed&&!settings.paused&&!scrub&&(!warming||warming.k===warming.to)&&t===0) {
+      for(let i=1;i<4;i++) want(i,false,true);
+    }
+  }).catch(()=>{});
   gpu=await renderer(canvas,ready,s,shapesReady,boot?.adapterP);
   s=shapesReady=shapesMsg=null;
   if(boot) boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
@@ -280,9 +310,9 @@ try {
   const rawLook=gpu.look;
   gpu.look=v=>{rawLook(v);idle=0;wake();};
   gpu.dev.lost.then(e=>fail(e.message||'The graphics device was lost. Reload the page.'));
+  const untouched=!isCameraMoving(camera)&&!camera.isDragging&&!camera.isPanning&&!camera._touchN&&camera.mode==='orbit';
   resize();
-  home();
-  camera.setFlySpeed(settings.fly);
+  if(untouched) home();
   addEventListener('resize',()=>{needResize=true;gov.reset(true);wake();});
   document.addEventListener('keydown',()=>{if(isCameraMoving(camera)) wake();},true);
   addEventListener('mousemove',()=>{if(camera.dirty||camera.isLocked||camera.isDragging||camera.isPanning) wake();});
@@ -291,12 +321,6 @@ try {
   else {
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
   }
-  addEventListener('keydown',e=>{
-    if(e.repeat||e.metaKey||e.ctrlKey||e.altKey||e.target.matches?.('input[type=text],select')) return;
-    if(e.code==='KeyP') setPaused(!settings.paused);
-    if(e.code==='KeyV') setCamera(camera.mode==='fly'?'orbit':'fly');
-    if(e.code==='KeyR') seek(0);
-  });
   note('');
   const settle=async n=>{
     for(let i=0;i<n;i++) await new Promise(r=>{waiting.push(r);wake();});

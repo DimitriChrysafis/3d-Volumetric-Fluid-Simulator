@@ -18,7 +18,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     half=adapter.features.has('texture-formats-tier1')?'r16float':'r32float';
     f16=adapter.features.has('shader-f16')&&new URLSearchParams(location.search).get('f16')!=='0';
     const devP=adapter.requestDevice({
-      requiredFeatures:['float32-filterable','texture-formats-tier1','timestamp-query',...(f16?['shader-f16']:[])].filter(f=>adapter.features.has(f)),
+      requiredFeatures:['float32-filterable','texture-formats-tier1','timestamp-query','rg11b10ufloat-renderable',...(f16?['shader-f16']:[])].filter(f=>adapter.features.has(f)),
       requiredLimits:{
         maxStorageBufferBindingSize:adapter.limits.maxStorageBufferBindingSize,
         maxBufferSize:adapter.limits.maxBufferSize,
@@ -48,13 +48,13 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     flow:tex(blocks,'rgba8snorm',T|D),
   }));
   const tableB=buffer(bricks*4,STORAGE|COPY_DST);
-  let dataB=buffer(1<<22,STORAGE|COPY_DST);
+  let dataB=null;
   const phi=tex(field,half,T|W),far=tex(blocks,'r8uint',T|D),flow=tex(blocks,'rgba8snorm',T|W);
   const bendT=tex([n3,n3,n3*bodies],'rgba32float',T|D);
   const foamT=tex(fine,half,T|W);
   const cells=buffer(fine[0]*fine[1]*fine[2]*4,STORAGE|COPY_DST);
   const capacity=1<<21;
-  const drops=buffer(capacity*32,STORAGE);
+  const drops=buffer(capacity*16,STORAGE);
   const aliveBits=buffer((capacity>>5)*4,STORAGE|COPY_DST);
   const seen=buffer(16+capacity*4,STORAGE|COPY_DST|GPUBufferUsage.INDIRECT);
   dev.queue.writeBuffer(seen,0,new Uint32Array([0,1,0,0]));
@@ -94,7 +94,8 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     layout:l==='auto'?l:pipe(l),vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:entry,targets},primitive:{topology:'triangle-list'},...extra});
   const f16Head=f16?'enable f16;\nalias hf=f16;\nalias h3=vec3<f16>;':'alias hf=f32;\nalias h3=vec3f;';
   const mBlend=module(code.blend(half)),mMain=module(f16Head,shared,code.main),mFoam=module(shared,code.foam),mSettle=module(code.settle),mBloom=module(code.bloom),mShrink=module(code.shrink);
-  const hdr={format:'rgba16float'};
+  const rg11=dev.features.has('rg11b10ufloat-renderable')?'rg11b10ufloat':'rgba16float';
+  const hdr={format:'rgba16float'},bloomFmt={format:rg11};
   let pShrinkP=dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}});
   let skyUp=Promise.resolve(sky).then(img=>{
     if(dead) {img?.close?.();return;}
@@ -139,12 +140,12 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     compute(mFoam,'spawn',[g0,gFoam]),compute(mFoam,'advance',[g0,gFoam]),compute(module(code.gather(half)),'main'),
     compute(module(shared,code.photons),'main',[g0,gPhoton],{LX,LZ,MULT,GX:G[0],GY:G[1],GZ:G[2]}),
     compute(mSettle,'ground'),compute(mSettle,'volume'),
-    draw(mMain,[g0,gMain],[hdr,{format:'r32float'}],'wet',{depthStencil:{format:'depth32float',depthCompare:'always',depthWriteEnabled:true}}),
-    draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one'}}},{format:'r32float',writeMask:0}],
+    draw(mMain,[g0,gMain],[hdr,{format:'r16float'}],'wet',{depthStencil:{format:'depth32float',depthCompare:'always',depthWriteEnabled:true}}),
+    draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one'}}},{format:'r16float',writeMask:0}],
       'fs',{depthStencil:{format:'depth32float',depthCompare:'less-equal',depthWriteEnabled:false}}),
     draw(module(shared,code.resolve),[g0,gResolve],[hdr]),
-    draw(mBloom,'auto',[hdr],'down'),
-    draw(mBloom,'auto',[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one'},alpha:{srcFactor:'zero',dstFactor:'one'}}}],'up'),
+    draw(mBloom,'auto',[bloomFmt],'down'),
+    draw(mBloom,'auto',[{...bloomFmt,blend:{color:{srcFactor:'one',dstFactor:'one'},alpha:{srcFactor:'zero',dstFactor:'one'}}}],'up'),
     draw(module(code.show),'auto',[{format}]),
     skyReady,shapeReady,
   ]).catch(e=>{cleanup();throw e;});
@@ -173,7 +174,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const farBuf=new Uint8Array(bricks),phiState=new Int8Array(bricks);
   const flowWG=blocks.map(v=>Math.ceil(v/4)),fineWG=fine.map(v=>Math.ceil(v/4)),gWG=G.map(v=>v/4);
   const showF32=new Float32Array(4),settleF32=new Float32Array(4);
-  const tableBytes=bricks*4,wetMax=(bricks+1)*4,flowBpr=(blocks[0]*4+255)&~255,flowOff=(tableBytes+wetMax+255)&~255,coeffOff=flowOff+flowBpr*blocks[1]*blocks[2];
+  const tableBytes=bricks*4,flowBpr=(blocks[0]*4+255)&~255;
   const mkStage=sz=>({buf:dev.createBuffer({size:sz,usage:MAP_WRITE|COPY_SRC,mappedAtCreation:true}),size:sz,mapped:true});
   const stageRing=[];
   const blendGroups=[0,1].map(i=>group(gBlend,buf(mixB),linear,slots[i].phi.createView(),slots[i^1].phi.createView(),
@@ -191,7 +192,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     if(dots) return;
     dots=buffer(count*16,STORAGE|COPY_DST);
     const mPoint=module(shared,code.points);
-    pDry=dev.createRenderPipeline({layout:pipe([g0,gMain]),vertex:{module:mMain,entryPoint:'vs'},fragment:{module:mMain,entryPoint:'fs',targets:[hdr,{format:'r32float'}],constants:{WATER:0}}});
+    pDry=dev.createRenderPipeline({layout:pipe([g0,gMain]),vertex:{module:mMain,entryPoint:'vs'},fragment:{module:mMain,entryPoint:'fs',targets:[hdr,{format:'r16float'}],constants:{WATER:0}}});
     pTracer=dev.createComputePipeline({layout:pipe([g0,gTracer]),compute:{module:module(shared,code.tracers),entryPoint:'main'}});
     [pPoint,pFly]=['vs','fly'].map(entryPoint=>dev.createRenderPipeline({layout:pipe([g0,gPoint]),vertex:{module:mPoint,entryPoint},fragment:{module:mPoint,entryPoint:'fs',targets:[hdr]},depthStencil:{format:'depth32float',depthCompare:'greater',depthWriteEnabled:true}}));
     tracerG=group(gTracer,buf(stepB),buf(dots),buf(wet));
@@ -213,10 +214,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     const made=[],mk=(s,f,u)=>{const t=tex(s,f,u);made.push(t);return t;};
     let next;
     try {
-      const color=mk([w,h],'rgba16float',T|R),depth=mk([w,h],'r32float',T|R),near=mk([w,h],'depth32float',R|transient);
+      const color=mk([w,h],'rgba16float',T|R),depth=mk([w,h],'r16float',T|R),near=mk([w,h],'depth32float',R|transient);
       const history=[0,1].map(()=>mk([ow,oh],'rgba16float',T|R));
       const glare=[];
-      for(let i=1;i<=6;i++) glare.push(mk([Math.max(1,ow>>i),Math.max(1,oh>>i)],'rgba16float',T|R));
+      for(let i=1;i<=6;i++) glare.push(mk([Math.max(1,ow>>i),Math.max(1,oh>>i)],rg11,T|R));
       const v=glare.map(t=>t.createView()),hv=history.map(t=>t.createView());
       next={color,depth,near,nv:near.createView(),history,glare,v,hv,cv:color.createView(),dv:depth.createView()};
       if(dots) next.points=group(gPoint,buf(dots),next.dv,buf(drops),buf(seen),glowT.createView());
@@ -247,16 +248,18 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     const s=slots[f.k&1];
     if(s.k===f.k) return;
     s.k=f.k; s.gen++; s.far=f.far; s.table=f.table; s.frame={pad:f.pad,pose:f.pose,bend:f.bend};
-    if(f.coeff.byteLength>dataB.size) {
-      dataB.destroy();
-      dataB=buffer(Math.ceil(f.coeff.byteLength*1.3/4)*4,STORAGE|COPY_DST);
+    if(!dataB||f.coeff.byteLength>dataB.size) {
+      const old=dataB;
+      dataB=buffer(Math.max(4,Math.ceil(f.coeff.byteLength*1.15/4)*4),STORAGE|COPY_DST);
       for(const slot of slots) slot.group=undefined;
+      if(old) dev.queue.onSubmittedWorkDone().then(()=>old.destroy(),()=>{});
     }
     s.group??=group(pDecode.getBindGroupLayout(0),buf(wet),buf(tableB),buf(dataB),buf(rank),s.phi.createView());
+    const flowOff=(tableBytes+f.wet.byteLength+255)&~255,coeffOff=flowOff+flowBpr*blocks[1]*blocks[2];
     const need=coeffOff+f.coeff.byteLength;
     let st=stageRing.find(c=>c.mapped);
-    if(st&&st.size<need) {st.buf.destroy();st=stageRing[stageRing.indexOf(st)]=mkStage(Math.ceil(need*1.25/4)*4);}
-    else if(!st&&stageRing.length<3) {st=mkStage(Math.ceil(need*1.25/4)*4);stageRing.push(st);}
+    if(st&&st.size<need) {st.buf.destroy();st=stageRing[stageRing.indexOf(st)]=mkStage(Math.ceil(need*1.15/4)*4);}
+    else if(!st&&stageRing.length<2) {st=mkStage(Math.ceil(need*1.15/4)*4);stageRing.push(st);}
     const enc=dev.createCommandEncoder();
     if(st) {
       const ab=st.buf.getMappedRange(0,need);

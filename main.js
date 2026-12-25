@@ -1,8 +1,7 @@
-import { Camera } from './camera.js?v=20261222a';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261222a';
-import { FluidRenderer } from './render/fluidRender.js?v=20261222a';
-import { GpuProfiler } from './profiler.js?v=20261216b';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261222a';
+import { Camera } from './camera.js?v=20261224c';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261224c';
+import { FluidRenderer } from './render/fluidRender.js?v=20261224c';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261224c';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -81,8 +80,8 @@ async function init(adapter) {
     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', wantSortSg ? 'mls-mpm/sortB6_subgroups' : 'mls-mpm/sortB6',
     'mls-mpm/clearGrid', 'mls-mpm/allocBricks', 'mls-mpm/p2g_1', 'mls-mpm/p2g_2', 'mls-mpm/updateGrid',
     'mls-mpm/g2p', 'mls-mpm/ducks', 'render/common', 'render/submerge', 'render/scene', 'render/duck',
-    'render/sphere', 'render/spherePrepare', 'render/hiZBuild', 'render/ssfr', 'render/ssfrSmooth', 'render/binCull',
-    ...(wantSg32 ? ['render/spherePrepareFluid'] : []),
+    'render/sphere', 'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
+    ...(urlParams.get('mode') === 'fluid' ? ['render/ssfr', 'render/ssfrSmooth', ...(wantSg32 ? ['render/spherePrepareFluid'] : [])] : []),
   ]) loadShader(name).catch(() => {});
 
   const requiredFeatures = [];
@@ -331,7 +330,7 @@ export async function main(adapter) {
 
     const camera = new Camera(canvas);
 
-    let started = false, rafId = 0, lost = false, captureMode = false, pendingResize = false, wakeSkip = true;
+    let started = false, rafId = 0, fluidWarmTimer = 0, lost = false, captureMode = false, pendingResize = false, wakeSkip = true;
     const needsLoop = () => !settings.isPaused || pendingResize || pausedRenderDirty || blocksDirty || renderUniformsDirty || sceneVisualDirty || isCameraMoving(camera) || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid) || canvas.width !== renderer.texW || canvas.height !== renderer.texH;
     const scheduleFrame = () => { if (started && !rafId && !lost && !captureMode && !document.hidden) rafId = requestAnimationFrame(frame); };
     const stopFrame = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; wakeSkip = true; } };
@@ -800,7 +799,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new GpuProfiler(device, true, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261216b')).GpuProfiler(device, true, passTimingEnabled)
       : null;
 
     const profileState = {
@@ -849,7 +848,7 @@ export async function main(adapter) {
     const onProfileGpuDone = () => {
       const gpuMs = performance.now() - profileGpuSubmitMs;
       profileGpuPending = false;
-      if (profileGpuEpoch !== profileEpoch) return;
+      if (profileGpuEpoch !== profileEpoch || !(gpuMs > 0 && gpuMs < 2000)) return;
       profileState.gpuMs = gpuMs;
       profileState.gpuMsEma = profileState.gpuMsEma < 0 ? gpuMs : (profileState.gpuMsEma * 0.85 + gpuMs * 0.15);
       profileState.samples++;
@@ -918,9 +917,19 @@ export async function main(adapter) {
       const enabled = !!on;
       settings.fluidMode = enabled;
       fluidModeCtrl?.updateDisplay();
+      if (enabled && !renderer.fluidInitialized) {
+        renderer.setRenderMode('fluid', (err) => {
+          if (!err) { document.getElementById('error-message').style.display = ''; applyFluidMode(true); return; }
+          settings.fluidMode = false;
+          fluidModeCtrl?.updateDisplay();
+          fail(err);
+        });
+        return;
+      }
       renderer.setRenderMode(enabled ? 'fluid' : 'particles');
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
+      pausedRenderDirty = true;
       renderer.invalidateCull();
       if (!enabled && settings.renderScale === 'Auto' && autoGov.level > 0) {
         autoGov.setLevel(0);
@@ -939,13 +948,13 @@ export async function main(adapter) {
         canvas.width = newW;
         canvas.height = newH;
         renderUniformsViews.texel_size.set([1.0 / newW, 1.0 / newH]);
-        camera.setProjection(canvas, fov);
         renderUniformsDirty = true;
         sceneVisualDirty = true;
         renderer.invalidateCull();
         profileState.width = newW;
         profileState.height = newH;
       }
+      camera.setProjection(canvas, fov);
     }
 
     function applyAutoLevel(nextLevel) {
@@ -1129,7 +1138,8 @@ export async function main(adapter) {
       }
     };
 
-    if (window.dat) {
+    function initGui() {
+      if (!window.dat) return;
       const focusAfter = apply => value => {
         apply(value);
         camera.focusCanvas();
@@ -1154,6 +1164,7 @@ export async function main(adapter) {
       flySpeedCtrl = gui.add(settings, 'flySpeed', 10, 400, 5).name('Fly Speed').onChange(focusAfter(v => camera.setFlySpeed(v)));
       gui.add(settings, 'resetView').name('Reset View');
       if (matchMedia('(max-width:768px),(max-height:500px),(pointer:coarse)').matches) gui.close();
+      updateAddParticlesLabel();
     }
 
     document.addEventListener('keydown', (event) => {
@@ -1185,6 +1196,7 @@ export async function main(adapter) {
     });
     document.addEventListener('visibilitychange', () => {
       autoGov.reset(false);
+      profileGpuEpoch = -1;
       fpsFrames = 0;
       fpsLastSampleMs = performance.now();
       if (document.hidden) stopFrame();
@@ -1193,7 +1205,7 @@ export async function main(adapter) {
     window.addEventListener('pageshow', (e) => { if (e.persisted) { autoGov.reset(false); pausedRenderDirty = true; if (!document.hidden) scheduleFrame(); } });
     window.addEventListener('pagehide', (e) => {
       stopFrame();
-      if (!e.persisted) { lost = true; device.destroy(); }
+      if (!e.persisted) { clearTimeout(fluidWarmTimer); renderer.disposed = true; lost = true; device.destroy(); }
     });
 
     resetRiverOnly();
@@ -1227,10 +1239,11 @@ export async function main(adapter) {
       setPaused: applyPaused,
       setCaptureMode: (on) => {
         captureMode = !!on;
-        if (captureMode) { settings.isPaused = true; cancelBlockInteraction(); stopFrame(); }
+        if (captureMode) { clearTimeout(fluidWarmTimer); settings.isPaused = true; cancelBlockInteraction(); stopFrame(); }
         else if (needsLoop()) scheduleFrame();
       },
       stepCaptureFrame: async (dt = 1 / 60, render = true) => {
+        if (renderer.modeReady) await renderer.modeReady;
         if (simulator.motherBounce > 0) {
           simulator.motherBounce = Math.max(0, simulator.motherBounce - dt * 2.2 * settings.timeScale);
         }
@@ -1274,6 +1287,8 @@ export async function main(adapter) {
     let framesInFlight = 0;
     device.lost.then((info) => {
       if (lost) return;
+      clearTimeout(fluidWarmTimer);
+      renderer.disposed = true;
       lost = true;
       stopFrame();
       fail(new Error(`The GPU stopped (${info.message || info.reason}). Reload the page.`));
@@ -1429,6 +1444,17 @@ export async function main(adapter) {
     started = true;
     applyCanvasResolution();
     if (!document.hidden) scheduleFrame();
+    const loadDat = window.__loadDat;
+    delete window.__loadDat;
+    if (window.dat) initGui();
+    else if (loadDat) requestAnimationFrame(() => requestAnimationFrame(() => loadDat().then(initGui)));
+    if (!startFluidMode) {
+      fluidWarmTimer = setTimeout(() => {
+        if (!lost && !captureMode && !document.hidden && !renderer.fluidInitialized) {
+          renderer.ensureFluid().catch(() => {});
+        }
+      }, 1000);
+    }
   } catch (error) {
     fail(error);
   }

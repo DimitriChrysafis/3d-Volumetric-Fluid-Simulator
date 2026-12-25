@@ -153,9 +153,11 @@ async function prepare(k,g,s) {
     parts=await unpack(data);
   } catch(e) {
     if(!useFirst||g!==gen) throw e;
+    chunks.get(-1)?.stop.abort();
     chunks.set(-1,null);
     const data=await Promise.race([chunk(0),genP]);
     if(g!==gen||!data) return;
+    ahead(c);
     if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
     parts=await unpack(data);
   }
@@ -272,7 +274,7 @@ onmessage=({data})=>{
       postMessage({meta});
     }).catch(e=>postMessage({error:e?.message||String(e)}));
   } else if(data.preload!==undefined) {
-    chunk(data.preload===0&&meta.first&&chunks.get(-1)!==null?-1:meta.table[data.preload][0]).catch(()=>{});
+    chunk(meta.table[data.preload][0]).catch(()=>{});
   } else {
     if(data.prefetch!==undefined) prefetch=data.prefetch;
     if(data.gen!==gen) {

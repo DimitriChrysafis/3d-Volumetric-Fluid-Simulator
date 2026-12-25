@@ -54,7 +54,6 @@ fn prepare(
     let base_r = uniforms.half_size;
     let fluid_r = select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
     let radius = select(base_r, fluid_r, is_fluid);
-    let r2_sq = radius * radius * 1.0002;
     let max_d = 50000.0 + radius;
     let d_hiz_min = radius + 0.2;
     let submerge = select(0.0, smoothstep(0.26, 0.52, cam_water.x), is_fluid);
@@ -84,7 +83,6 @@ fn prepare(
     let ry_px_k = abs_fy_r * half_h;
     let max_px = i32(hiz_params.w) - 1;
     let max_py = i32(hiz_params.h) - 1;
-    let gen_base = hiz_params.gen_base;
 
     var is_visible = false;
     var vis_pid = 0u;
@@ -133,8 +131,7 @@ fn prepare(
                 if (px0 > px1 || py0 > py1) {
                     is_visible = false;
                 } else {
-                    let d_m01 = d - 0.01;
-                    let front_dist = max(0.01, d_m01 - radius);
+                    let front_dist = max(0.01, (d - 0.01) - radius);
                     let front_key = depth_key(front_dist);
 
                     let cx0 = u32(px0) >> 2u;
@@ -339,16 +336,7 @@ fn prepare(
                                 let rx1 = min(px1, i32(floor(cx + x_span - 0.5)));
                                 let row = u32(py) * pw;
                                 for (var px = rx0; px <= rx1; px++) {
-                                    let c = hiz[row + u32(px)];
-                                    if (c > front_key) { continue; }
-                                    if (!is_fluid && c > gen_base) {
-                                        let dx_near = max(0.0, abs(f32(px) + 0.5 - cx) - near_pad) * inv_rx;
-                                        let r2_near = dx_near * dx_near + dy2;
-                                        if (r2_near >= 1.0) { continue; }
-                                        let d_occ = bitcast<f32>(0x7f800000u - ((c & 0x00FFFFFFu) << 7u));
-                                        let dz = d_m01 - d_occ;
-                                        if (dz > 0.0 && dz * dz > r2_sq * (1.0 - r2_near)) { continue; }
-                                    }
+                                    if (hiz[row + u32(px)] > front_key) { continue; }
                                     ox0 = min(ox0, px);
                                     ox1 = max(ox1, px);
                                     oy0 = min(oy0, py);

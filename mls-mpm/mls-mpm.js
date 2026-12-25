@@ -1,4 +1,4 @@
-import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261222a';
+import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261224c';
 import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261216b';
 
 const BRICK_MAP_WORDS = 35964;
@@ -420,7 +420,7 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
 
         const massH = (n) => `
 fn storeMass${n}(si: u32, gi: u32, inv_fp: f32) {
-    s_mass${n}[si] = f16(f32(brick_mass.cells[gi]) * inv_fp);
+    s_mass${n}[si] = f16(min(f32(brick_mass.cells[gi]) * inv_fp, 65504.0));
 }
 fn zeroMass${n}(si: u32) { s_mass${n}[si] = 0.0h; }
 fn isMassPos${n}(si: u32) -> bool { return s_mass${n}[si] > 0.0h; }`;
@@ -748,7 +748,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
     uploadDucks(ducksList) {
         this.duckCount = 0;
-        this.aliveBabyDucks = -1;
+        this.aliveBabyDucks = ducksList.length ? -1 : 0;
         this.spawnDuckFlock(ducksList);
     }
 

@@ -1,4 +1,4 @@
-import { renderUniformsViews } from './common.js?v=20261222a'
+import { renderUniformsViews } from './common.js?v=20261224c'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
 const DEFAULT_FLY_SPEED = 140.0;
@@ -496,7 +496,9 @@ export class Camera {
     }
 
     setProjection(canvasElement, fov) {
-        const aspect = Math.max(0.1, canvasElement.clientWidth / Math.max(1, canvasElement.clientHeight));
+        const w = canvasElement.clientWidth || canvasElement.width;
+        const h = canvasElement.clientHeight || canvasElement.height;
+        const aspect = Math.max(0.1, w / Math.max(1, h));
         const near = 0.5;
         const fy = 1.0 / Math.tan(fov * 0.5);
         const fx = fy / aspect;

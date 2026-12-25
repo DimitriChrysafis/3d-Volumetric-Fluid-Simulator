@@ -34,11 +34,22 @@ export function f32ToF16Bits(x) {
 // Each file is fetched once, with retries for dropped connections
 const shaders = new Map();
 export function loadShader(path) {
-  if (!shaders.has(path)) shaders.set(path, fetchShader(path));
+  if (!shaders.has(path)) {
+    const p = fetchShader(path);
+    shaders.set(path, p);
+    p.catch(() => { if (shaders.get(path) === p) shaders.delete(path); });
+  }
   return shaders.get(path);
 }
 
 async function fetchShader(path) {
+  const pref = globalThis.__wgsl?.get(path);
+  if (pref) {
+    globalThis.__wgsl.delete(path);
+    if (!globalThis.__wgsl.size) delete globalThis.__wgsl;
+    const text = await pref;
+    if (text !== null) return text;
+  }
   for (let left = 3; ; left--) {
     try {
       const r = await fetch(`${path}.wgsl?v=20261222a`);
