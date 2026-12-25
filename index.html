@@ -233,19 +233,20 @@
                     const dir = name === 'waves' ? './data/' : (size === '10' ? './dam_10m/' : size === '82' ? './dam/' : './dam_40m/');
                     const base = new URL(params.get('data') || new URL(dir, new URL('./wave/', location.href)), location.href).href;
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261224a', './wave/gpu.js?v=20261224a', './wave/shaders.js?v=20261224a', './camera.js?v=20261222a', './common.js?v=20261222a']);
-                    const worker = new Worker('./wave/decode.js?v=20261224a', { type: 'module' });
+                    preload(['./wave/main.js?v=20261224b', './wave/gpu.js?v=20261224a', './wave/shaders.js?v=20261224a', './camera.js?v=20261222a', './common.js?v=20261222a']);
+                    const worker = new Worker('./wave/decode.js?v=20261224b', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
                     boot.adapterP = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).catch(() => null);
-                    boot.metaP = fetch(base + 'wave.json', { cache: 'no-cache' }).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                    const list = name => fetch(base + name, { cache: 'no-cache' });
+                    boot.metaP = list('frames.json').then(r => r.ok ? r : list('wave.json')).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (!boot.dead) worker.postMessage({ meta: m }); return m; });
                     boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return r.blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
-                    boot.shapesGzP = fetch('./wave/assets/shapes.gz').then(r => { if (!r.ok) throw Error('Could not load shapes.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
-                    boot.chunk0P = !(Number(params.get('t')) > 0) ? fetch(base + '000.wave', { cache: 'no-cache' }).then(r => { if (!r.ok) throw Error('Could not load wave chunk 000'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ chunk: 0, data: b }, [b]); }) : null;
+                    boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
+                    boot.chunk0P = !(Number(params.get('t')) > 0) ? fetch(base + 'first.wave', { cache: 'no-cache' }).then(r => r.ok ? r.arrayBuffer() : null, () => null).then(b => { if (!boot.dead) worker.postMessage({ chunk: -1, data: b }, b ? [b] : []); }) : null;
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) p?.catch(() => {});
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261224a').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
+                    import('./wave/main.js?v=20261224b').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
                 } catch (e) {
                     if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
                     fail(e?.message ?? e);

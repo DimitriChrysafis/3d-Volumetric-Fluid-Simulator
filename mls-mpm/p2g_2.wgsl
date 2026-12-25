@@ -705,7 +705,7 @@ fn p2g_2_sub0(
         let fb = loadFrac(pb);
         let fc = loadFrac(pc);
         let fd = loadFrac(pd);
-        let l = vec3u(cfa.cell - o);
+        let l = vec3u(vec3i(cfa.cell.x, cfa.cell.y, cfa.cell.z) - o);
         let lbase = l.x * 71u + l.y * 9u + l.z;
         let dens = densityQuad8(lbase, axisWeights(fa), axisWeights(fb), axisWeights(fc), axisWeights(fd));
         let aff_a = particleAffine(loadVelC(loadSub0Pid(pa)), fa, dens.x, inv_rest, four_dt_visc, four_dt_stiff);
@@ -723,7 +723,7 @@ fn p2g_2_sub0(
         let cfa = loadCellFrac(pa);
         let fa = cfa.frac;
         let fb = loadFrac(pb);
-        let l = vec3u(cfa.cell - o);
+        let l = vec3u(vec3i(cfa.cell.x, cfa.cell.y, cfa.cell.z) - o);
         let lbase = l.x * 71u + l.y * 9u + l.z;
         let wa = axisWeights(fa);
         var wb = axisWeights(fb);
@@ -902,7 +902,7 @@ fn p2g_2_sub1(
         let fb = loadFrac(pb);
         let fc = loadFrac(pc);
         let fd = loadFrac(pd);
-        let l = vec3u(cfa.cell - o + 1);
+        let l = vec3u(vec3i(cfa.cell.x, cfa.cell.y, cfa.cell.z) - o + 1);
         let lbase = l.x * 101u + l.y * 10u + l.z;
         let dens = densityQuad10(lbase, axisWeights(fa), axisWeights(fb), axisWeights(fc), axisWeights(fd));
         let aff_a = particleAffine(loadVelC(pa), fa, dens.x, inv_rest, four_dt_visc, four_dt_stiff);
@@ -920,7 +920,7 @@ fn p2g_2_sub1(
         let cfa = loadCellFrac(pa);
         let fa = cfa.frac;
         let fb = loadFrac(pb);
-        let l = vec3u(cfa.cell - o + 1);
+        let l = vec3u(vec3i(cfa.cell.x, cfa.cell.y, cfa.cell.z) - o + 1);
         let lbase = l.x * 101u + l.y * 10u + l.z;
         let wa = axisWeights(fa);
         var wb = axisWeights(fb);

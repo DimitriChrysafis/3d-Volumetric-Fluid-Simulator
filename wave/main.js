@@ -10,7 +10,7 @@ const scene={
 }[query.get('scene')];
 const boot=window.__waveBoot;
 delete window.__waveBoot;
-const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261224a',import.meta.url),{type:'module'});
+const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261224b',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
@@ -67,10 +67,11 @@ const ready=(boot?boot.metaP:new Promise((resolve,reject)=>{onMeta=resolve;failM
 });
 if(boot) {
   boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
-  chunk0Gate=boot.chunk0P?boot.chunk0P.catch(()=>null).finally(()=>{chunk0Gate=null;}):null;
+  let gateTimer;
+  chunk0Gate=boot.chunk0P?Promise.race([boot.chunk0P.catch(()=>null),new Promise(r=>{gateTimer=setTimeout(()=>{if(!failed) worker.postMessage({chunk:-1,data:null});r();},500);})]).finally(()=>{clearTimeout(gateTimer);chunk0Gate=null;}):null;
 } else {
   worker.postMessage({base:new URL(query.get('data')??new URL(scene.data,import.meta.url),location.href).href});
-  worker.postMessage({shapes:new URL('./assets/shapes.gz',import.meta.url).href});
+  worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
 }
 
 const camera=new Camera(canvas),fov=.66;
@@ -124,7 +125,7 @@ camera.onLockError=()=>{
 function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
   if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
   pending.add(k);
-  if(chunk0Gate&&meta.table[k][0]===0) {const g=gen;chunk0Gate.then(()=>{if(!failed&&g===gen&&pending.has(k)) worker.postMessage({gen:g,frames:[k],prefetch});});}
+  if(chunk0Gate&&k===0) {const g=gen;chunk0Gate.then(()=>{if(!failed&&g===gen&&pending.has(k)) worker.postMessage({gen:g,frames:[k],prefetch});});}
   else worker.postMessage({gen,frames:[k],prefetch});
 }
 function resize() {
@@ -205,13 +206,14 @@ function tick(now) {
   const playing=!settings.paused&&!scrub;
   if(!playing&&!waiting.length&&inFlight>0&&!camera.dirty) return;
   let step=0;
-  if(playing) {
+  const firstOnly=playing&&!manual&&t===0&&!gpu.has(1)&&!cache.has(1);
+  if(playing&&!firstOnly) {
     step=dt*settings.speed;
     if(t+step>=duration()) {gpu.reset();t=shown=0;idle=0;}
   }
-  const next=t+step,k=frame(next),needNext=playing||next*meta.fps-k>=1e-5;
+  const next=t+step,k=frame(next),needNext=(playing&&!firstOnly)||next*meta.fps-k>=1e-5;
   want(k,undefined,playing);
-  if(needNext) want(k+1,undefined,playing);
+  if(playing||needNext) want(k+1,undefined,playing);
   if(playing) for(let i=2;i<14;i++) want((k+i)%meta.frames,undefined,true);
   if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {loading(true);return;}
   loading(false);

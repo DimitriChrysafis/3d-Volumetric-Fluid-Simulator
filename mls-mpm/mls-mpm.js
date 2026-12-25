@@ -459,10 +459,10 @@ fn packCMatH(b0: vec3<f16>, b1: vec3<f16>, b2: vec3<f16>) -> vec3<u32> {
     let m = max(abs(b0), max(abs(b1), abs(b2)));
     let max_b = max(m.x, max(m.y, m.z));
     let valid = max_b >= 1e-4h;
-    let bits = bitcast<u32>(vec2<f16>(max_b, 0.0h));
+    let bits = pack2x16float(vec2f(f32(max_b), 0.0));
     let e16 = min((bits + 0x03FFu) >> 10u, 29u);
     let exp = select(0u, e16 + 114u, valid);
-    let inv_h = select(0.0h, bitcast<vec2<f16>>((30u - e16) << 10u).x, valid);
+    let inv_h = select(0.0h, f16(bitcast<f32>((142u - e16) << 23u)), valid);
     let s0 = b0 * inv_h;
     let s1 = b1 * inv_h;
     let s2 = b2 * inv_h;

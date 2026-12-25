@@ -9,10 +9,27 @@ function f16(v) {
 async function decodeShapes(gz) {
   const ds=new DecompressionStream('gzip'),w=ds.writable.getWriter();
   w.write(gz).catch(()=>{}); w.close().catch(()=>{});
-  const bytes=new Uint8Array(await new Response(ds.readable).arrayBuffer()),n=bytes.length/2,row=128;
-  const hasF16=typeof Float16Array!=='undefined',shapes=hasF16?new Float16Array(n):new Uint16Array(n),u16=hasF16?new Uint16Array(shapes.buffer):shapes;
-  if(hasF16) for(let i=0;i<n;i+=row) for(let j=i,v=0;j<i+row;j++) {v=(v+(bytes[j]|bytes[n+j]<<8))<<16>>16;shapes[j]=v/8192;}
-  else for(let i=0;i<n;i+=row) for(let j=i,v=0;j<i+row;j++) {v=(v+(bytes[j]|bytes[n+j]<<8))<<16>>16;u16[j]=f16(v);}
+  const bytes=new Uint8Array(await new Response(ds.readable).arrayBuffer()),row=128;
+  const pad=row+1,slice=pad*pad,vol=row**3,count=bytes.length/vol|0,n=count*vol;
+  const bad=()=>Error('The shape file is damaged');
+  if(!count||((bytes.length-n)&1)) throw bad();
+  const deltas=new Int8Array(bytes.buffer,0,n),esc=new Int16Array(bytes.buffer,n);
+  const u16=new Uint16Array(n),lut=new Uint16Array(1639);
+  for(let v=-819;v<=819;v++) lut[v+819]=f16(v);
+  let prev=new Int16Array(slice),cur=new Int16Array(slice),ep=0;
+  for(let at=0;at<n;prev.fill(0)) for(let z=0;z<row;z++) {
+    const p0=prev,c0=cur;
+    for(let y=1;y<=row;y++) for(let q=y*pad+1,v=0,prevCol=0,x=0;x<row;x++,q++,at++) {
+      const col=c0[q-pad]+p0[q]-p0[q-pad],p=Math.max(-819,Math.min(819,v+col-prevCol));
+      prevCol=col;
+      const d=deltas[at];
+      v=d===-128?(ep<esc.length?p+esc[ep++]:999):p+d;
+      if(v<-819||v>819) throw bad();
+      c0[q]=v; u16[at]=lut[v+819];
+    }
+    prev=c0; cur=p0;
+  }
+  if(ep!==esc.length) throw bad();
   const reachNorm=Array.from({length:n/row**3},(_,s)=>{
     const at=s*row**3; let cx=0,cy=0,cz=0,many=0,far=0;
     for(let pass=0;pass<2;pass++) for(let i=0;i<row**3;i+=7) if(u16[at+i]>0x8000) {
@@ -21,27 +38,41 @@ async function decodeShapes(gz) {
     }
     return Math.sqrt(far)/row;
   });
+  if(reachNorm.length===3) reachNorm.push(0.5/1.24);
   postMessage({shapes:u16,reachNorm},[u16.buffer]);
 }
 
-async function inflate(data,size,out=new Uint8Array(size)) {
+async function inflate(data) {
   const stream=new DecompressionStream('deflate'),writer=stream.writable.getWriter();
   writer.write(data).catch(()=>{});
   writer.close().catch(()=>{});
-  const reader=stream.readable.getReader();
+  const reader=stream.readable.getReader(),parts=[];
   let at=0;
   for(;;) {
     const {done,value}=await reader.read();
     if(done) break;
-    out.set(value,at);
+    parts.push(value);
     at+=value.length;
   }
-  if(at!==size) throw Error('A wave frame is incomplete');
+  if(parts.length===1&&parts[0].byteLength===parts[0].buffer.byteLength) return parts[0].buffer;
+  const out=new Uint8Array(at);
+  for(let i=0,p=0;i<parts.length;i++) {out.set(parts[i],p);p+=parts[i].length;}
   return out.buffer;
+}
+function initMeta(m) {
+  const g=m.group||30,v=new Int32Array(8);
+  let off=0;
+  if(m.packed) m.table=Array.from({length:m.frames},(_,k)=>{
+    if(k%g===0) off=0;
+    const p=m.packed.map((c,i)=>(v[i]+=c[k])),row=[k/g|0,off,p];
+    off+=p.reduce((a,b)=>a+b,0);
+    return row;
+  });
+  meta=m;
 }
 function chunk(i) {
   if(!chunks.has(i)) {
-    const name=String(i).padStart(3,'0'),stop=new AbortController();
+    const name=i<0?'first':String(i).padStart(3,'0'),stop=new AbortController();
     const data=fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'}).then(r=>{
       if(!r.ok) throw Error('Could not load wave chunk '+name);
       return r.arrayBuffer();
@@ -53,7 +84,7 @@ function chunk(i) {
   return chunks.get(i).data;
 }
 function drop(test) {
-  for(const [i,e] of chunks) if(test(i,e)) {chunks.delete(i);e.stop.abort();}
+  for(const [i,e] of chunks) if(e&&test(i,e)) {chunks.delete(i);e.stop.abort();}
 }
 async function ahead(c) {
   const n=meta.chunks.length;
@@ -98,18 +129,28 @@ function part3(v) {
   return (v|v>>>16)&1023;
 }
 async function frame(k,g) {
-  const [c,offset,packed,sizes]=meta.table[k];
-  const data=await chunk(c);
+  const [c,offset,packed]=meta.table[k],need=packed.reduce((a,b)=>a+b,0);
+  const unpack=buf=>{let at=offset; return Promise.all(packed.map(n=>{const part=new Uint8Array(buf,at,n);at+=n;return inflate(part);}));};
+  const useFirst=k===0&&meta.first&&!chunks.get(0)?.done&&chunks.get(-1)!==null;
+  let parts;
+  try {
+    const late=new Promise((_,no)=>{if(useFirst) setTimeout(no,500,Error('first.wave is late'));});
+    const data=await Promise.race([chunk(useFirst?-1:c),late]);
+    if(g!==gen) return;
+    ahead(c);
+    if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
+    parts=await unpack(data);
+  } catch(e) {
+    if(!useFirst||g!==gen) throw e;
+    chunks.set(-1,null);
+    const data=await chunk(0);
+    if(g!==gen) return;
+    parts=await unpack(data);
+  }
   if(g!==gen) return;
-  ahead(c);
-  const low=sizes[4],nb=low/meta.wide/2,coeff=new Uint8Array((nb*(meta.wide+meta.total)+3)&~3);
-  let at=offset;
-  const [head,soft,runs,birth,,high,motion,sign]=await Promise.all(packed.map((n,i)=>{
-    const part=new Uint8Array(data,at,n);
-    at+=n;
-    return inflate(part,sizes[i],i===4?coeff.subarray(0,low):undefined);
-  }));
-  if(g!==gen) return;
+  const [head,soft,runs,birth,lowBuf,high,motion,sign]=parts;
+  const low=lowBuf.byteLength,nb=low/meta.wide/2,coeff=new Uint8Array((nb*(meta.wide+meta.total)+3)&~3);
+  coeff.set(new Uint8Array(lowBuf));
   const [,births,total]=new Uint32Array(head,0,3);
   const pad=new Float32Array(head,12,1)[0],pose=new Float32Array(head,16);
   const dims=meta.field.map(v=>v/8),bricks=dims[0]*dims[1]*dims[2];
@@ -180,18 +221,19 @@ async function frame(k,g) {
   postMessage({gen,k,births,total,pad,pose,bend,table,wet,coeff,flow,far,born},[pose.buffer,bend.buffer,table.buffer,wet.buffer,coeff.buffer,flow.buffer,far.buffer,born.buffer]);
 }
 onmessage=({data})=>{
-  if(data.meta) meta=data.meta;
-  else if(data.chunk!==undefined) {if(!chunks.has(data.chunk)) chunks.set(data.chunk,{data:Promise.resolve(data.data),stop:new AbortController(),done:true});}
-  else if(data.shapesGz) decodeShapes(data.shapesGz).catch(e=>postMessage({shapesError:e?.message??String(e)}));
-  else if(data.shapes) fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes.gz');return r.arrayBuffer();}).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message??String(e)}));
+  if(data.meta) initMeta(data.meta);
+  else if(data.chunk!==undefined) {if(!chunks.has(data.chunk)) chunks.set(data.chunk,data.data?{data:Promise.resolve(data.data),stop:new AbortController(),done:true}:null);}
+  else if(data.shapesGz) decodeShapes(data.shapesGz).catch(e=>postMessage({shapesError:e?.message||'The shape file is damaged'}));
+  else if(data.shapes) fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes3.gz');return r.arrayBuffer();}).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message||'Could not load shapes3.gz'}));
   else if(data.base) {
-    fetch(data.base+'wave.json',{cache:'no-cache'}).then(async r=>{
+    const list=name=>fetch(data.base+name,{cache:'no-cache'});
+    list('frames.json').then(r=>r.ok?r:list('wave.json')).then(async r=>{
       if(!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.');
-      meta={...await r.json(),base:data.base};
+      initMeta({...await r.json(),base:data.base});
       postMessage({meta});
     }).catch(e=>postMessage({error:e.message}));
   } else if(data.preload!==undefined) {
-    chunk(meta.table[data.preload][0]);
+    chunk(data.preload===0&&meta.first&&chunks.get(-1)!==null?-1:meta.table[data.preload][0]).catch(()=>{});
   } else {
     if(data.prefetch!==undefined) prefetch=data.prefetch;
     if(data.gen!==gen) {
@@ -200,6 +242,6 @@ onmessage=({data})=>{
       focus=meta.table[data.frames[0]][0];
       drop((i,e)=>!e.done&&(i-focus+n)%n>6);
     }
-    for(const k of data.frames) frame(k,gen).catch(e=>{if(data.gen===gen) postMessage({error:e.message});});
+    for(const k of data.frames) frame(k,gen).catch(e=>{if(data.gen===gen) postMessage({error:e?.message||'Could not decode wave frame'});});
   }
 };

@@ -177,12 +177,15 @@ def build(lib):
             share += table[-1][2]
             many += nb
             blob += b''.join(data)
+            if k == 0:
+                (target/'first.wave').write_bytes(blob)
             if k % group == group-1 or k == len(index)-1:
                 (target/f'{len(names):03}.wave').write_bytes(blob)
                 names.append(len(blob))
                 blob = b''
-    meta.update({'step': step, 'tilt': tilt, 'calm': calm, 'factor': factor, 'wide': wide, 'total': total, 'bend': bend, 'brisk': brisk, 'frames': len(index), 'table': table, 'chunks': names})
-    (target/'wave.json').write_text(json.dumps(meta, separators=(',', ':')))
+    packed = [[table[0][2][i]]+[table[k][2][i]-table[k-1][2][i] for k in range(1, len(table))] for i in range(8)] if table else []
+    meta.update({'step': step, 'tilt': tilt, 'calm': calm, 'factor': factor, 'wide': wide, 'total': total, 'bend': bend, 'brisk': brisk, 'frames': len(index), 'first': 1, 'group': group, 'packed': packed, 'chunks': names})
+    (target/'frames.json').write_text(json.dumps(meta, separators=(',', ':')))
     print(len(index), 'frames', sum(names)/1e6, 'MB', many/len(index), 'bricks')
     print(dict(zip(['pose', 'bend', 'runs', 'births', 'low', 'high', 'flow', 'sign'], (share/len(index)/1e3).round(2))), 'KB per frame')
 

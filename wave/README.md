@@ -32,7 +32,7 @@ cd wave
 out=$HOME/Developer/wave-bakes
 bash bake/build.sh $out/build
 python3 bake/sky.py path/to/sky.hdr assets/sky.webp $out/terrain
-python3 bake/shapes.py path/to/bunny.obj path/to/dragon.obj $out/shapes.sdf assets/shapes.gz
+python3 bake/shapes.py path/to/bunny.obj path/to/dragon.obj $out/shapes.sdf assets/shapes3.gz
 $out/build/bake dir=$out/final shapes=$out/shapes.sdf dx=.02
 python3 bake/pack.py $out/final data
 $out/build/bake scene=dam dir=$out/dam shapes=$out/shapes.sdf dx=.0379 every=10 seconds=60

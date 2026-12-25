@@ -1,4 +1,5 @@
-import gzip, sys
+import gzip, shutil, subprocess, sys
+from pathlib import Path
 import igl, numpy as np, trimesh
 from scipy.ndimage import map_coordinates
 bunny, dragon, target, asset = sys.argv[1:]
@@ -44,8 +45,15 @@ fields = [d.reshape(n, n, n).astype('<f4') for d in (solid(bunny), solid(dragon)
 np.array(fields).tofile(target)
 m = 128
 at = np.stack(np.meshgrid(*[(np.arange(m)+.5)/m*n-.5]*3, indexing='ij'))
-small = np.array([map_coordinates(d, at, order=1, mode='nearest') for d in fields])
-v = np.rint(np.clip(small, -.1, .1)*8192).astype('<i2')
-v = np.diff(v, prepend=0, axis=-1).astype('<u2')
-with gzip.open(asset, 'wb', 9) as f:
-    f.write((v & 255).astype('u1').tobytes()+(v >> 8).astype('u1').tobytes())
+small = np.array([map_coordinates(d, at, order=1, mode='nearest') for d in fields[:3]])
+v = np.rint(np.clip(small, -.1, .1)*8192).astype('<i4')
+q = np.pad(v, ((0, 0), (1, 0), (1, 0), (1, 0)))
+p = q[:, 1:, 1:, :-1]+q[:, 1:, :-1, 1:]+q[:, :-1, 1:, 1:]-q[:, 1:, :-1, :-1]-q[:, :-1, 1:, :-1]-q[:, :-1, :-1, 1:]+q[:, :-1, :-1, :-1]
+r = v-np.clip(p, -819, 819)
+esc = (r <= -128) | (r > 127)
+payload = np.where(esc, -128, r).astype('i1').tobytes()+r[esc].astype('<i2').tobytes()
+if shutil.which('libdeflate-gzip'):
+    Path(asset).write_bytes(subprocess.check_output(['libdeflate-gzip', '-12', '-c'], input=payload))
+else:
+    with gzip.open(asset, 'wb', 9) as f:
+        f.write(payload)

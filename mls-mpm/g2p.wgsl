@@ -671,7 +671,7 @@ fn g2p_sub0(
         for (var p = start + lid; p < end; p += 128u) {
             let raw = pos_buf[p];
             let pcd = unpackPosCellD(raw);
-            let l = vec3u(pcd.cell - o);
+            let l = vec3u(vec3i(pcd.cell.x, pcd.cell.y, pcd.cell.z) - o);
             let r = tileOut(gather8(l.x * 65u + l.y * 8u + l.z, tileWeights(pcd.d)), pcd.d);
             let c = g2pFinish(p, raw, pcd.pos, r, wg_flags, env, write_speed, true, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
@@ -827,7 +827,7 @@ fn prepareSub1(lid: u32, e: u32, orig: u32) -> Sub1Tile {
 fn advanceSub1(p: u32, tile: Sub1Tile, speed_w: bool, q_seed: u32) -> vec3u {
     let raw = pos_buf[p];
     let pcd = unpackPosCellD(raw);
-    let l = vec3u(pcd.cell - tile.origin + 1);
+    let l = vec3u(vec3i(pcd.cell.x, pcd.cell.y, pcd.cell.z) - vec3i(tile.origin.x, tile.origin.y, tile.origin.z) + 1);
     var r: G2POut;
     if (all(l < vec3u(8u))) {
         r = tileOut(gather10(l.x * 101u + l.y * 10u + l.z, tileWeights(pcd.d)), pcd.d);
@@ -924,7 +924,7 @@ fn g2p_sub1_hist(
     let start = ab.y;
     let end = ab.z;
     let tile = prepareSub1(lid, e, ab.w);
-    let b0_u = (vec3u(tile.origin + 3) * 10923u) >> vec3u(16u);
+    let b0_u = (vec3u(vec3i(tile.origin.x, tile.origin.y, tile.origin.z) + 3) * 10923u) >> vec3u(16u);
     let b0_lo = b0_u * 6u;
     var lmin = vec3u(1023u);
     var lmax = vec3u(0u);
