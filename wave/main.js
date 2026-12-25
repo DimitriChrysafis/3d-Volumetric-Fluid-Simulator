@@ -1,4 +1,5 @@
 import { Camera } from '../camera.js?v=20261222a';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261222a';
 import { renderer } from './gpu.js?v=20261224a';
 
 const $=id=>document.getElementById(id);
@@ -13,16 +14,25 @@ const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261224a',import.m
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
+const LEVELS=[1,.88,.75,.65,.55,.45];
+const qsRaw=Number(query.get('scale'));
+let useQs=query.has('scale')&&Number.isFinite(qsRaw)&&qsRaw>0;
 const settings={
   scale:'Auto',time:0,speed:1,paused:query.get('play')==='0',
   camera:'orbit',fly:120,restart:()=>seek(0),view:home,
 };
-let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,slow=0,quick=0,hold=16,raised=false,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0;
-let gui={},moved=true,hint='',hintTimer,chunk0Gate,skyP,pausedBusy=false;
+const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
+let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0;
+let gui={},moved=true,hint='',hintTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
+function stopRaf() {
+  if(!raf) return;
+  cancelAnimationFrame(raf);
+  raf=0; wakeSkip=true;
+}
 function fail(e) {
   if(failed) return;
-  failed=true;
+  failed=true; stopRaf();
   if(boot) boot.dead=true;
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
   worker.terminate(); note('');
@@ -42,7 +52,7 @@ const onMsg=data=>{
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
   else if('shapesError' in data) {const r=failShapes;onShapes=failShapes=null;r?.(Error(data.shapesError));}
   else if(data.error) {if(failMeta) {const r=failMeta;onMeta=failMeta=null;r(Error(data.error));} else fail(Error(data.error));}
-  else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);}
+  else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);wake();}
 };
 worker.onmessage=({data})=>onMsg(data);
 worker.onerror=()=>{const e=Error('Could not load decode.js');if(failMeta||failShapes) {const fm=failMeta,fs=failShapes;onMeta=failMeta=onShapes=failShapes=null;fm?.(e);fs?.(e);} else fail(e);};
@@ -63,9 +73,12 @@ if(boot) {
 }
 
 const camera=new Camera(canvas),fov=.66;
+const needLoop=()=>!settings.paused||scrub||!!warming||goal!==undefined||waiting.length>0||needResize||isCameraMoving(camera)||idle<106;
+const wake=()=>{if(started&&!failed&&!document.hidden&&!raf) raf=requestAnimationFrame(tick);};
 function home() {
   const far=Math.max(1,1.75*innerHeight/innerWidth);
   camera.reset(canvas,scene.far*far*units,scene.target.map(v=>v*units),fov,.5,-.1);
+  idle=0; wake();
 }
 function view(dt) {
   camera.update(dt);
@@ -98,6 +111,7 @@ camera.onStateChange=()=>{
   settings.fly=Math.round(camera.flyBaseSpeed);
   gui.fly?.updateDisplay();
   hud();
+  if(camera.dirty) {idle=0;wake();}
 };
 camera.onLockError=()=>{
   hint='Click canvas to immerse cursor (or drag to look) · Arrows fly · V orbit';
@@ -113,12 +127,16 @@ function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
   else worker.postMessage({gen,frames:[k],prefetch});
 }
 function resize() {
-  const fixed=Number(query.get('scale'))||scales[settings.scale],full=Math.min(devicePixelRatio,2);
-  const cw=Math.round(innerWidth*full),ch=Math.round(innerHeight*full);
-  if(canvas.width!==cw||canvas.height!==ch) {canvas.width=cw;canvas.height=ch;camera.setProjection(canvas,fov);}
+  if(innerWidth<1||innerHeight<1) return;
+  const fixed=useQs?Math.max(.25,Math.min(2,qsRaw)):scales[settings.scale],full=Math.min(devicePixelRatio||1,2);
+  const cw=Math.max(1,Math.round(innerWidth*full)),ch=Math.max(1,Math.round(innerHeight*full));
+  const changed=canvas.width!==cw||canvas.height!==ch;
+  if(changed) {canvas.width=cw;canvas.height=ch;camera.setProjection(canvas,fov);}
   const cap=fixed?1:Math.min(1,Math.sqrt(3.4e6/(innerWidth*innerHeight*full*full)));
-  const d=query.has('scale')?fixed:full*(fixed||quality*cap);
-  gpu.resize(Math.round(innerWidth*d/8)*8,Math.round(innerHeight*d/8)*8,cw,ch);
+  const d=useQs?fixed:full*(fixed||quality*cap);
+  const rw=Math.max(8,Math.round(innerWidth*d/8)*8),rh=Math.max(8,Math.round(innerHeight*d/8)*8);
+  if(changed||rw!==lastRW||rh!==lastRH) {lastRW=rw;lastRH=rh;idle=0;}
+  gpu.resize(rw,rh,cw,ch);
 }
 const duration=()=>(meta.frames-1)/meta.fps;
 const frame=t=>Math.min(meta.frames-2,Math.floor(t*meta.fps));
@@ -132,8 +150,9 @@ function seek(v,lead=75) {
   gen++;
   cache.clear();
   pending.clear();
+  idle=0; gov.reset(false); wake();
 }
-function drag(v) {scrub=true;goal=v;}
+function drag(v) {scrub=true;goal=v;idle=0;wake();}
 function release(v) {
   scrub=false;
   seek(v);
@@ -143,6 +162,12 @@ function setPaused(v) {
   settings.paused=v;
   gui.pause?.updateDisplay();
   gui.time?.updateDisplay();
+  if(!v) {frames=0;since=performance.now();gov.reset(false);wake();}
+}
+function applyAuto(next) {
+  quality=LEVELS[next];
+  needResize=true;
+  wake();
 }
 function note(text) {$('particle-counter').textContent=text;}
 function warm() {
@@ -162,24 +187,26 @@ function warm() {
   return true;
 }
 function loading(v) {
-  if(v) {frames=0;since=lastTime;}
+  if(v) {frames=0;since=lastTime;gov.skipNext();}
   if(v!==busy) {busy=v;note(v?'Loading':'');}
 }
 function tick(now) {
-  if(failed) return;
-  requestAnimationFrame(tick);
-  const dt=manual||Math.min(.1,(now-lastTime)/1000);
+  raf=0;
+  if(failed||document.hidden) return;
+  if(needResize) {needResize=false;resize();}
+  const rawDt=now-lastTime;
   lastTime=now;
-  if(document.hidden) return;
+  const dt=manual||(wakeSkip?1/60:Math.min(.1,rawDt/1000));
+  wakeSkip=false;
   if(goal!==undefined&&!warming) seek(goal,2);
-  if(warming&&!warm()) {loading(true);return;}
+  if(warming&&!warm()) {loading(true);if(cache.has(warming.k)) wake();return;}
   if(manual&&!waiting.length) return;
   const playing=!settings.paused&&!scrub;
-  if(!playing&&!waiting.length&&pausedBusy&&!camera.dirty) return;
+  if(!playing&&!waiting.length&&inFlight>0&&!camera.dirty) return;
   let step=0;
   if(playing) {
     step=dt*settings.speed;
-    if(t+step>=duration()) {gpu.reset();t=shown=0;}
+    if(t+step>=duration()) {gpu.reset();t=shown=0;idle=0;}
   }
   const next=t+step,k=frame(next),needNext=playing||next*meta.fps-k>=1e-5;
   want(k,undefined,playing);
@@ -194,42 +221,42 @@ function tick(now) {
   t=next;
   shown=k;
   for(const i of cache.keys()) if((i<=k||i>k+20)&&!(i<14&&k>meta.frames-20)) cache.delete(i);
+  const autoActive=settings.scale==='Auto'&&!useQs&&playing&&!manual;
+  const panicNext=gov.frame(rawDt,now,autoActive);
+  if(panicNext>=0) applyAuto(panicNext);
   const eye=view(dt);
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
-  const measure=profile||playing&&now-since>250&&(slow>0||quality<1&&quick>=hold-1);
-  gpu.render({measure,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,shutter:step?1/120*settings.speed:0});
-  if(!playing&&!waiting.length) {pausedBusy=true;gpu.dev.queue.onSubmittedWorkDone().then(()=>{pausedBusy=false;},()=>{pausedBusy=false;});}
-  frames++;
-  if(playing) {settings.time=t;if(frames%6===0) gui.time?.updateDisplay();}
+  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,shutter:step?1/120*settings.speed:0});
+  if(autoActive||(!playing&&!waiting.length)) {
+    const subAt=inFlight===0?performance.now():0;
+    inFlight++;
+    gpu.dev.queue.onSubmittedWorkDone().then(()=>{
+      inFlight=Math.max(0,inFlight-1);
+      if(subAt) gov.noteIdle(performance.now()-subAt,performance.now());
+      if(!inFlight&&needLoop()) wake();
+    },()=>{inFlight=Math.max(0,inFlight-1);});
+  }
+  if(playing) {frames++;settings.time=t;if(frames%6===0) gui.time?.updateDisplay();}
   for(const r of waiting.splice(0)) r();
-  if(now-since>500) {
+  if(playing&&now-since>500) {
     fps=frames*1000/(now-since);
     frames=0; since=now;
     $('fps-badge').textContent=Math.round(fps)+' FPS';
-    if(settings.scale==='Auto'&&!query.has('scale')&&playing&&!manual) {
-      const load=Object.values(gpu.ms).reduce((a,b)=>a+b,0);
-      slow=fps<57?slow+1:0;
-      quick=fps>58?quick+1:0;
-      if(quick>8) raised=false;
-      if(slow>1&&quality>.45&&!(load>0&&load<12)) {
-        hold=raised?Math.min(128,hold*2):16;
-        quality=Math.max(.45,quality*Math.sqrt(Math.max(.5,fps/63)));
-        slow=0; raised=false; resize();
-      }
-      if(quick>hold&&quality<1) {
-        quick=0; raised=!(load>11);
-        if(raised) {quality=Math.min(1,quality*1.12);resize();}
-      }
-    }
+    const winNext=gov.window(now,autoActive);
+    if(winNext>=0) applyAuto(winNext);
   }
+  const moving=moved||isCameraMoving(camera);
+  idle=(!playing&&!moving&&!warming&&goal===undefined)?idle+1:0;
+  if(needLoop()) wake();
+  else wakeSkip=true;
 }
 function panel() {
   const g=new window.dat.GUI({width:235}),focus=()=>camera.focusCanvas();
   gui.time=g.add(settings,'time',0,duration(),.01).name('Timeline (s)').onChange(drag).onFinishChange(release);
   g.add(settings,'speed',.05,2,.05).name('Speed (x)');
-  g.add(settings,'scale',Object.keys(scales)).name('Render Scale').onChange(()=>{quality=1;slow=quick=0;resize();focus();});
+  g.add(settings,'scale',Object.keys(scales)).name('Render Scale').onChange(()=>{useQs=false;gov.setLevel(0);quality=1;needResize=true;idle=0;wake();focus();});
   g.add(settings,'restart').name('Restart (R)');
-  gui.pause=g.add(settings,'paused').name('Pause (P)').onChange(focus);
+  gui.pause=g.add(settings,'paused').name('Pause (P)').onChange(v=>{setPaused(v);focus();});
   gui.camera=g.add(settings,'camera',{'Orbit':'orbit','Free Fly':'fly'}).name('Camera (V)').onChange(setCamera);
   gui.fly=g.add(settings,'fly',10,400,5).name('Fly Speed').onChange(v=>{camera.setFlySpeed(v);focus();});
   g.add(settings,'view').name('Reset View');
@@ -245,11 +272,16 @@ try {
   const shapesReady=Promise.all([ready,shapesMsg]).then(([m,s])=>{m.reach=s.reachNorm.map(r=>r*2*m.half*1.12+.02);return s.shapes;});
   gpu=await renderer(canvas,ready,s,shapesReady,boot?.adapterP);
   if(failed) {gpu.dev.destroy();throw 0;}
+  const rawLook=gpu.look;
+  gpu.look=v=>{rawLook(v);idle=0;wake();};
   gpu.dev.lost.then(e=>fail(e.message||'The graphics device was lost. Reload the page.'));
   resize();
   home();
   camera.setFlySpeed(settings.fly);
-  addEventListener('resize',resize);
+  addEventListener('resize',()=>{needResize=true;gov.reset(true);wake();});
+  document.addEventListener('keydown',()=>{if(isCameraMoving(camera)) wake();},true);
+  addEventListener('mousemove',()=>{if(camera.dirty||camera.isLocked||camera.isDragging||camera.isPanning) wake();});
+  for(const ev of ['wheel','touchstart','touchmove']) canvas.addEventListener(ev,wake,{passive:true});
   if(query.get('hud')==='0') document.body.classList.add('bare');
   else {
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
@@ -262,7 +294,7 @@ try {
   });
   note('');
   const settle=async n=>{
-    for(let i=0;i<n;i++) await new Promise(r=>waiting.push(r));
+    for(let i=0;i<n;i++) await new Promise(r=>{waiting.push(r);wake();});
     await gpu.dev.queue.onSubmittedWorkDone();
   };
   window.wave={
@@ -279,10 +311,17 @@ try {
     look({eye,target}) {
       const d=eye.map((v,i)=>v-target[i]),r=Math.hypot(...d);
       camera.reset(canvas,r*units,target.map(v=>v*units),fov,Math.atan2(d[0],d[2]),-Math.asin(d[1]/r));
+      idle=0; wake();
     },
     setPaused,
     get fps() {return fps;},get time() {return t;},get size() {return [canvas.width,canvas.height,quality];},
   };
-  document.addEventListener('visibilitychange',()=>{frames=0;since=performance.now();});
-  requestAnimationFrame(now=>{lastTime=since=now;tick(now);});
+  document.addEventListener('visibilitychange',()=>{
+    frames=0; since=performance.now(); gov.reset(false);
+    if(document.hidden) stopRaf();
+    else if(needLoop()) wake();
+  });
+  addEventListener('pageshow',e=>{if(e.persisted&&!document.hidden) {gov.reset(false);idle=Math.min(idle,105);wake();}});
+  started=true;
+  if(!document.hidden) raf=requestAnimationFrame(now=>{lastTime=since=now;tick(now);});
 } catch(e) {fail(e);}

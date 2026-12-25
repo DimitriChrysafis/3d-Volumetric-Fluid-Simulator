@@ -5,7 +5,7 @@ const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTe
 const transient='TRANSIENT_ATTACHMENT' in GPUTextureUsage?GPUTextureUsage.TRANSIENT_ATTACHMENT:0;
 
 export async function renderer(canvas,meta,sky,shapes,adapter) {
-  let timing,half,dev,ctx,format,dead=false;
+  let timing,half,f16,dev,ctx,format,dead=false;
   const errors=[],levels=8;
   const cleanup=()=>{if(dead) return; dead=true; Promise.resolve(sky).then(s=>s?.close?.(),()=>{}); Promise.resolve(meta).catch(()=>{}); Promise.resolve(shapes).catch(()=>{}); dev?.destroy();};
   try {
@@ -16,8 +16,9 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       throw Error('This demo needs WebGPU read-write storage textures. Use a current browser.');
     timing=adapter.features.has('timestamp-query');
     half=adapter.features.has('texture-formats-tier1')?'r16float':'r32float';
+    f16=adapter.features.has('shader-f16')&&new URLSearchParams(location.search).get('f16')!=='0';
     const devP=adapter.requestDevice({
-      requiredFeatures:['float32-filterable','texture-formats-tier1','timestamp-query'].filter(f=>adapter.features.has(f)),
+      requiredFeatures:['float32-filterable','texture-formats-tier1','timestamp-query',...(f16?['shader-f16']:[])].filter(f=>adapter.features.has(f)),
       requiredLimits:{
         maxStorageBufferBindingSize:adapter.limits.maxStorageBufferBindingSize,
         maxBufferSize:adapter.limits.maxBufferSize,
@@ -91,7 +92,8 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const compute=(module,entryPoint,l='auto',constants)=>dev.createComputePipelineAsync({layout:l==='auto'?l:pipe(l),compute:{module,entryPoint,constants}});
   const draw=(module,l,targets,entry='fs',extra={})=>dev.createRenderPipelineAsync({
     layout:l==='auto'?l:pipe(l),vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:entry,targets},primitive:{topology:'triangle-list'},...extra});
-  const mBlend=module(code.blend(half)),mMain=module(shared,code.main),mFoam=module(shared,code.foam),mSettle=module(code.settle),mBloom=module(code.bloom),mShrink=module(code.shrink);
+  const f16Head=f16?'enable f16;\nalias hf=f16;\nalias h3=vec3<f16>;':'alias hf=f32;\nalias h3=vec3f;';
+  const mBlend=module(code.blend(half)),mMain=module(f16Head,shared,code.main),mFoam=module(shared,code.foam),mSettle=module(code.settle),mBloom=module(code.bloom),mShrink=module(code.shrink);
   const hdr={format:'rgba16float'};
   const pShrinkP=dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}});
   const skyUp=Promise.resolve(sky).then(img=>{
@@ -111,10 +113,24 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     }
     dev.queue.submit([enc.finish()]); return skyT;
   });
+  const shapeExt=[];
   const shapeReady=Promise.resolve(shapes).then(s=>{
     if(dead) return;
-    const bn=meta.grain,shapeT=tex([bn,bn,s.length/bn/bn],'r16float',T|D);
+    const bn=meta.grain,nS=s.length/bn**3,shapeT=tex([bn,bn,s.length/bn/bn],'r16float',T|D);
     dev.queue.writeTexture({texture:shapeT},s,{bytesPerRow:bn*2,rowsPerImage:bn},[bn,bn,s.length/bn/bn]);
+    for(let k=0;k<nS;k++) {
+      const at=k*bn**3;
+      let ex=0,ey=0,ez=0;
+      for(let z=0;z<bn;z+=2) for(let y=0;y<bn;y+=2) for(let x=0;x<bn;x+=2) {
+        const v=s[at+x+bn*(y+bn*z)];
+        if(v>=0x8000||v<=0x2800) {
+          ex=Math.max(ex,Math.abs(((x+.5)/bn*2-1)*meta.half));
+          ey=Math.max(ey,Math.abs(((y+.5)/bn*2-1)*meta.half));
+          ez=Math.max(ez,Math.abs(((z+.5)/bn*2-1)*meta.half));
+        }
+      }
+      shapeExt.push([ex+.035,ey+.035,ez+.035]);
+    }
     return shapeT;
   });
   const [pDecode,pFlow,pFillPhi,pBlend,pSpawn,pAdvance,pGather,pPhoton,pGround,pVolume,pMain,pSpray,pResolve,pDown,pUp,pShow,skyT,shapeT]=await Promise.all([
@@ -250,6 +266,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     const pKey=`${aSlot.k}:${aSlot.gen}:${bSlot.k}:${bSlot.gen}:${f}:${time}`;
     if(poseFullKey===pKey) return;
     poseFullKey=pKey;
+    const n3c=n3**3,singleA=f<1e-5||bSlot===aSlot,singleB=!singleA&&f>1-1e-5;
     scene[71]=0;
     meta.bodies.forEach((body,n)=>{
       const at=100+n*24,p=poseBuf;
@@ -259,9 +276,29 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       const early=Math.max(Math.min(0,time-body.start),g?body.v[1]/g:-1e3);
       const c=[0,1,2].map(i=>p[9+i]+body.v[i]*early);
       c[1]-=g*early*early/2;
-      scene.set([(b1*c2-c1*b2)/det,(c0*b2-b0*c2)/det,(b0*c1-c0*b1)/det,0],at);
-      scene.set([(c1*a2-a1*c2)/det,(a0*c2-c0*a2)/det,(c0*a1-a0*c1)/det,0],at+4);
-      scene.set([(a1*b2-b1*a2)/det,(b0*a2-a0*b2)/det,(a0*b1-b0*a1)/det,0],at+8);
+      let ex,ey,ez;
+      if(body.shape===3) {const r=0.5+0.002/body.size+0.005; ex=ey=ez=r;}
+      else {
+        const se=shapeExt[body.shape],baseOff=n*n3c*4,pad=0.002/body.size;
+        let bx=0,by=0,bz=0;
+        if(singleA||singleB) {
+          const src=singleB?b.bend:a.bend;
+          for(let i=baseOff,end=baseOff+n3c*4;i<end;i+=4) {
+            const x=Math.abs(src[i]),y=Math.abs(src[i+1]),z=Math.abs(src[i+2]);
+            if(x>bx) bx=x; if(y>by) by=y; if(z>bz) bz=z;
+          }
+        } else {
+          const sa=a.bend,sb=b.bend;
+          for(let i=baseOff,end=baseOff+n3c*4;i<end;i+=4) {
+            const x=Math.max(Math.abs(sa[i]),Math.abs(sb[i])),y=Math.max(Math.abs(sa[i+1]),Math.abs(sb[i+1])),z=Math.max(Math.abs(sa[i+2]),Math.abs(sb[i+2]));
+            if(x>bx) bx=x; if(y>by) by=y; if(z>bz) bz=z;
+          }
+        }
+        ex=se[0]+bx+pad; ey=se[1]+by+pad; ez=se[2]+bz+pad;
+      }
+      scene.set([(b1*c2-c1*b2)/det,(c0*b2-b0*c2)/det,(b0*c1-c0*b1)/det,ex],at);
+      scene.set([(c1*a2-a1*c2)/det,(a0*c2-c0*a2)/det,(c0*a1-a0*c1)/det,ey],at+4);
+      scene.set([(a1*b2-b1*a2)/det,(b0*a2-a0*b2)/det,(a0*b1-b0*a1)/det,ez],at+8);
       const reach=!g&&early<-1.6?0:body.size*meta.reach[body.shape];
       if(reach&&c[1]+reach>H) scene[71]=1;
       scene.set([...c,body.size,p[12],p[13],p[14],reach],at+12);

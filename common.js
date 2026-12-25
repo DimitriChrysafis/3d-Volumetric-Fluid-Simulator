@@ -71,3 +71,75 @@ export async function compileFirst(device, variants) {
   const [label, compile] = variants.at(-1);
   return compile(label);
 }
+
+export function isCameraMoving(c) {
+  const k = c.keys, v = c.velocity;
+  return c.dirty || k.forward || k.backward || k.left || k.right || k.up || k.down
+    || (c.mode === 'fly' && (v[0] !== 0 || v[1] !== 0 || v[2] !== 0));
+}
+
+export function createAutoGovernor({ count, slowNeed = 2, downMs = 20.5, upMs = 17.5, panicMs = 42, panicNeed = 6, stepMs = 2500, holdMin = 8, holdMax = 128, findNext }) {
+  let level = 0, ema = -1, warmMs = 0, slow = 0, fast = 0, panic = 0, skip = true;
+  let hold = holdMin, lastStep = -Infinity, lastPromo = -Infinity, floor = 0;
+  let idleMs = -1, idleAt = 0;
+  const nextOf = (cur, dir) => findNext ? findNext(cur, dir) : (cur + dir >= 0 && cur + dir < count ? cur + dir : -1);
+  const underBudget = (now) => idleMs > 0 && (now - idleAt) < 1500 && idleMs < Math.max(18, ema * 0.5);
+  const reset = (full = false) => {
+    ema = -1; warmMs = 0; slow = fast = panic = 0; skip = true; idleMs = -1; idleAt = 0;
+    if (full) { hold = holdMin; lastPromo = -Infinity; floor = 0; }
+  };
+  const stepTo = (next, now) => {
+    const prev = level;
+    level = Math.max(0, Math.min(count - 1, next));
+    if (level > prev) {
+      if (now - lastPromo <= 15000) { hold = Math.min(holdMax, hold * 2); floor = Math.max(floor, level); }
+      lastPromo = -Infinity;
+    } else if (level < prev) {
+      lastPromo = now;
+    }
+    lastStep = now;
+    reset(false);
+    return level;
+  };
+  return {
+    get level() { return level; },
+    setLevel(n) { level = Math.max(0, Math.min(count - 1, n)); reset(true); },
+    skipNext() { skip = true; },
+    reset,
+    noteIdle(ms, now) { if (ms > 0 && ms < 2000) { idleMs = ms; idleAt = now; } },
+    frame(rawDt, now, active) {
+      if (!active) { skip = true; return -1; }
+      if (skip) { skip = false; return -1; }
+      if (rawDt < 1) return -1;
+      const d = Math.min(rawDt, 200);
+      warmMs += d;
+      ema = ema < 0 ? d : ema + (d - ema) * (1 - Math.exp(-d / 350));
+      panic = d > panicMs ? panic + 1 : 0;
+      if (warmMs >= 1000 && panic >= panicNeed && (now - lastStep) >= 1200 && !underBudget(now)) {
+        const next = nextOf(level, 1);
+        panic = 0;
+        if (next >= 0) return stepTo(next, now);
+      }
+      return -1;
+    },
+    window(now, active) {
+      if (!active || warmMs < 1000 || ema < 0) return -1;
+      if (ema > downMs && !underBudget(now)) {
+        slow++; fast = Math.max(0, fast - 2);
+        if (slow >= slowNeed && (now - lastStep) >= stepMs) {
+          const next = nextOf(level, 1);
+          if (next >= 0) return stepTo(next, now);
+        }
+      } else if (ema < upMs) {
+        fast++; slow = 0;
+        if (fast >= hold && level > floor && (now - lastStep) >= stepMs) {
+          const prev = nextOf(level, -1);
+          if (prev >= floor) return stepTo(prev, now);
+        }
+      } else {
+        slow = 0; fast = Math.max(0, fast - 1);
+      }
+      return -1;
+    },
+  };
+}

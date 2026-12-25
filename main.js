@@ -2,7 +2,7 @@ import { Camera } from './camera.js?v=20261222a';
 import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261222a';
 import { FluidRenderer } from './render/fluidRender.js?v=20261222a';
 import { GpuProfiler } from './profiler.js?v=20261216b';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader } from './common.js?v=20261222a';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261222a';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -14,18 +14,19 @@ import {
 
 const AUTO_LEVELS = [
   { scale: 1.0, fastSmooth: false },
-  { scale: 0.85, fastSmooth: false },
+  { scale: 1.0, fastSmooth: true },
+  { scale: 0.85, fastSmooth: true },
   { scale: 0.75, fastSmooth: true },
   { scale: 0.625, fastSmooth: true },
   { scale: 0.50, fastSmooth: true },
 ];
 
 function normalizeRenderScale(raw) {
-  const s = String(raw).trim().toLowerCase();
-  if (s === 'auto') return 'Auto';
-  if (s === '0.5' || s === '0.5x') return '0.5x';
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === '1' || s === '1.0' || s === '1.0x') return '1.0x';
   if (s === '0.75' || s === '0.75x') return '0.75x';
-  return '1.0x';
+  if (s === '0.5' || s === '0.5x') return '0.5x';
+  return 'Auto';
 }
 
 function canvasLimits(device, gpuCaps) {
@@ -39,24 +40,11 @@ function canvasLimits(device, gpuCaps) {
 }
 
 function computeCanvasBackingSize(canvas, limits, scaleMode, autoScale = 1.0) {
-  const { maxSingleBuf, maxDim, vramTier, isMobile } = limits;
-  const rawDpr = window.devicePixelRatio || 2.0;
+  const { maxSingleBuf, maxDim } = limits;
+  const effDpr = Math.min(window.devicePixelRatio || 2.0, 3.0);
   const cssW = Math.max(1, canvas.clientWidth || window.innerWidth || 1);
   const cssH = Math.max(1, canvas.clientHeight || window.innerHeight || 1);
-  let effDpr = Math.min(rawDpr, 3.0);
-  let scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
-  if (scaleMode === 'Auto') {
-    let tierPx = 16.0e6;
-    if (vramTier === 'Mid') {
-      effDpr = Math.min(rawDpr, 2.0);
-      tierPx = 4.5e6;
-    } else if (vramTier === 'Compact') {
-      effDpr = Math.min(rawDpr, 1.5);
-      tierPx = isMobile ? 1.5e6 : 2.5e6;
-    }
-    const uncappedPx = (effDpr * cssW) * (effDpr * cssH);
-    if (uncappedPx > tierPx) scale = Math.sqrt(tierPx / uncappedPx);
-  }
+  const scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
   let width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
   let height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
   if (scaleMode === 'Auto' && autoScale < 1.0) {
@@ -343,6 +331,11 @@ export async function main(adapter) {
 
     const camera = new Camera(canvas);
 
+    let started = false, rafId = 0, lost = false, captureMode = false, pendingResize = false, wakeSkip = true;
+    const needsLoop = () => !settings.isPaused || pendingResize || isCameraMoving(camera) || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid);
+    const scheduleFrame = () => { if (started && !rafId && !lost && !captureMode && !document.hidden) rafId = requestAnimationFrame(frame); };
+    const stopFrame = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; wakeSkip = true; } };
+
     let slopeDeg = DEFAULT_SLOPE_DEG;
     let flumeTrig = slopeTrig(slopeDeg);
 
@@ -361,21 +354,19 @@ export async function main(adapter) {
 
     const adaptiveEnabled = urlParams.get('adaptive') !== '0';
     let userTouchedFastSmooth = urlParams.has('fastSmooth');
-    let autoLevel = 0;
-    let autoWarmupFrames = 0;
-    let frameMsEma = -1;
-    let slowWindows = 0;
-    let fastWindows = 0;
-    let lastAutoStepMs = 0;
-    let skipNextRawSample = true;
-
-    function resetAutoGovernor() {
-      slowWindows = 0;
-      fastWindows = 0;
-      frameMsEma = -1;
-      autoWarmupFrames = 0;
-      skipNextRawSample = true;
+    const autoSig = (i) => `${AUTO_LEVELS[i].scale}:${settings.fluidMode && !userTouchedFastSmooth && AUTO_LEVELS[i].fastSmooth}`;
+    function findAutoLevel(cur, dir) {
+      const s0 = autoSig(cur);
+      for (let i = cur + dir; i >= 0 && i < AUTO_LEVELS.length; i += dir) {
+        const s = autoSig(i);
+        if (s !== s0) {
+          if (dir < 0) while (i > 0 && autoSig(i - 1) === s) i--;
+          return i;
+        }
+      }
+      return -1;
     }
+    const autoGov = createAutoGovernor({ count: AUTO_LEVELS.length, slowNeed: 3, holdMin: 8, findNext: findAutoLevel });
 
     let pendingMove = false;
     let pendingClientX = 0;
@@ -416,6 +407,7 @@ export async function main(adapter) {
       blocksDirty = true;
       sceneVisualDirty = true;
       renderer.invalidateCull();
+      scheduleFrame();
     }
 
     function syncBlocksToGpu() {
@@ -452,6 +444,7 @@ export async function main(adapter) {
       const cam = RIVER_CONFIG.camera;
       const target = [cam.target[0], cam.target[1], cam.target[2] + renderUniformsViews.render_z_offset[0]];
       camera.reset(canvas, cam.distance, target, fov, cam.xTheta, cam.yTheta);
+      scheduleFrame();
     }
 
     // Reset River (R) preserves all wood planks right where you built them
@@ -472,9 +465,10 @@ export async function main(adapter) {
       renderer.invalidateCull();
       renderer.invalidateDucks();
       syncBlocksToGpu();
-      resetAutoGovernor();
+      autoGov.reset(true);
       updateAddParticlesLabel();
       updateParticleCounter(performance.now(), true);
+      scheduleFrame();
     }
 
     function resetBlocksOnly() {
@@ -485,6 +479,7 @@ export async function main(adapter) {
       sceneVisualDirty = true;
       renderer.invalidateCull();
       syncBlocksToGpu();
+      scheduleFrame();
     }
 
     // Spawns 5 to 10 baby ducks across the river (they wash off the end and vanish, no respawn)
@@ -508,6 +503,7 @@ export async function main(adapter) {
       simulator.spawnDuckFlock(flock);
       pausedRenderDirty = true;
       updateParticleCounter(performance.now(), true);
+      scheduleFrame();
     }
 
     let addParticlesCtrl = null;
@@ -534,9 +530,10 @@ export async function main(adapter) {
       }
       const added = simulator.queueCannonBurst(add);
       if (settings.isPaused) applyPaused(false);
-      else if (added > 0) resetAutoGovernor();
+      else if (added > 0) autoGov.reset(true);
       updateAddParticlesLabel();
       updateParticleCounter(performance.now(), true);
+      scheduleFrame();
       return added;
     }
 
@@ -675,6 +672,7 @@ export async function main(adapter) {
       selectedIdx = -1;
       blocksDirty = true;
       sceneVisualDirty = true;
+      scheduleFrame();
     }
 
     function cancelBlockInteraction() {
@@ -683,6 +681,7 @@ export async function main(adapter) {
         hoveredIdx = -1;
         blocksDirty = true;
         sceneVisualDirty = true;
+        scheduleFrame();
       }
       hoveringMother = false;
       canvas.classList.remove('hover-ob');
@@ -776,7 +775,11 @@ export async function main(adapter) {
       pendingClientX = event.clientX;
       pendingClientY = event.clientY;
       pendingMove = true;
+      if (!settings.isPaused) scheduleFrame();
     });
+    window.addEventListener('mousemove', () => { if (camera.dirty || camera.isLocked || camera.isDragging || camera.isPanning) scheduleFrame(); });
+    document.addEventListener('keydown', () => { if (isCameraMoving(camera)) scheduleFrame(); }, true);
+    for (const ev of ['wheel', 'touchstart', 'touchmove']) canvas.addEventListener(ev, scheduleFrame, { passive: true });
 
     window.addEventListener('pointerup', releaseBlock);
     window.addEventListener('pointercancel', releaseBlock);
@@ -887,7 +890,7 @@ export async function main(adapter) {
     if (profileEnabled) {
       if (profileHudEl) {
         profileHudEl.style.display = 'block';
-        const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : initialRenderScale;
+        const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoGov.level].scale}x` : initialRenderScale;
         lastProfileHudText = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
         profileHudEl.textContent = lastProfileHudText;
       }
@@ -900,8 +903,14 @@ export async function main(adapter) {
 
     function applyPaused(on) {
       settings.isPaused = !!on;
-      if (settings.isPaused) cancelBlockInteraction();
-      else resetAutoGovernor();
+      if (settings.isPaused) {
+        cancelBlockInteraction();
+      } else {
+        fpsFrames = 0;
+        fpsLastSampleMs = performance.now();
+        autoGov.reset(false);
+        scheduleFrame();
+      }
       pauseCtrl?.updateDisplay();
     }
 
@@ -913,15 +922,18 @@ export async function main(adapter) {
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
       renderer.invalidateCull();
-      if (!enabled && settings.renderScale === 'Auto' && autoLevel > 0) {
-        applyAutoLevel(0, performance.now());
+      if (!enabled && settings.renderScale === 'Auto' && autoGov.level > 0) {
+        autoGov.setLevel(0);
+        applyAutoLevel(0);
+      } else {
+        autoGov.reset(true);
       }
-      resetAutoGovernor();
+      scheduleFrame();
     }
 
     function applyCanvasResolution() {
       canvasRect = canvas.getBoundingClientRect();
-      const autoScale = settings.renderScale === 'Auto' ? AUTO_LEVELS[autoLevel].scale : 1.0;
+      const autoScale = settings.renderScale === 'Auto' ? AUTO_LEVELS[autoGov.level].scale : 1.0;
       const { width: newW, height: newH } = computeCanvasBackingSize(canvas, limits, settings.renderScale, autoScale);
       if (newW !== canvas.width || newH !== canvas.height) {
         canvas.width = newW;
@@ -936,17 +948,15 @@ export async function main(adapter) {
       }
     }
 
-    function applyAutoLevel(nextLevel, nowMs) {
-      autoLevel = nextLevel;
-      const lvl = AUTO_LEVELS[autoLevel];
-      profileState.autoLevel = autoLevel;
+    function applyAutoLevel(nextLevel) {
+      const lvl = AUTO_LEVELS[nextLevel];
+      profileState.autoLevel = nextLevel;
       profileState.autoScale = lvl.scale;
       if (!userTouchedFastSmooth && settings.fastSmooth !== lvl.fastSmooth) {
         applyFastSmooth(lvl.fastSmooth);
       }
-      applyCanvasResolution();
-      resetAutoGovernor();
-      lastAutoStepMs = nowMs;
+      pendingResize = true;
+      scheduleFrame();
     }
 
     function applyRenderScale(mode) {
@@ -954,12 +964,12 @@ export async function main(adapter) {
       settings.renderScale = next;
       renderScaleCtrl?.updateDisplay();
       profileState.renderScale = next;
-      autoLevel = 0;
+      autoGov.setLevel(0);
       profileState.autoLevel = 0;
       profileState.autoScale = AUTO_LEVELS[0].scale;
-      resetAutoGovernor();
       if (!userTouchedFastSmooth) applyFastSmooth(false);
-      applyCanvasResolution();
+      pendingResize = true;
+      scheduleFrame();
     }
 
     function setFastSmooth(on) {
@@ -973,6 +983,7 @@ export async function main(adapter) {
       fastSmoothCtrl?.updateDisplay();
       renderer.setFastSmooth(enabled);
       pausedRenderDirty = true;
+      scheduleFrame();
     }
 
     function applyTimeScale(val) {
@@ -982,6 +993,7 @@ export async function main(adapter) {
       if (clamped === simulator.timeScale) return;
       simulator.timeScale = clamped;
       blocksDirty = true;
+      scheduleFrame();
     }
 
     function applyParticleRadius(r) {
@@ -995,6 +1007,7 @@ export async function main(adapter) {
       size[1] = clamped;
       renderUniformsDirty = true;
       renderer.invalidateCull();
+      scheduleFrame();
     }
 
     function applyLighting() {
@@ -1006,6 +1019,7 @@ export async function main(adapter) {
       else if (light[0] === Math.fround(settings.lightIntensity) && light[1] === Math.fround(settings.rimGlow)) return;
       light.set([settings.lightIntensity, settings.rimGlow, ca, sa]);
       renderUniformsDirty = true;
+      scheduleFrame();
     }
 
     const startFastSmooth = urlParams.get('fastSmooth') === '1';
@@ -1076,6 +1090,7 @@ export async function main(adapter) {
       }
       cameraModeCtrl?.updateDisplay();
       syncFlyHud();
+      scheduleFrame();
       requestAnimationFrame(() => camera.focusCanvas());
     }
 
@@ -1093,6 +1108,7 @@ export async function main(adapter) {
       settings.flySpeed = Math.round(camera.flyBaseSpeed);
       flySpeedCtrl?.updateDisplay();
       syncFlyHud();
+      if (camera.dirty) scheduleFrame();
     };
     camera.onLockError = () => {
       flyLockErrorText = 'Click canvas to immerse cursor (or drag to look) · Arrows fly · V orbit';
@@ -1121,7 +1137,7 @@ export async function main(adapter) {
       const gui = new window.dat.GUI({ width: 235 });
       fluidModeCtrl = gui.add(settings, 'fluidMode').name('Fluid Render (F)').onChange(focusAfter(applyFluidMode));
       addParticlesCtrl = gui.add(settings, 'addParticles').name('Add 1M Particles (A)');
-      renderScaleCtrl = gui.add(settings, 'renderScale', ['1.0x', 'Auto', '0.75x', '0.5x']).name('Render Scale').onChange(focusAfter(applyRenderScale));
+      renderScaleCtrl = gui.add(settings, 'renderScale', ['Auto', '1.0x', '0.75x', '0.5x']).name('Render Scale').onChange(focusAfter(applyRenderScale));
       fastSmoothCtrl = gui.add(settings, 'fastSmooth').name('Fast Smooth').onChange(focusAfter(setFastSmooth));
       movableBlocksCtrl = gui.add(settings, 'movableBlocks').name('Move Blocks (M)').onChange(focusAfter(applyMovableBlocks));
       slopeCtrl = gui.add(settings, 'slope', MIN_SLOPE_DEG, MAX_SLOPE_DEG, 0.5).name('Slope (°)').onChange(applySlope);
@@ -1162,13 +1178,19 @@ export async function main(adapter) {
       }
     });
 
-    let resizeTimer;
     window.addEventListener('resize', () => {
-      resetAutoGovernor();
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(applyCanvasResolution, 80);
+      pendingResize = true;
+      autoGov.reset(true);
+      scheduleFrame();
     });
-    document.addEventListener('visibilitychange', resetAutoGovernor);
+    document.addEventListener('visibilitychange', () => {
+      autoGov.reset(false);
+      fpsFrames = 0;
+      fpsLastSampleMs = performance.now();
+      if (document.hidden) stopFrame();
+      else if (needsLoop()) scheduleFrame();
+    });
+    window.addEventListener('pageshow', (e) => { if (e.persisted && !document.hidden) { autoGov.reset(false); pausedRenderDirty = true; scheduleFrame(); } });
 
     resetRiverOnly();
     resetCameraView();
@@ -1179,7 +1201,7 @@ export async function main(adapter) {
       camera,
       settings,
       get blocks() { return blocks; },
-      markBlocksDirty: () => { blocksDirty = true; sceneVisualDirty = true; renderer.invalidateCull(); },
+      markBlocksDirty: () => { blocksDirty = true; sceneVisualDirty = true; renderer.invalidateCull(); scheduleFrame(); },
       gpuCaps,
       profile: profileState,
       profiler: gpuProfiler,
@@ -1193,13 +1215,17 @@ export async function main(adapter) {
       setSlope: applySlope,
       setTimeScale: applyTimeScale,
       setRadius: applyParticleRadius,
-      setThickScale: (v) => { renderUniformsViews.thick_scale[0] = v; renderUniformsDirty = true; },
+      setThickScale: (v) => { renderUniformsViews.thick_scale[0] = v; renderUniformsDirty = true; scheduleFrame(); },
       setLighting: (i, rim, ang) => { settings.lightIntensity = i; settings.rimGlow = rim; settings.lightAngle = ang; applyLighting(); },
       spawnDucks: (n) => triggerDropDuckFlock(n || 8),
       addParticles: triggerAddParticles,
       resetRiver: resetRiverOnly,
       setPaused: applyPaused,
-      setCaptureMode: (on) => { captureMode = !!on; if (captureMode) { settings.isPaused = true; cancelBlockInteraction(); } },
+      setCaptureMode: (on) => {
+        captureMode = !!on;
+        if (captureMode) { settings.isPaused = true; cancelBlockInteraction(); stopFrame(); }
+        else if (needsLoop()) scheduleFrame();
+      },
       stepCaptureFrame: async (dt = 1 / 60, render = true) => {
         if (simulator.motherBounce > 0) {
           simulator.motherBounce = Math.max(0, simulator.motherBounce - dt * 2.2 * settings.timeScale);
@@ -1208,6 +1234,8 @@ export async function main(adapter) {
         const enc = device.createCommandEncoder();
         if (render) {
           renderer.prepareSceneCache(enc, uploadRenderUniforms(settings.fluidMode));
+        } else {
+          renderer.invalidateCull();
         }
         simulator.execute(enc, render ? prepareCullHook : null, render ? appendCullHook : null, render ? probeCamHook : null, null);
         if (render) renderer.executeRender(context, enc, simulator.numParticles, simulator.duckCount, null);
@@ -1239,32 +1267,31 @@ export async function main(adapter) {
 
     let lastTime = performance.now();
     let prevRawMs = lastTime;
-    let captureMode = false;
     let framesInFlight = 0;
-    let lost = false;
     device.lost.then((info) => {
       lost = true;
+      stopFrame();
       fail(new Error(`The GPU stopped (${info.message || info.reason}). Reload the page.`));
     });
     function frame() {
-      if (lost) return;
-      if (captureMode || framesInFlight >= 2) {
-        requestAnimationFrame(frame);
+      rafId = 0;
+      if (lost || captureMode || document.hidden) return;
+      if (framesInFlight >= 2) {
+        scheduleFrame();
         return;
+      }
+      if (pendingResize) {
+        pendingResize = false;
+        applyCanvasResolution();
       }
       const now = performance.now();
       const rawDtMs = now - prevRawMs;
       prevRawMs = now;
-      if (settings.isPaused || document.hidden) {
-        skipNextRawSample = true;
-      } else if (skipNextRawSample) {
-        skipNextRawSample = false;
-      } else if (rawDtMs >= 1) {
-        const dtSample = Math.min(rawDtMs, 200);
-        autoWarmupFrames++;
-        frameMsEma = frameMsEma < 0 ? dtSample : (frameMsEma * 0.92 + dtSample * 0.08);
-      }
-      const deltaTime = Math.min((now - lastTime) / 1000, 0.05);
+      const autoActive = settings.renderScale === 'Auto' && adaptiveEnabled && !settings.isPaused;
+      const panicNext = autoGov.frame(rawDtMs, now, autoActive);
+      if (panicNext >= 0) applyAutoLevel(panicNext);
+      const deltaTime = wakeSkip ? (1 / 60) : Math.min((now - lastTime) / 1000, 0.05);
+      wakeSkip = false;
       lastTime = now;
 
       processPendingPointerMove();
@@ -1303,7 +1330,8 @@ export async function main(adapter) {
         || canvas.height !== renderer.texH;
       pausedRenderDirty = false;
       if (!needsFrame) {
-        requestAnimationFrame(frame);
+        if (needsLoop()) scheduleFrame();
+        else wakeSkip = true;
         return;
       }
 
@@ -1327,9 +1355,14 @@ export async function main(adapter) {
       renderer.executeRender(context, commandEncoder, simulator.numParticles, simulator.duckCount, gpuProfiler);
       if (gpuProfiler) gpuProfiler.resolve(commandEncoder);
       device.queue.submit([commandEncoder.finish()]);
+      const submitAt = (autoActive && framesInFlight === 0) ? performance.now() : 0;
       framesInFlight++;
       const submitted = device.queue.onSubmittedWorkDone();
-      submitted.then(() => { framesInFlight--; });
+      submitted.then(() => {
+        framesInFlight--;
+        if (submitAt) autoGov.noteIdle(performance.now() - submitAt, performance.now());
+        if (!document.hidden && needsLoop()) scheduleFrame();
+      }, () => { framesInFlight = Math.max(0, framesInFlight - 1); });
       if (gpuProfiler) {
         gpuProfiler.afterSubmit();
       }
@@ -1352,33 +1385,17 @@ export async function main(adapter) {
       }
 
       updateParticleCounter(now);
-      fpsFrames++;
+      if (!settings.isPaused) fpsFrames++;
       const fpsElapsed = now - fpsLastSampleMs;
-      if (fpsElapsed >= 500) {
+      if (!settings.isPaused && fpsElapsed >= 500) {
         const fps = Math.round((fpsFrames * 1000) / fpsElapsed);
         profileState.fps = fps;
         if (fps !== lastFpsShown) {
           if (fpsBadgeEl) fpsBadgeEl.textContent = `${fps} FPS`;
           lastFpsShown = fps;
         }
-        if (settings.renderScale === 'Auto' && adaptiveEnabled && !settings.isPaused && !document.hidden && autoWarmupFrames >= 45 && frameMsEma >= 0) {
-          if (frameMsEma > 26.0) {
-            slowWindows++;
-            fastWindows = 0;
-            if (slowWindows >= 3 && autoLevel < AUTO_LEVELS.length - 1 && (now - lastAutoStepMs) >= 3000) {
-              applyAutoLevel(autoLevel + 1, now);
-            }
-          } else if (frameMsEma < 17.5) {
-            fastWindows++;
-            slowWindows = 0;
-            if (fastWindows >= 8 && autoLevel > 0 && (now - lastAutoStepMs) >= 3000) {
-              applyAutoLevel(autoLevel - 1, now);
-            }
-          } else {
-            slowWindows = 0;
-            fastWindows = 0;
-          }
-        }
+        const winNext = autoGov.window(now, autoActive);
+        if (winNext >= 0) applyAutoLevel(winNext);
         fpsFrames = 0;
         fpsLastSampleMs = now;
       }
@@ -1393,18 +1410,20 @@ export async function main(adapter) {
             ? ` · vis ${(profileState.visCount / 1e6).toFixed(2)}M`
             : ` · vis ${Math.round(profileState.visCount / 1e3)}K`)
           : '';
-        const scaleLabel = settings.renderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : settings.renderScale;
+        const scaleLabel = settings.renderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoGov.level].scale}x` : settings.renderScale;
         const nextHudText = `GPU ${gpuStr} · CPU ${cpuStr} · ${fpsStr} FPS · ${canvas.width}x${canvas.height} (${scaleLabel})${visStr} · ${vramTier} (${maxBufLabel} ${featTags})`;
         if (nextHudText !== lastProfileHudText) {
           profileHudEl.textContent = nextHudText;
           lastProfileHudText = nextHudText;
         }
       }
-      requestAnimationFrame(frame);
+      if (needsLoop()) scheduleFrame();
+      else wakeSkip = true;
     }
 
+    started = true;
     applyCanvasResolution();
-    requestAnimationFrame(frame);
+    if (!document.hidden) scheduleFrame();
   } catch (error) {
     fail(error);
   }
