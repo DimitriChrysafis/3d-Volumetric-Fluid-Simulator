@@ -172,6 +172,8 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   ]).catch(e=>{cleanup();throw e;});
   if(oom) {cleanup();throw Error('Not enough graphics memory for this scene.');}
   pShrinkP=skyUp=skyReady=shapeReady=sky=shapes=adapter=null;
+  let pMainFast=pMain;
+  draw(module(f16Head,shared,code.mainFast),[g0,gMain],[hdr,{format:'r16float'}],'wet',{depthStencil:{format:'depth32float',depthCompare:'always',depthWriteEnabled:true}}).then(p=>{pMainFast=p;},()=>{});
   const group=(layout,...r)=>dev.createBindGroup({layout,entries:r.map((v,binding)=>({binding,resource:v}))});
   const buf=buffer=>({buffer});
   const farView=far.createView(),shapeView=shapeT.createView(),bendView=bendT.createView();
@@ -653,7 +655,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     const firstDesc=fluid?t.mainDesc:t.dryDesc;
     firstDesc.timestampWrites=measure?twDescs[1]:undefined;
     let pass=enc.beginRenderPass(firstDesc);
-    pass.setPipeline(fluid?pMain:pDry); pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,mainG); pass.draw(3);
+    pass.setPipeline(fluid?(still===0&&fresh===0&&scene[3]>0.5?pMainFast:pMain):pDry); pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,mainG); pass.draw(3);
     if(fluid) {
       pass.setPipeline(pSpray); pass.setBindGroup(1,sprayG); pass.drawIndirect(seen,0);
     }

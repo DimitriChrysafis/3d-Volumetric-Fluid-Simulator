@@ -894,7 +894,7 @@ ${!p?`
   glowOut[dst]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
 }`}`;
 
-const shading=`
+const makeShading=fast=>`
 @group(1) @binding(0) var sky:texture_2d<f32>;
 @group(1) @binding(1) var skySamp:sampler;
 @group(1) @binding(2) var foamT:texture_3d<f32>;
@@ -1338,7 +1338,7 @@ fn surfaceY(p:vec3f)->f32 {
   return mix(lo,hi,slo/(slo-shi));
 }
 fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
-  var s0=vec3u(0u); var s1=vec3u(0u); var s2=vec3u(0u); var s3=vec3u(0u);
+  ${fast?'var s0=vec3u(0u); var u=fract(seed+0.75487767);':'var s0=vec3u(0u); var s1=vec3u(0u); var s2=vec3u(0u); var s3=vec3u(0u);'}
   var o=eye;
   var d=dir;
   var thr=h3(1);
@@ -1613,7 +1613,24 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
             o+=geoFace*h;
           } else {
             let en=normalize(e);
-            let main=f<0.5;
+            ${fast?`if((st>>6u)==1u) {
+              let main=f<0.5;
+              let w=select(1.0-f,f,main);
+              let up=f32(max(thr.x,max(thr.y,thr.z)))*w;
+              if(up>0.025) {
+                let po=select(o+geoFace*h,o-geoFace*h,!main);
+                let pd=select(en,r,main);
+                s0=packRay(po,pd,vec3f(thr)*(w*2.0),select(!inside,inside,main));
+                st|=8u;
+              }
+              thr*=hf(1.0-w);
+              if(main) {d=en;o-=geoFace*h;st=(st&~3u)|(3u-place);}
+              else {d=r;o+=geoFace*h;}
+            } else {
+              u=fract(u+0.61803399);
+              if(u>=f) {d=en;o-=geoFace*h;st=(st&~3u)|(3u-place);}
+              else {d=r;o+=geoFace*h;}
+            }`:`let main=f<0.5;
             let w=select(1.0-f,f,main);
             let up=f32(max(thr.x,max(thr.y,thr.z)))*w;
             if(up>0.042&&((st>>3u)&7u)<4u) {
@@ -1629,17 +1646,20 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
             }
             thr*=hf(1.0-w);
             if(main) {d=en;o-=geoFace*h;st=(st&~3u)|(3u-place);}
-            else {d=r;o+=geoFace*h;}
+            else {d=r;o+=geoFace*h;}`}
           }
         }
       }
     }
     if(!alive||max(thr.x,max(thr.y,thr.z))<hf(0.015)) {
-      if(((st>>3u)&7u)==0u) {break;}
+      ${fast?`if((st&8u)==0u) {break;}
+      st&=~15u;
+      let r=unpackRay(s0);
+      o=r.o; d=r.d; thr=r.thr; st|=r.place;`:`if(((st>>3u)&7u)==0u) {break;}
       st=(st-8u)&~7u;
       let r=unpackRay(s0);
       o=r.o; d=r.d; thr=r.thr; st|=r.place;
-      s0=s1; s1=s2; s2=s3;
+      s0=s1; s1=s2; s2=s3;`}
     }
   }
   if(alive&&max(thr.x,max(thr.y,thr.z))>=hf(0.015)) {
@@ -1651,7 +1671,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
 const fullscreen=`@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
   return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1);
 }`;
-export const main=shading+`
+const mainTail=`
 struct Out {@location(0) color:vec4f,@location(1) depth:vec4f}
 ${fullscreen}
 fn sampleView(p:vec4f)->Out {
@@ -1667,6 +1687,8 @@ struct Wet {@location(0) color:vec4f,@location(1) depth:vec4f,@builtin(frag_dept
   let h=sampleView(p);
   return Wet(h.color,h.depth,(h.depth.x+0.03)/16384.0);
 }`;
+export const main=makeShading(false)+mainTail;
+export const mainFast=makeShading(true)+mainTail;
 export const spray=`
 @group(1) @binding(0) var<storage,read> drops:array<Drop>;
 struct Visible {vertices:u32,count:u32,first:u32,base:u32,ids:array<u32>}
