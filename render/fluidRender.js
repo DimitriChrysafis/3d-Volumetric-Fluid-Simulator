@@ -1,4 +1,4 @@
-import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225b';
+import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225c';
 
 // High-performance Dual-Mode Renderer (Particles Mode + Photorealistic SSFR Fluid Mode):
 // 1. Dynamic W x H pixel-center exact 6-level Hi-Z pyramid buffer (padW x padH: cover -> coarse -> super -> mega + coarse_fmin + fmin2)

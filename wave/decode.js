@@ -1,4 +1,4 @@
-let meta,gen=0,focus=0,busy=false,prefetch=true,decoding=false,sPrev,sCur,distX=0,distY=0,distZ=0,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
+let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,distX=0,distY=0,distZ=0,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
 let genP=new Promise(r=>{wakeGen=r;});
 const chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
@@ -102,15 +102,21 @@ function chunk(i) {
 function drop(test) {
   for(const [i,e] of chunks) if(e&&test(i,e)) {chunks.delete(i);e.stop.abort();}
 }
-async function ahead(c) {
+function ahead(c) {
   const n=meta.chunks.length;
   focus=c;
   drop(i=>(i-c+n)%n>7&&(c-i+n)%n>2);
-  if(busy||!prefetch) return;
-  busy=true;
-  const next=()=>[0,1,2,3,4,5,6].map(i=>(focus+i)%n).find(i=>!chunks.get(i)?.done);
-  for(let i=next();prefetch&&i!==undefined;i=next()) try {await chunk(i);} catch(e) {if(e?.name!=='AbortError') break;}
-  busy=false;
+  more();
+}
+function more() {
+  if(!prefetch) return;
+  let room=(chunks.get(focus)?.done?3:1)-[...chunks.values()].filter(e=>e&&!e.done).length;
+  for(let i=0;i<7&&room>0;i++) {
+    const k=(focus+i)%meta.chunks.length;
+    if(chunks.has(k)) continue;
+    room--;
+    chunk(k).then(more,()=>{});
+  }
 }
 const cl=(v,m)=>{const r=Math.floor(v*0.125);return r<0?0:r>=m?m-1:r;};
 function hitDiff(table,s0,X,XY,x0,x1,y0,y1,z0,z1) {

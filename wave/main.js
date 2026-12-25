@@ -1,6 +1,6 @@
-import { Camera } from '../camera.js?v=20261225b';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225b';
-import { renderer } from './gpu.js?v=20261225b';
+import { Camera } from '../camera.js?v=20261225c';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225c';
+import { renderer } from './gpu.js?v=20261225c';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -15,7 +15,7 @@ let sceneId=boot?.activeId??(query.get('scene')==='waves'?'waves':'dambreak'+({1
 const coarse=()=>matchMedia('(pointer:coarse)').matches;
 const isSmall=a=>!a?.limits||a.limits.maxBufferSize<536870912||a.limits.maxStorageBufferBindingSize<268435456;
 let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
-const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225b',import.meta.url),{type:'module'});
+const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225c',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
@@ -236,6 +236,7 @@ function warm() {
 }
 function loading(v) {
   if(v) {frames=0;since=lastTime;wakeSkip=true;gov.skipNext();}
+  if(busy&&!v) since=performance.now();
   busy=v;
   if(!v) return;
   loader.show();

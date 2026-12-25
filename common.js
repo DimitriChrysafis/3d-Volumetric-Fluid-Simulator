@@ -52,7 +52,7 @@ async function fetchShader(path) {
   }
   for (let left = 3; ; left--) {
     try {
-      const r = await fetch(`${path}.wgsl?v=20261225b`);
+      const r = await fetch(`${path}.wgsl?v=20261225c`);
       if (!r.ok) throw new Error(`Could not load ${path}.wgsl (${r.status})`);
       return await r.text();
     } catch (e) {
