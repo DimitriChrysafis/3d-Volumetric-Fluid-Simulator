@@ -1,22 +1,21 @@
-import { Camera } from '../camera.js?v=20261225d';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225d';
-import { renderer } from './gpu.js?v=20261225d';
-import { timeline } from './timeline.js?v=20261225d';
+import { Camera } from '../camera.js?v=20261225e';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225e';
+import { renderer } from './gpu.js?v=20261225e';
+import { timeline } from './timeline.js?v=20261225e';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
 const scene={
-  waves:{data:'./data/',far:17.2,target:[8.2,1.4,2.6],tall:[1.58,2.5,.05]},
-  dambreak:{data:{10:'./dam_10m/',82:'./dam/'}[query.get('size')]??'./dam_40m/',far:31,target:[13.6,3.2,3],tall:[1.42,4.6,.45]},
+  waves:{far:17.2,target:[8.2,1.4,2.6],tall:[1.58,2.5,.05]},
+  dambreak:{far:31,target:[13.6,3.2,3],tall:[1.42,4.6,.45]},
 }[query.get('scene')];
 const boot=window.__waveBoot;
 delete window.__waveBoot;
-let sceneId=boot?.activeId??(query.get('scene')==='waves'?'waves':'dambreak'+({10:'10',82:'82'}[query.get('size')]??'40'));
+let sceneId=boot.activeId;
 const coarse=()=>matchMedia('(pointer:coarse)').matches;
-const isSmall=a=>!a?.limits||a.limits.maxBufferSize<536870912||a.limits.maxStorageBufferBindingSize<268435456;
 let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
-const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225d',import.meta.url),{type:'module'});
+const worker=boot.worker;
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
@@ -34,7 +33,7 @@ let line,gui={},moved=true,hint='',hintTimer,prefTimer,chunk0Gate,skyP,started=f
 let gateTimer,gateDone=false,pendingRestart=false;
 function cancelBoot() {
   clearTimeout(gateTimer); clearTimeout(prefTimer);
-  if(boot) {boot.dead=true;boot.chunk0Stop?.abort();}
+  boot.dead=true;boot.chunk0Stop?.abort();
   const fs=failShapes;onShapes=failShapes=null;fs?.(Error('cancelled'));
 }
 function stopRaf() {
@@ -58,47 +57,37 @@ function fail(e,{reload=false,trySmall=false}={}) {
   console.error(e);
 }
 addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;closing=true;cancelBoot();skyP?.then(s=>s?.close?.(),()=>{});skyP=null;worker.terminate();gpu?.dev.destroy();}});
-async function asset(name) {
-  const r=await fetch(new URL('./assets/'+name,import.meta.url));
-  if(!r.ok) throw Error('Could not load '+name);
-  return r;
-}
-let onMeta,failMeta,onShapes,failShapes;
+let onShapes,failShapes;
 let shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
 shapesMsg.catch(()=>{});
 const onMsg=data=>{
   if(data.part!==undefined) loader.got(data.part,data.got);
-  else if(data.meta) {const r=onMeta;onMeta=failMeta=null;r?.(data.meta);}
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
   else if('shapesError' in data) {const r=failShapes;onShapes=failShapes=null;r?.(Error(data.shapesError));}
-  else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; if(failMeta) {const r=failMeta;onMeta=failMeta=null;r(Error(data.error||'Decode failed'));} else fail(Error(data.error||'Decode failed'));}
+  else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; fail(Error(data.error||'Decode failed'));}
   else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);wake();}
 };
 worker.onmessage=({data})=>onMsg(data);
-worker.onerror=()=>{const e=Error('Could not load decode.js');if(failMeta||failShapes) {const fm=failMeta,fs=failShapes;onMeta=failMeta=onShapes=failShapes=null;fm?.(e);fs?.(e);} else fail(e);};
-if(boot) {for(const d of boot.msgs) onMsg(d); boot.msgs.length=0;}
-const ready=(boot?boot.metaP:new Promise((resolve,reject)=>{onMeta=resolve;failMeta=reject;})).then(m=>{
+worker.onerror=()=>{const e=Error('Could not load decode.js');if(failShapes) {const fs=failShapes;onShapes=failShapes=null;fs(e);} else fail(e);};
+for(const d of boot.msgs) onMsg(d);
+boot.msgs.length=0;
+const ready=boot.metaP.then(m=>{
   meta=m; meta.grain=128;
   seek(Number(query.get('t'))||0);
   if(pendingRestart) {pendingRestart=false;seek(0);}
   if(warming.k===warming.to) want(warming.k,false,false);
-  else if(!boot?.chunk0P) worker.postMessage({preload:warming.k});
+  else if(!boot.chunk0P) worker.postMessage({preload:warming.k});
   return meta;
 });
-if(boot) {
-  boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
-  chunk0Gate=boot.chunk0P?Promise.race([
-    boot.chunk0P.catch(()=>null),
-    ready.then(m=>{
-      if(gateDone||failed) return;
-      if(!m.first) {boot.chunk0Stop?.abort();return;}
-      return new Promise(r=>{gateTimer=setTimeout(()=>{if(!failed) {boot.chunk0Stop?.abort();worker.postMessage({chunk:-1,data:null});}r();},500);});
-    },()=>{}),
-  ]).finally(()=>{gateDone=true;clearTimeout(gateTimer);chunk0Gate=null;}):null;
-} else {
-  worker.postMessage({base:new URL(query.get('data')??new URL(scene.data,import.meta.url),location.href).href});
-  worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
-}
+boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
+chunk0Gate=boot.chunk0P?Promise.race([
+  boot.chunk0P.catch(()=>null),
+  ready.then(m=>{
+    if(gateDone||failed) return;
+    if(!m.first) {boot.chunk0Stop?.abort();return;}
+    return new Promise(r=>{gateTimer=setTimeout(()=>{if(!failed) {boot.chunk0Stop?.abort();worker.postMessage({chunk:-1,data:null});}r();},500);});
+  },()=>{}),
+]).finally(()=>{gateDone=true;clearTimeout(gateTimer);chunk0Gate=null;}):null;
 
 const camera=new Camera(canvas),baseFov=.66;
 let fov=baseFov,framed=true,lastAspect=innerWidth>0&&innerHeight>0?innerWidth/innerHeight:1.6;
@@ -350,7 +339,7 @@ async function recover() {
   recovering=true; restarts++; lastRestart=now; loader.show();
   let s;
   try {
-    s=asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
+    s=fetch(new URL('./assets/sky.webp',import.meta.url)).then(r=>{if(!r.ok) throw Error('Could not load sky.webp');return r.blob();}).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
     shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;}); shapesMsg.catch(()=>{});
     worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
     const g=await renderer(canvas,Promise.resolve(meta),s,shapesMsg.then(sh=>sh.shapes));
@@ -364,27 +353,25 @@ async function recover() {
   } finally {recovering=false;}
 }
 try {
-  skyP=boot?.skyP;
-  if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
-  if(boot?.workerError) throw Error('Could not load decode.js');
-  const adapterP=boot?.adapterP??navigator.gpu.requestAdapter({powerPreference:'high-performance'}).then(a=>a??navigator.gpu.requestAdapter()).catch(()=>null);
-  let s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
+  skyP=boot.skyP;
+  if(boot.workerError) throw Error('Could not load decode.js');
+  let s=skyP;
   skyP=null;
   let shapesReady=Promise.all([ready,shapesMsg]).then(([m,sh])=>{m.reach=sh.reachNorm.map(r=>r*2*m.half*1.12+.02);return sh.shapes;});
-  const assetsDone=Promise.all([s.then(()=>{}),(boot?.shapesGzP??shapesReady).then(()=>{})]).catch(()=>{});
+  const assetsDone=Promise.all([s.then(()=>{}),boot.shapesGzP.then(()=>{})]).catch(()=>{});
   Promise.all([ready,Promise.race([assetsDone,new Promise(r=>{prefTimer=setTimeout(r,1500);})])]).then(()=>{
     clearTimeout(prefTimer);
     if(!failed&&!settings.paused&&!scrub&&(!warming||warming.k===warming.to)&&t===0) {
       for(let i=1;i<4;i++) want(i,false,true);
     }
   }).catch(()=>{});
-  const adapter=await adapterP;
-  if(boot?.activeId) sceneId=boot.activeId;
-  lowLimits=boot?.small??isSmall(adapter);
-  if(boot?.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{trySmall:boot.canSmall});throw 0;}
+  const adapter=await boot.adapterP;
+  sceneId=boot.activeId;
+  lowLimits=!!boot.small;
+  if(boot.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{trySmall:boot.canSmall});throw 0;}
   const g=await renderer(canvas,ready,s,shapesReady,Promise.resolve(adapter));
   s=shapesReady=shapesMsg=null;
-  if(boot) boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
+  boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
   if(failed) {g.dev.destroy();throw 0;}
   attachGpu(g);
   const untouched=!isCameraMoving(camera)&&!camera.isDragging&&!camera.isPanning&&!camera._touchN&&camera.mode==='orbit';
@@ -398,8 +385,7 @@ try {
   addEventListener('mousemove',()=>{if(camera.dirty||camera.isLocked||camera.isDragging||camera.isPanning) wake();});
   for(const ev of ['mousedown','wheel','touchstart']) canvas.addEventListener(ev,()=>{framed=false;wake();},{passive:true});
   canvas.addEventListener('touchmove',wake,{passive:true});
-  if(query.get('hud')==='0') document.body.classList.add('bare');
-  else {
+  if(query.get('hud')!=='0') {
     if(meta.gates.length) line=timeline($('timeline'),meta.gates,duration(),drag,release);
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
   }

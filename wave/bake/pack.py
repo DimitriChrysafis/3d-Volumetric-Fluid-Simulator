@@ -162,7 +162,7 @@ def pack(k):
         spread(vel),
         sign,
     ]
-    return [compress(p) for p in parts], [len(p) for p in parts], nb
+    return [compress(p) for p in parts], nb
 
 
 def build(lib):
@@ -172,9 +172,9 @@ def build(lib):
     group = 30
     table, blob, names, share, many = [], b'', [], np.zeros(8), 0
     with ProcessPoolExecutor(6, initializer=setup, initargs=(lib,)) as pool:
-        for k, (data, sizes, nb) in enumerate(pool.map(pack, range(len(index)), chunksize=4)):
-            table.append([len(names), len(blob), [len(d) for d in data], sizes])
-            share += table[-1][2]
+        for k, (data, nb) in enumerate(pool.map(pack, range(len(index)), chunksize=4)):
+            table.append([len(d) for d in data])
+            share += table[-1]
             many += nb
             blob += b''.join(data)
             if k == 0:
@@ -183,7 +183,7 @@ def build(lib):
                 (target/f'{len(names):03}.wave').write_bytes(blob)
                 names.append(len(blob))
                 blob = b''
-    packed = [[table[0][2][i]]+[table[k][2][i]-table[k-1][2][i] for k in range(1, len(table))] for i in range(8)] if table else []
+    packed = [[table[0][i]]+[table[k][i]-table[k-1][i] for k in range(1, len(table))] for i in range(8)] if table else []
     meta.update({'step': step, 'tilt': tilt, 'calm': calm, 'factor': factor, 'wide': wide, 'total': total, 'bend': bend, 'brisk': brisk, 'frames': len(index), 'first': 1, 'group': group, 'packed': packed, 'chunks': names})
     (target/'frames.json').write_text(json.dumps(meta, separators=(',', ':')))
     print(len(index), 'frames', sum(names)/1e6, 'MB', many/len(index), 'bricks')

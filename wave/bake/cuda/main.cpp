@@ -160,7 +160,6 @@ int main(int argc,char** argv) {
         if(p.jelly) get(jelly,hJelly.p,p.jelly);
         auto moving=std::async(std::launch::async,[&] {moveBodies(w,t,hJelly.p,hLooks.p,hRigid.p);});
         nJobs=makeJobs(p,hCounts.p,vJobs,mark);
-        if(nJobs>blocks*2) throw std::runtime_error("Too many jobs");
         nWide=makeWide(p,hJelly.p,mark,vWide);
         moving.get();
         if(nWide>blocks) throw std::runtime_error("Too many wide blocks");
@@ -198,7 +197,7 @@ int main(int argc,char** argv) {
         groups(nJobs,P2G{p,pos[cur].gpu,motion[cur].gpu,(Node*)grid.gpu,jobs.gpu});
         if(p.jelly) {
             each(knots,KnotClear{mean.gpu,force.gpu});
-            each(p.jelly,KnotGather{p,jelly.gpu,ties.gpu,mean.gpu,rigid.gpu});
+            each(p.jelly,KnotGather{jelly.gpu,ties.gpu,mean.gpu,rigid.gpu});
             each(p.jelly,JellyStress{p,jelly.gpu,ties.gpu,mean.gpu,mass.gpu,force.gpu,rigid.gpu});
             each(packed,PackClear{packs.gpu});
             each(p.jelly,PackJelly{p,jelly.gpu,ties.gpu,(float*)packs.gpu});

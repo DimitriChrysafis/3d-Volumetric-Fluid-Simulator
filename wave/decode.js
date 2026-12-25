@@ -1,4 +1,4 @@
-let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,distX=0,distY=0,distZ=0,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
+let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
 let genP=new Promise(r=>{wakeGen=r;});
 const chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
@@ -34,9 +34,9 @@ async function decodeShapes(gz) {
     prev=c0; cur=p0;
   }
   if(ep!==esc.length) throw bad();
-  const reachNorm=Array.from({length:n/row**3},(_,s)=>{
-    const at=s*row**3; let cx=0,cy=0,cz=0,many=0,far=0;
-    for(let pass=0;pass<2;pass++) for(let i=0;i<row**3;i+=7) if(u16[at+i]>0x8000) {
+  const reachNorm=Array.from({length:count},(_,s)=>{
+    const at=s*vol; let cx=0,cy=0,cz=0,many=0,far=0;
+    for(let pass=0;pass<2;pass++) for(let i=0;i<vol;i+=7) if(u16[at+i]>0x8000) {
       const x=i&127,y=(i>>7)&127,z=i>>14;
       if(pass) far=Math.max(far,(x-cx/many)**2+(y-cy/many)**2+(z-cz/many)**2); else {cx+=x;cy+=y;cz+=z;many++;}
     }
@@ -104,7 +104,7 @@ function chunk(i) {
   return chunks.get(i).data;
 }
 function drop(test) {
-  for(const [i,e] of chunks) if(e&&test(i,e)) {chunks.delete(i);e.stop.abort();}
+  for(const [i,e] of chunks) if(e&&test(i)) {chunks.delete(i);e.stop.abort();}
 }
 function ahead(c) {
   const n=meta.chunks.length;
@@ -129,7 +129,7 @@ function hitDiff(table,s0,X,XY,x0,x1,y0,y1,z0,z1) {
 }
 function distances2(table,[X,Y,Z],yMin,yMax) {
   const sRow=X+2,sLay=sRow*(Z+2);
-  if(X!==distX||Y!==distY||Z!==distZ) {sPrev=new Uint8Array(sLay);sCur=new Uint8Array(sLay).fill(255);distX=X;distY=Y;distZ=Z;}
+  if(!sPrev||sPrev.length!==sLay) {sPrev=new Uint8Array(sLay);sCur=new Uint8Array(sLay).fill(255);}
   const out=new Uint8Array(table.length*2).fill(255);
   if(yMin>yMax) return out;
   for(let dir=0;dir<2;dir++) {

@@ -19,7 +19,7 @@ Needs WebGPU. Phones start with the 10M dam break at a lower resolution.
 1. **Simulate.** `bake/solver.metal` is an MLS-MPM solver in the style of the live river: quadratic kernels, APIC transfers with a 98% FLIP blend, a weakly compressible water model and fixed-point scatter. The bodies are elastic jelly on the same grid, so the coupling goes both ways. Each one measures its stretch against its original shape, so it can be thrown around and still spring back. The bowling ball is rigid. The dams are moving solid boundaries on that grid.
 2. **Reconstruct.** 30 times a second, every particle is splatted into a field that becomes a signed distance to the water surface.
 3. **Compress.** Bricks of 8x8x8 voxels near the surface go through a 3D cosine transform and are quantized. Velocity, foam births and the bend of each body are stored beside them.
-4. **Render.** WebGPU decodes the bricks, moves the surface along the flow between stored frames and traces rays through it with refraction, total internal reflection and absorption. About 2 million photons per frame make the caustics. Up to 2 million foam, bubble and spray particles run live on the baked flow.
+4. **Render.** WebGPU decodes the bricks, moves the surface along the flow between stored frames and traces rays through it with refraction, total internal reflection and absorption. About 1 million photons per frame make the caustics. Up to 2 million foam, bubble and spray particles run live on the baked flow.
 
 The tank stands on a concrete slab in front of the Teton Range. `bake/sky.py` ray marches real elevation data with meadow, forest and snow under a photographed sky, and saves one panorama. The slab and the meadow around it are drawn live.
 

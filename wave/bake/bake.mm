@@ -133,7 +133,7 @@ int main(int argc,char** argv) { @autoreleasepool {
     }
     if(p.hi.x>=1024) throw runtime_error("Tank too long for this dx");
     p.pad=wall+home/o.dx;p.rampX=wall+rampX/o.dx;p.rampS=rampS;p.fastest=3.f/o.every;
-    p.dx=o.dx;p.cfl=o.cfl;p.fine=o.fine;p.flip=o.flip;p.relax=o.relax;p.support=o.support;p.calm=o.calm;
+    p.dx=o.dx;p.fine=o.fine;p.flip=o.flip;p.relax=o.relax;p.support=o.support;p.calm=o.calm;
     p.pace=pace;p.gates=(unsigned)gates.size();
     for(auto& g:gates) {g.from=roundf(g.from/o.dx)*o.dx;g.to=roundf(g.to/o.dx)*o.dx;}
     const int per=ceil(1/o.fps/(o.cfl*o.dx/o.sound));
@@ -495,7 +495,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         [enc dispatchThreadgroups:MTLSizeMake(nJobs,1,1) threadsPerThreadgroup:T];
         if(p.jelly) {
             bind("knotClear",{mean,force},false);run(knots);
-            bind("knotGather",{jelly,ties,mean,rigid});run(p.jelly);
+            bind("knotGather",{jelly,ties,mean,rigid},false);run(p.jelly);
             bind("jellyStress",{jelly,ties,mean,mass,force,rigid});run(p.jelly);
             bind("packClear",{packs},false);run(packed);
             bind("packJelly",{jelly,ties,packs});run(p.jelly);

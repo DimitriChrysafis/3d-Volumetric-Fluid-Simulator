@@ -84,7 +84,7 @@ float3 dome(const device float*S,float3 d){
   for(int k=0;k<4;k++){int i=((x+(k&1))&8191)+(y+(k>>1))*8192;c+=float3(S[i*3],S[i*3+1],S[i*3+2])*((k&1)?fx:1-fx)*((k>>1)?fy:1-fy);}
   float l=dot(c,float3(.2126f,.7152f,.0722f));c=max(0.0f,l+1.28f*(c-l))*float3(1.42f,1.55f,1.72f);
   return c;}
-float3 surface(thread const Land&L,float3 p,float3 d,Hit h,float px){
+float3 surface(thread const Land&L,float3 p,Hit h,float px){
   float2 q=p.xz;float r=length(q);
   float e=max(.35f,h.t*px*.9f);
   if(r>3400) e=max(e,5.0f);
@@ -120,7 +120,7 @@ float3 surface(thread const Land&L,float3 p,float3 d,Hit h,float px){
   uint2 g=thread_position_in_grid.xy;int row=int(g.y)+int(view[0]);
   Land L={H,A,float2(view[1],view[2]),float2(view[3],view[4])};
   float W=view[5],rows=view[6],below=view[7],lift=view[8];int S=int(view[9]);
-  float px=2*PI/W;float3 sum=0;float cover=0;
+  float px=2*PI/W;float3 sum=0;
   for(int s=0;s<S;s++){
     float2 j=(S==1)?float2(.5f):float2((s&1)+.5f,(s>>1)+.5f)*float2(.5f,2.0f/S);
     if(S>1) j=fract(j+hash(int2(g.x,row),s+3).xy*.35f);
@@ -130,14 +130,13 @@ float3 surface(thread const Land&L,float3 p,float3 d,Hit h,float px){
     else{float k=1-y/up;el=90*(.786f*k+.214f*k*k);}
     el*=PI/180;
     float3 d=float3(cos(el)*sin(az),sin(el),-cos(el)*cos(az)),o=float3(0,lift,0);
-    float3 back=dome(sky,d);
-    float3 c=back;
+    float3 c=dome(sky,d);
     if(el<.42f){
       Hit h=march(L,o,d,30000,px,40);
       if(h.t<0&&el<0) h.t=30000;
       if(h.t>0){
         float3 p=o+d*h.t;
-        c=surface(L,p,d,h,px);
+        c=surface(L,p,h,px);
         float3 T=exp(-h.t*float3(1.5f,2.5f,4.2f)*1e-5f);
         float mist=exp(-max(0.0f,p.y-20)/90)*(1-exp(-max(0.0f,h.t-900)*1.1e-4f))*.12f;
         float3 air=dome(sky,normalize(float3(d.x,.05f,d.z)));

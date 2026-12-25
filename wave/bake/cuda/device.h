@@ -2,7 +2,6 @@
 #include "base.h"
 #include <algorithm>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 template<class T> struct Buffer {

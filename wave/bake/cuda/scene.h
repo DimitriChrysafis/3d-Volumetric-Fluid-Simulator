@@ -139,7 +139,7 @@ inline World makeWorld(const Options& in) {
     if(p.hi.x>=1024) throw std::runtime_error("Tank too long for this dx");
     if((o.save||o.preview)&&!o.dir.empty()) std::filesystem::create_directories(o.dir);
     p.pad=w.wall+scene.home/o.dx;p.rampX=w.wall+scene.rampX/o.dx;p.rampS=scene.rampS;p.fastest=3.f/o.every;
-    p.dx=o.dx;p.cfl=o.cfl;p.fine=o.fine;p.flip=o.flip;p.relax=o.relax;p.support=o.support;p.calm=o.calm;
+    p.dx=o.dx;p.fine=o.fine;p.flip=o.flip;p.relax=o.relax;p.support=o.support;p.calm=o.calm;
     p.pace=pace;p.gates=uint(scene.gates.size());
     for(auto& g:scene.gates) {g.from=roundf(g.from/o.dx)*o.dx;g.to=roundf(g.to/o.dx)*o.dx;}
     w.per=int(ceilf(1/o.fps/(o.cfl*o.dx/o.sound)));

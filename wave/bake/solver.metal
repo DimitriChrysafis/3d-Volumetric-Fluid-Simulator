@@ -101,8 +101,8 @@ kernel void knotClear(device float4* mean [[buffer(0)]],device float4* force [[b
     mean[i]=0;
     force[i]=0;
 }
-kernel void knotGather(constant Params& p [[buffer(0)]],device const Jelly* q [[buffer(1)]],device const Tie* ties [[buffer(2)]],
-                       device Knot* mean [[buffer(3)]],device const Rigid* rigid [[buffer(4)]],uint i [[thread_position_in_grid]]){
+kernel void knotGather(device const Jelly* q [[buffer(0)]],device const Tie* ties [[buffer(1)]],
+                       device Knot* mean [[buffer(2)]],device const Rigid* rigid [[buffer(3)]],uint i [[thread_position_in_grid]]){
     device const Tie& t=ties[i];
     float3 d,x=q[i].x.xyz-rigid[t.grid.w].anchor.xyz;
     uint o=knotAt(t,d);

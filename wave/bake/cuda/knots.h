@@ -10,7 +10,7 @@ struct KnotClear {
 };
 
 struct KnotGather {
-    Params p;const Jelly* q;const Tie* ties;f4* mean;const Rigid* rigid;
+    const Jelly* q;const Tie* ties;f4* mean;const Rigid* rigid;
     GPU void operator()(uint i) const {
         const Tie& t=ties[i];
         f3 d,x=q[i].x.xyz()-rigid[t.grid.w].anchor.xyz();
