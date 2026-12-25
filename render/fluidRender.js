@@ -320,7 +320,7 @@ export class FluidRenderer {
     let m = subgroupBallot(is_visible).x;
     let sg_cnt = countOneBits(m);
     let sg_rank = countOneBits(m & ((1u << sg_lid) - 1u));
-    let sg_lin = subgroupAll((lid & 31u) == sg_lid);
+    let sg_lin = subgroupAll(lid == (subgroupBroadcastFirst(lid) & ~31u) + sg_lid);
     let is_elect = subgroupElect();
     var sg_base = 0u;
     if (sg_lin) {
@@ -474,11 +474,9 @@ export class FluidRenderer {
         wg_s_out[si] = sm;
     }
     workgroupBarrier();
-    if (sg_id == 0u) {
-        let mm = max(subgroupMin(wg_s_out[lid & 15u]), mega_in);
-        if (lid == 0u && mm > mega_in) {
-            hiz[hiz_params.off_mega + midx] = mm;
-        }
+    let mm = max(subgroupMin(wg_s_out[lid & 15u]), mega_in);
+    if (lid == 0u && mm > mega_in) {
+        hiz[hiz_params.off_mega + midx] = mm;
     }`);
 
         const sgBinCullCode = () => 'enable subgroups;\n' + binCull

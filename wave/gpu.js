@@ -49,7 +49,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   }));
   const tableB=buffer(bricks*4,STORAGE|COPY_DST);
   let dataB=null;
-  const phi=tex(field,half,T|W),far=tex(blocks,'r8uint',T|D),flow=tex(blocks,'rgba8snorm',T|W);
+  const phi=tex(field,half,T|W),far=tex(blocks,'rg8uint',T|D),flow=tex(blocks,'rgba8snorm',T|W);
   const bendT=tex([n3,n3,n3*bodies],'rgba32float',T|D);
   const foamT=tex(fine,half,T|W);
   const cells=buffer(fine[0]*fine[1]*fine[2]*4,STORAGE|COPY_DST);
@@ -171,7 +171,20 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const stepU32=new Uint32Array(7),stepF32=new Float32Array(stepU32.buffer);
   const activeB=buffer((bricks+1)*4,STORAGE|COPY_DST),fillB=buffer((bricks+1)*4,STORAGE|COPY_DST);
   const activeArr=new Uint32Array(bricks),fillArr=new Uint32Array(bricks);
-  const farBuf=new Uint8Array(bricks),phiState=new Int8Array(bricks);
+  const farBuf=new Uint8Array(bricks*2),phiState=new Int8Array(bricks),bfsQ=new Int32Array(bricks);
+  const [BX,BY,BZ]=blocks,BXY=BX*BY;
+  function repairFar2(qLen) {
+    for(let dir=0;dir<2;dir++) for(let h=0,t=qLen;h<t;) {
+      const u=bfsQ[h++],nd=farBuf[u*2+dir]+1;
+      if(nd>=255) continue;
+      const q=(u/BX)|0,x=u-q*BX,z=(q/BY)|0,y=q-z*BY;
+      const x0=x>0?x-1:0,x1=x+1<BX?x+1:BX-1;
+      const y0=dir?(y>0?y-1:0):y,y1=dir?y:(y+1<BY?y+1:BY-1);
+      const z0=z>0?z-1:0,z1=z+1<BZ?z+1:BZ-1;
+      for(let cz=z0;cz<=z1;cz++) for(let cy=y0,zo=cz*BXY;cy<=y1;cy++) for(let cx=x0,v=zo+cy*BX+x0,vi=v*2+dir;cx<=x1;cx++,v++,vi+=2)
+        if(farBuf[vi]>nd) {farBuf[vi]=nd; bfsQ[t++]=v;}
+    }
+  }
   const flowWG=blocks.map(v=>Math.ceil(v/4)),fineWG=fine.map(v=>Math.ceil(v/4)),gWG=G.map(v=>v/4);
   const showF32=new Float32Array(4),settleF32=new Float32Array(4);
   const tableBytes=bricks*4,flowBpr=(blocks[0]*4+255)&~255;
@@ -247,7 +260,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   function load(f) {
     const s=slots[f.k&1];
     if(s.k===f.k) return;
-    s.k=f.k; s.gen++; s.far=f.far; s.table=f.table; s.frame={pad:f.pad,pose:f.pose,bend:f.bend};
+    s.k=f.k; s.gen++; s.far2=f.far2; s.flags=f.flags; s.table=f.table; s.frame={pad:f.pad,pose:f.pose,bend:f.bend};
     if(!dataB||f.coeff.byteLength>dataB.size) {
       const old=dataB;
       dataB=buffer(Math.max(4,Math.ceil(f.coeff.byteLength*1.15/4)*4),STORAGE|COPY_DST);
@@ -375,9 +388,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         const fk=`S:${slot.k}:${slot.gen}`;
         if(farKey!==fk) {
           farKey=fk;
-          const sf=slot.far;
-          for(let i=0;i<bricks;i++) {const d=sf[i]; farBuf[i]=d>1?d-1:0;}
-          dev.queue.writeTexture({texture:far},farBuf,{bytesPerRow:blocks[0],rowsPerImage:blocks[1]},blocks);
+          dev.queue.writeTexture({texture:far},slot.far2,{bytesPerRow:BX*2,rowsPerImage:BY},blocks);
         }
       }
     } else {
@@ -391,39 +402,52 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       let nFill=0;
       if(needFar&&needScan) {
         farKey=fk; blendKey=bk;
-        const af=a.far,bf=b.far,at=a.table;
-        let na=0,nf=0;
-        for(let i=0;i<bricks;i++) {
-          const d=af[i]<bf[i]?af[i]:bf[i];
-          farBuf[i]=d>1?d-1:0;
+        const a2=a.far2,b2=b.far2,at=a.table,bt=b.table,fa=a.flags,fb=b.flags;
+        let na=0,nf=0,nq=0;
+        for(let i=0,i2=0;i<bricks;i++,i2+=2) {
+          const m0=Math.min(a2[i2],b2[i2]),m1=Math.min(a2[i2+1],b2[i2+1]),d=Math.min(m0,m1);
+          farBuf[i2]=m0; farBuf[i2+1]=m1;
           if(d<=2) {
             activeArr[na++]=i;
             phiState[i]=0;
+            if(d>0&&(at[i]!==bt[i]||(d===1&&(((fa[i]&1)&&(fb[i]&2))||(((fa[i]|fb[i])&4)!==0))))) {
+              farBuf[i2]=0; farBuf[i2+1]=0; bfsQ[nq++]=i;
+            }
           } else {
             const st=at[i];
+            if(st!==bt[i]) {farBuf[i2]=0; farBuf[i2+1]=0; bfsQ[nq++]=i;}
             if(phiState[i]!==st) {
               phiState[i]=st;
               fillArr[nf++]=(i<<1)|(st===-2?1:0);
             }
           }
         }
-        dev.queue.writeTexture({texture:far},farBuf,{bytesPerRow:blocks[0],rowsPerImage:blocks[1]},blocks);
+        if(nq) repairFar2(nq);
+        dev.queue.writeTexture({texture:far},farBuf,{bytesPerRow:BX*2,rowsPerImage:BY},blocks);
         lastActive=na; nFill=nf;
         if(na) dev.queue.writeBuffer(activeB,0,activeArr,0,na);
         if(nf) dev.queue.writeBuffer(fillB,0,fillArr,0,nf);
       } else {
         if(needFar) {
           farKey=fk;
-          const af=a.far,bf=b.far;
-          for(let i=0;i<bricks;i++) {const d=af[i]<bf[i]?af[i]:bf[i]; farBuf[i]=d>1?d-1:0;}
-          dev.queue.writeTexture({texture:far},farBuf,{bytesPerRow:blocks[0],rowsPerImage:blocks[1]},blocks);
+          const a2=a.far2,b2=b.far2,at=a.table,bt=b.table,fa=a.flags,fb=b.flags;
+          let nq=0;
+          for(let i=0,i2=0;i<bricks;i++,i2+=2) {
+            const m0=Math.min(a2[i2],b2[i2]),m1=Math.min(a2[i2+1],b2[i2+1]),d=Math.min(m0,m1);
+            farBuf[i2]=m0; farBuf[i2+1]=m1;
+            if(d>0&&(at[i]!==bt[i]||(d===1&&(((fa[i]&1)&&(fb[i]&2))||(((fa[i]|fb[i])&4)!==0))))) {
+              farBuf[i2]=0; farBuf[i2+1]=0; bfsQ[nq++]=i;
+            }
+          }
+          if(nq) repairFar2(nq);
+          dev.queue.writeTexture({texture:far},farBuf,{bytesPerRow:BX*2,rowsPerImage:BY},blocks);
         }
         if(needScan) {
           blendKey=bk;
-          const af=a.far,bf=b.far,at=a.table;
+          const a2=a.far2,b2=b.far2,at=a.table;
           let na=0,nf=0;
-          for(let i=0;i<bricks;i++) {
-            const d=af[i]<bf[i]?af[i]:bf[i];
+          for(let i=0,i2=0;i<bricks;i++,i2+=2) {
+            const d=Math.min(a2[i2],b2[i2],a2[i2+1],b2[i2+1]);
             if(d<=2) {
               activeArr[na++]=i;
               phiState[i]=0;

@@ -32,9 +32,10 @@ function cancelBoot() {
   const fs=failShapes;onShapes=failShapes=null;fs?.(Error('cancelled'));
 }
 function stopRaf() {
+  wakeSkip=true;
   if(!raf) return;
   cancelAnimationFrame(raf);
-  raf=0; wakeSkip=true;
+  raf=0;
 }
 function fail(e) {
   if(failed) return;
@@ -92,7 +93,7 @@ const camera=new Camera(canvas),fov=.66;
 const needLoop=()=>!settings.paused||scrub||!!warming||goal!==undefined||waiting.length>0||needResize||isCameraMoving(camera)||idle<106;
 const wake=()=>{if(started&&!failed&&!document.hidden&&!raf) raf=requestAnimationFrame(tick);};
 function home() {
-  const far=Math.max(1,1.75*innerHeight/innerWidth);
+  const far=innerWidth>0&&innerHeight>0?Math.max(1,1.75*innerHeight/innerWidth):1;
   camera.reset(canvas,scene.far*far*units,scene.target.map(v=>v*units),fov,.5,-.1);
   idle=0; wake();
 }
@@ -188,6 +189,7 @@ function setPaused(v) {
   gui.pause?.updateDisplay();
   gui.time?.updateDisplay();
   if(!v) {frames=0;since=performance.now();gov.reset(false);wake();}
+  else if(busy) wake();
 }
 function applyAuto(next) {
   quality=LEVELS[next];
@@ -198,7 +200,7 @@ function note(text) {$('particle-counter').textContent=text;}
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
   for(let n=0;n<8&&warming.k<warming.to;n++) {
-    for(let i=0;i<16;i++) if(warming.k+i<=warming.to+1) want(warming.k+i,false,true);
+    for(let i=0;i<16;i++) if(warming.k+i<=warming.to+1) want(warming.k+i,false,!settings.paused&&!scrub);
     const f=cache.get(warming.k);
     if(!f) return false;
     gpu.load(f);
@@ -212,22 +214,22 @@ function warm() {
   return true;
 }
 function loading(v) {
-  if(v) {frames=0;since=lastTime;gov.skipNext();}
+  if(v) {frames=0;since=lastTime;wakeSkip=true;gov.skipNext();}
   if(v!==busy) {busy=v;note(v?'Loading':'');}
 }
 function tick(now) {
   raf=0;
   if(failed||document.hidden) return;
   if(needResize) {needResize=false;resize();}
+  if(goal!==undefined&&!warming) seek(goal,2);
+  if(warming&&!warm()) {lastTime=now;loading(true);if(cache.has(warming.k)) wake();return;}
+  if(manual&&!waiting.length) return;
+  const playing=!settings.paused&&!scrub;
+  if(!playing&&!waiting.length&&inFlight>0&&!camera.dirty) return;
   const rawDt=now-lastTime;
   lastTime=now;
   const dt=manual||(wakeSkip?1/60:Math.min(.1,rawDt/1000));
   wakeSkip=false;
-  if(goal!==undefined&&!warming) seek(goal,2);
-  if(warming&&!warm()) {loading(true);if(cache.has(warming.k)) wake();return;}
-  if(manual&&!waiting.length) return;
-  const playing=!settings.paused&&!scrub;
-  if(!playing&&!waiting.length&&inFlight>0&&!camera.dirty) return;
   let step=0;
   const firstOnly=playing&&!manual&&t===0&&!gpu.has(1)&&!cache.has(1);
   if(playing&&!firstOnly) {

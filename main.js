@@ -983,6 +983,7 @@ export async function main(adapter) {
 
     function setFastSmooth(on) {
       userTouchedFastSmooth = true;
+      autoGov.reset(true);
       applyFastSmooth(on);
     }
 

@@ -334,17 +334,15 @@ fn scan_blocks(
     }
     workgroupBarrier();
 
-    if (sg_id == 0u) {
-        let v_sum = select(0u, sg_sums[min(sg_lid, 15u)], sg_lid < num_sg);
-        let v_hl  = select(0u, sg_hl[min(sg_lid, 15u)], sg_lid < num_sg);
-        let wg_total  = subgroupAdd(v_sum);
-        let wg_hl_tot = subgroupAdd(v_hl);
-        if (sg_lid == 0u) {
-            if (wg_total == 0u) {
-                group_sums[wg.x] = vec4<u32>(0u);
-            } else {
-                group_sums[wg.x] = vec4<u32>(wg_total, wg_hl_tot >> 16u, wg_hl_tot & 0xFFFFu, 1u);
-            }
+    let v_sum = select(0u, sg_sums[min(sg_lid, 15u)], sg_lid < num_sg);
+    let v_hl  = select(0u, sg_hl[min(sg_lid, 15u)], sg_lid < num_sg);
+    let wg_total  = subgroupAdd(v_sum);
+    let wg_hl_tot = subgroupAdd(v_hl);
+    if (sg_id == 0u && sg_lid == 0u) {
+        if (wg_total == 0u) {
+            group_sums[wg.x] = vec4<u32>(0u);
+        } else {
+            group_sums[wg.x] = vec4<u32>(wg_total, wg_hl_tot >> 16u, wg_hl_tot & 0xFFFFu, 1u);
         }
     }
 }

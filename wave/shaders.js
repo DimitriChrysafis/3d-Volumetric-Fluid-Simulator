@@ -75,24 +75,29 @@ fn normal(x:vec3f)->vec3f {
   return normalize(g+vec3f(0,1e-6,0));
 }
 fn flow(x:vec3f)->vec3f {return textureSampleLevel(flowT,smooth3,grid(x)/S.field.xyz,0.0).xyz*FLOW;}
+const H=${f(meta.voxel)};
+const INV_BRICK=${f(1/(8*meta.voxel))};
+const BRICK_OFF=${f(meta.lo/(8*meta.voxel)+0.0625)};
+const INV_BLOCKS=vec3f(${meta.field.map(n=>f(8/n)).join(',')});
+const FAR_TOP=vec3i(${meta.field.map(n=>n/8-1).join(',')});
 fn crossing(o:vec3f,d:vec3f,end:f32,side:f32)->vec2f {
   if(!WATER) {return vec2f(-1.0,end);}
-  let h=S.field.w;
-  let g=grid(o)/8.0+0.0625;
-  let q=d/(8.0*h);
+  let g=o*INV_BRICK+BRICK_OFF;
+  let q=d*INV_BRICK;
   let inv=1.0/max(abs(q),vec3f(1e-9));
-  let top=vec3i(textureDimensions(farT))-1;
+  let hs=H*side;
   var t=0.0;
   for(var i=0;i<150;i++) {
     if(t>=end) {return vec2f(-1.0,end);}
     let p=g+q*t;
     let c=floor(p);
-    let k=f32(textureLoad(farT,clamp(vec3i(c),vec3i(0),top),0).r);
-    let s=sd(o+d*t)*side;
+    let f2=textureLoad(farT,clamp(vec3i(c),vec3i(0),FAR_TOP),0).rg;
+    let k=f32(select(f2.x,f2.y,q.y>=0.0));
+    let s=textureSampleLevel(phiT,smooth3,p*INV_BLOCKS,0.0).r*hs;
     if(k==0.0&&s<0.0) {return vec2f(max(0.0,t+s),t);}
     let f=p-c;
-    let e=max(select(f,1.0-f,q>=vec3f(0))+(k-1.0),vec3f(1e-5))*inv;
-    t=select(t+max(s*0.92,0.12*h),t+0.02*h+min(e.x,min(e.y,e.z)),k>0.0);
+    let e=max(select(f,1.0-f,q>=vec3f(0.0))+(k-1.0),vec3f(1e-5))*inv;
+    t=select(t+max(s*0.92,0.12*H),t+0.02*H+min(e.x,min(e.y,e.z)),k>0.0);
   }
   return vec2f(-1.0,end);
 }
@@ -639,7 +644,7 @@ fn skyColor(d:vec3f,lod:f32)->h3 {
   let e=asin(clamp(d.y,-1.0,1.0))/(0.5*PI);
   let up=(sqrt(0.617796+0.856*max(e,0.0))-0.786)/0.428;
   let v=select(1888.0*(1.0-up),1888.0-2400.0*e,e<0.0)/2048.0;
-  let c=textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,-d.z)/(2.0*PI)+0.5,v),lod*1.6).rgb;
+  let c=textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,select(-d.z,1.0,d.x==0.0&&d.z==0.0))/(2.0*PI)+0.5,v),lod*1.6).rgb;
   return h3(4.0*c/(1.004-c));
 }
 fn sunSpot(d:vec3f,sharp:f32)->h3 {
@@ -735,7 +740,7 @@ fn badge(p:vec2f)->f32 {
   d=min(d,abs(length(p-vec2f(0.08,-0.09))-0.08));
   d=min(d,stroke(p,vec2f(0.005,-0.06),vec2f(0.10,0.09)))-0.024;
   let q=p-vec2f(-0.01,0.235);
-  let turn=(fract(atan2(q.x,q.y)/(2.0*PI)*5.0+0.5)-0.5)*2.0*PI/5.0;
+  let turn=(fract(atan2(q.x,select(q.y,1.0,q.x==0.0&&q.y==0.0))/(2.0*PI)*5.0+0.5)-0.5)*2.0*PI/5.0;
   let e=length(q)*vec2f(cos(turn),abs(sin(turn)));
   d=min(d,(e.x*0.62+e.y*0.95-0.052));
   return min(d,abs(length(p-vec2f(-0.01,0.02))-0.36)-0.014);
@@ -766,7 +771,7 @@ fn marble(p:vec3f)->h3 {
   c=mix(c,mix(h3(0.10,0.55,0.85),h3(0.80,0.88,0.95),hf(smoothstep(0.55,0.75,noise3(s*2.0+31.0)))),hf(0.85*(1.0-smoothstep(0.0,thick,vein))));
   let g=p*85.0;
   let h=hash4(vec4u(vec3u(vec3i(floor(g))+1000),9u));
-  let spark=smoothstep(0.42,0.1,length(fract(g)-0.5))*step(0.90,h.x);
+  let spark=(1.0-smoothstep(0.1,0.42,length(fract(g)-0.5)))*step(0.90,h.x);
   return c+hf(spark*(0.25+0.5*h.y))*mix(h3(0.35,0.65,1.0),h3(0.95,0.75,1.0),hf(h.z));
 }
 fn paint(i:u32,x:vec3f)->h3 {

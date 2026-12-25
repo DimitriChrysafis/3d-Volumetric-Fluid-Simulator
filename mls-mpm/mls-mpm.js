@@ -372,18 +372,18 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
         const p2g1Sub1SparseSg = `
     if (lid == 0u) { s_qps = u32(count <= P2G1_SPARSE); }
     if (workgroupUniformLoad(&s_qps) != 0u) {
+        let has_p = sg_id == 0u && sg_lid < count;
+        var in_b = true;
+        var cell = vec3i(0);
+        var d = P1V3(0.0);
+        if (has_p) {
+            let cs = loadCD(start + sg_lid);
+            cell = cs.cell;
+            d = cs.d;
+            in_b = all(vec3u(cell - o + 1) < vec3u(8u));
+        }
+        let all_in = subgroupAll(in_b);
         if (sg_id == 0u) {
-            let has_p = sg_lid < count;
-            var in_b = true;
-            var cell = vec3i(0);
-            var d = P1V3(0.0);
-            if (has_p) {
-                let cs = loadCD(start + sg_lid);
-                cell = cs.cell;
-                d = cs.d;
-                in_b = all(vec3u(cell - o + 1) < vec3u(8u));
-            }
-            let all_in = subgroupAll(in_b);
             if (sg_lid == 0u) {
                 active_bins[e].x = select(0u, count, all_in);
             }

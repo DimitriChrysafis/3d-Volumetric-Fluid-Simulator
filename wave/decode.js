@@ -1,4 +1,4 @@
-let meta,gen=0,focus=0,busy=false,prefetch=true,decoding=false,distBuf,distX=0,distY=0,distZ=0,wakeGen;
+let meta,gen=0,focus=0,busy=false,prefetch=true,decoding=false,sPrev,sCur,distX=0,distY=0,distZ=0,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
 let genP=new Promise(r=>{wakeGen=r;});
 const chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
@@ -83,6 +83,8 @@ function initMeta(m) {
     return row;
   });
   meta=m;
+  const vScale=25.4/m.fps/m.voxel;
+  vRaw=vScale/127; vLoSq=(7*127/vScale)**2; vHiSq=(16*127/vScale)**2;
 }
 function chunk(i) {
   if(!chunks.has(i)) {
@@ -110,23 +112,55 @@ async function ahead(c) {
   for(let i=next();prefetch&&i!==undefined;i=next()) try {await chunk(i);} catch(e) {if(e?.name!=='AbortError') break;}
   busy=false;
 }
-function distances(table,[X,Y,Z]) {
-  const row=X+2,layer=row*(Y+2);
-  if(X!==distX||Y!==distY||Z!==distZ) {distBuf=new Uint8Array(layer*(Z+2)).fill(255);distX=X;distY=Y;distZ=Z;}
-  const d=distBuf,out=new Uint8Array(table.length);
-  for(let z=0,i=layer+row+1,ti=0;z<Z;z++,i+=2*row) for(let y=0;y<Y;y++,i+=2) {
-    let k=i-layer,a=255,b=Math.min(d[i-row],d[k-row],d[k],d[k+row]),p=255;
-    for(let x=0;x<X;x++,i++) {
-      const j=i+1,kl=j-layer,c=Math.min(d[j-row],d[kl-row],d[kl],d[kl+row]);
-      p=d[i]=Math.min((table[ti++]>>31)&255,1+Math.min(a,b,c,p)); a=b; b=c;
+const cl=(v,m)=>{const r=Math.floor(v*0.125);return r<0?0:r>=m?m-1:r;};
+function hitDiff(table,s0,X,XY,x0,x1,y0,y1,z0,z1) {
+  for(let cz=z0;cz<=z1;cz++) for(let cy=y0,zo=cz*XY;cy<=y1;cy++) for(let cx=x0,yo=zo+cy*X;cx<=x1;cx++) if(table[yo+cx]!==s0) return true;
+  return false;
+}
+function distances2(table,[X,Y,Z],yMin,yMax) {
+  const sRow=X+2,sLay=sRow*(Z+2);
+  if(X!==distX||Y!==distY||Z!==distZ) {sPrev=new Uint8Array(sLay);sCur=new Uint8Array(sLay).fill(255);distX=X;distY=Y;distZ=Z;}
+  const out=new Uint8Array(table.length*2).fill(255);
+  if(yMin>yMax) return out;
+  for(let dir=0;dir<2;dir++) {
+    sPrev.fill(255);
+    const y0=dir?yMax:yMin,yE=dir?-1:Y,yS=dir?-1:1;
+    for(let y=y0;y!==yE;y+=yS) {
+      for(let z=0;z<Z;z++) {
+        let p=(z+1)*sRow+1,ti=X*(y+Y*z),a=255,clv=255;
+        let b=Math.min(sCur[p-sRow],sPrev[p-sRow],sPrev[p],sPrev[p+sRow]);
+        for(let x=0;x<X;x++,p++) {
+          const j=p+1,c=Math.min(sCur[j-sRow],sPrev[j-sRow],sPrev[j],sPrev[j+sRow]);
+          sCur[p]=clv=Math.min((table[ti++]>>31)&255,1+Math.min(a,b,c,clv)); a=b; b=c;
+        }
+      }
+      for(let z=Z-1;z>=0;z--) {
+        let p=(z+1)*sRow+X,oi=(X*(y+Y*z)+X-1)*2+dir,a=255,b=sCur[p+sRow],cr=255;
+        for(let x=X-1;x>=0;x--,p--,oi-=2) {
+          const c=sCur[p-1+sRow];
+          out[oi]=cr=sCur[p]=Math.min(sCur[p],1+Math.min(a,b,c,cr)); a=b; b=c;
+        }
+      }
+      const tmp=sPrev; sPrev=sCur; sCur=tmp;
     }
   }
-  for(let z=0,i=d.length-layer-row-2,ti=table.length-1;z<Z;z++,i-=2*row) for(let y=0;y<Y;y++,i-=2) {
-    let k=i+layer,a=255,b=Math.min(d[i+row],d[k-row],d[k],d[k+row]),p=255;
-    for(let x=0;x<X;x++,i--) {
-      const j=i-1,kl=j+layer,c=Math.min(d[j+row],d[kl-row],d[kl],d[kl+row]);
-      out[ti--]=p=d[i]=Math.min(d[i],1+Math.min(a,b,c,p)); a=b; b=c;
-    }
+  return out;
+}
+function markFlags(table,far2,words,[X,Y,Z]) {
+  const XY=X*Y,bricks=XY*Z,out=new Uint8Array(bricks);
+  for(let i=0;i<bricks;i++) {
+    const w=words[i];
+    if(!w) continue;
+    const rvx=(w<<24)>>24,rvy=(w<<16)>>24,rvz=(w<<8)>>24,sq=rvx*rvx+rvy*rvy+rvz*rvz;
+    if(sq<vLoSq) continue;
+    const i2=i*2,a0=far2[i2],a1=far2[i2+1],d=a0<a1?a0:a1;
+    if(d!==1&&d!==2) continue;
+    const s0=table[i],gx=i%X,t=(i/X)|0,gy=t%Y,gz=(t/Y)|0;
+    const vx=rvx*vRaw,vy=rvy*vRaw,vz=rvz*vRaw;
+    const px=vx>0?vx:0,nx=vx<0?vx:0,py=vy>0?vy:0,ny=vy<0?vy:0,pz=vz>0?vz:0,nz=vz<0?vz:0;
+    const up=hitDiff(table,s0,X,XY,cl(8*gx-px+1.5,X),cl(8*gx+5.5-nx,X),cl(8*gy-py+1.5,Y),cl(8*gy+5.5-ny,Y),cl(8*gz-pz+1.5,Z),cl(8*gz+5.5-nz,Z));
+    const dn=hitDiff(table,s0,X,XY,cl(8*gx+nx+1.5,X),cl(8*gx+5.5+px,X),cl(8*gy+ny+1.5,Y),cl(8*gy+5.5+py,Y),cl(8*gz+nz+1.5,Z),cl(8*gz+5.5+pz,Z));
+    if(up||dn) out[i]=(up?1:0)|(dn?2:0)|(sq>=vHiSq?4:0);
   }
   return out;
 }
@@ -179,10 +213,12 @@ function decodeFrame({k,g,parts}) {
       bend[(b*n+i)*4+a]=zig(s[j]|s[half+j]<<8)*40/20000;
     }
   });
+  const [X,Y,Z]=dims,stride=X*Y;
   const table=new Int32Array(bricks).fill(-2);
   const signs=new Int8Array(sign.buffer,0,sign.length),wet=new Uint32Array(nb+1);
   wet[0]=nb;
   const factor=meta.factor,f1=factor-1,wideNb=meta.wide*nb;
+  let yMin=Y,yMax=-1;
   for(let i=0,j=0;i<bricks;i++) {
     const v=signs[i];
     if(v===1) continue;
@@ -193,6 +229,8 @@ function decodeFrame({k,g,parts}) {
         coeff[l]=a; coeff[h]=a>>8;
       }
       table[i]=j; wet[++j]=i;
+      const y=((i/X)|0)%Y;
+      if(y<yMin) yMin=y; if(y>yMax) yMax=y;
     }
   }
   const width=meta.total-meta.wide;
@@ -206,7 +244,6 @@ function decodeFrame({k,g,parts}) {
     cursor++;
   }
   if(j!==values.length) throw Error('Missing wave coefficients');
-  const [X,Y,Z]=dims,stride=X*Y;
   if(motion.length<bricks) throw Error('Invalid wave flow');
   const vel=new Int8Array(motion.buffer,0,motion.length),flow=new Int8Array(bricks*4),words=new Int32Array(flow.buffer);
   let t=bricks;
@@ -241,8 +278,9 @@ function decodeFrame({k,g,parts}) {
     }
     born[i*8+7]=q[births*7+i];
   }
-  const far=distances(table,dims);
-  postMessage({gen:g,k,births,total,pad,pose,bend,table,wet,coeff,flow,far,born},[pose.buffer,bend.buffer,table.buffer,wet.buffer,coeff.buffer,flow.buffer,far.buffer,born.buffer]);
+  const far2=distances2(table,dims,yMin,yMax);
+  const flags=markFlags(table,far2,words,dims);
+  postMessage({gen:g,k,births,total,pad,pose,bend,table,wet,coeff,flow,far2,flags,born},[pose.buffer,bend.buffer,table.buffer,wet.buffer,coeff.buffer,flow.buffer,far2.buffer,flags.buffer,born.buffer]);
 }
 async function drain() {
   if(decoding) return;
