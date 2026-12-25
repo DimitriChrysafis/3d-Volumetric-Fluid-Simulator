@@ -12,7 +12,7 @@ npm run serve
 
 Open `http://localhost:8000/?scene=dambreak` or `http://localhost:8000/?scene=waves`, or use the **Pre-simulated demos** button at the top of the page, which starts with the 40M dam break. The camera and controls are the river's: **P** pauses, **V** switches between orbit and fly, **R** restarts. Pause and hold still, and the picture keeps refining for about a second.
 
-Needs WebGPU with filtered float textures and read-write storage textures (current Chrome on Apple silicon or a recent GPU).
+Needs WebGPU. Phones start with the 10M dam break at a lower resolution.
 
 ## How it works
 
