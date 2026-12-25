@@ -56,7 +56,6 @@
             padding: 20px 26px;
             border-radius: 12px;
             width: min(520px, calc(100vw - 32px));
-            max-width: 520px;
             box-sizing: border-box;
             z-index: 200;
             box-shadow: 0 12px 40px rgba(0,0,0,0.35);
@@ -103,9 +102,6 @@
             font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
             pointer-events: none;
             z-index: 100;
-        }
-        .hud-pill:empty {
-            display: none;
         }
         #profile-hud {
             top: calc(62px + env(safe-area-inset-top, 0px));
@@ -252,7 +248,7 @@
         #timeline:has(:focus-visible) { outline: 1px solid #2fa1d6; }
         body.dam #bar { top: calc(64px + env(safe-area-inset-top, 0px)); }
         .dg.ac { z-index: 100 !important; }
-        body.demo .dg.ac { right: auto !important; top: calc(48px + env(safe-area-inset-top, 0px)); left: env(safe-area-inset-left, 0px); }
+        body.demo .dg.ac { right: auto !important; top: calc(48px + env(safe-area-inset-top, 0px)) !important; left: env(safe-area-inset-left, 0px); }
         body.demo .dg.main.a { float: left; margin: 0 0 0 15px; }
         @media (max-width: 860px) {
             .dg.ac { top: calc(64px + env(safe-area-inset-top, 0px)) !important; }
@@ -260,7 +256,6 @@
         }
         @media (max-width: 860px), (max-height: 500px) {
             body.demo #bar { top: calc(10px + env(safe-area-inset-top, 0px)); }
-            body.demo .dg.ac { top: calc(48px + env(safe-area-inset-top, 0px)) !important; }
             body.demo .dg.main {
                 max-height: calc(100dvh - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
                 overflow-y: auto;
@@ -408,69 +403,76 @@
                 },
             };
         })();
-        const demos = {
-            dambreak10: { dir: './dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
-            dambreak40: { dir: './dam_40m/', max3d: 456, buf: 64, mb: 354, mb1: 313 },
-            dambreak82: { dir: './dam/', max3d: 584, buf: 64, mb: 487, mb1: 408 },
-            waves: { dir: './data/', max3d: 656, buf: 82, mb: 556, mb1: 455 },
-        };
-        const askSize = params.has('size');
-        const isPhone = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500;
-        let size = askSize ? (['10', '82'].find(v => v === params.get('size')) ?? '40') : (isPhone ? '10' : '40');
-        const menu = document.querySelector('#bar details');
-        const setCurrent = s => {
-            size = s;
-            const id = name === 'dambreak' ? name + size : name ?? 'river';
-            for (const a of document.querySelectorAll('#bar [data-scene]')) {
-                if (a.dataset.scene === id) a.setAttribute('aria-current', 'page');
-                else a.removeAttribute('aria-current');
-            }
-            const link = document.querySelector(`[data-scene="${id}"]`);
-            if (name && link) menu.firstElementChild.textContent = link.textContent;
-            return id;
-        };
-        let activeId = setCurrent(size);
-        document.body.classList.toggle('demo', !!name);
-        document.body.classList.toggle('dam', name === 'dambreak');
-        if (name) {
-            menu.hidden = false;
-            menu.open = location.hash === '#menu';
-            history.replaceState(null, '', location.pathname + location.search);
-        }
         const mode = document.querySelector('#bar button');
         const setMode = v => mode.setAttribute('aria-checked', v);
         setMode(!!name);
         mode.addEventListener('click', () => { setMode(!name); location.href = name ? './' : './?scene=dambreak#menu'; });
         addEventListener('pageshow', e => { if (e.persisted) setMode(!!name); });
-        document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
-        document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
         const preload = list => list.forEach(href => document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href })));
         const loadDat = () => window.dat ? Promise.resolve() : new Promise(r => document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/dat.gui/dat.gui.min.js', onload: r, onerror: r })));
-        const smallAdapter = a => !a?.limits || a.limits.maxBufferSize < 536870912 || a.limits.maxStorageBufferBindingSize < 268435456;
-        const hardFits = (a, id) => {
-            const l = a?.limits, d = demos[id], b = (a?.features.has('texture-formats-tier1') ? 64 : d.buf) * 1048576;
-            return !!l && l.maxTextureDimension2D >= 8192 && l.maxTextureDimension3D >= d.max3d
-                && l.maxStorageBuffersPerShaderStage >= 6 && l.maxStorageTexturesPerShaderStage >= 2
-                && l.maxBufferSize >= b && l.maxStorageBufferBindingSize >= b;
-        };
-        const menuFits = (a, id) => hardFits(a, id) && (id === 'dambreak10' || (a.features.has('texture-formats-tier1') ? demos[id].mb1 : demos[id].mb) * 1048576 <= a.limits.maxBufferSize * 1.85);
+        const requestAdapter = () => navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+            .then(a => a ?? navigator.gpu.requestAdapter())
+            .catch(() => null);
         const fail = reason => {
             loader.hide();
             document.getElementById('error-message').style.display = 'block';
             document.getElementById('error-reason').textContent = reason;
         };
         if (name) {
+            const demos = {
+                dambreak10: { dir: './dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
+                dambreak40: { dir: './dam_40m/', max3d: 456, buf: 64, mb: 354, mb1: 313 },
+                dambreak82: { dir: './dam/', max3d: 584, buf: 64, mb: 487, mb1: 408 },
+                waves: { dir: './data/', max3d: 656, buf: 82, mb: 556, mb1: 455 },
+            };
+            const askSize = params.has('size');
+            const isPhone = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500;
+            let size = askSize ? (['10', '82'].find(v => v === params.get('size')) ?? '40') : (isPhone ? '10' : '40');
+            const menu = document.querySelector('#bar details');
+            const setCurrent = s => {
+                size = s;
+                const id = name === 'dambreak' ? name + size : name;
+                for (const a of menu.querySelectorAll('a')) {
+                    if (a.dataset.scene === id) {
+                        a.setAttribute('aria-current', 'page');
+                        menu.firstElementChild.textContent = a.textContent;
+                    } else {
+                        a.removeAttribute('aria-current');
+                    }
+                }
+                return id;
+            };
+            const activeId = setCurrent(size);
+            document.body.classList.add('demo');
+            document.body.classList.toggle('dam', name === 'dambreak');
+            menu.hidden = false;
+            menu.open = location.hash === '#menu';
+            history.replaceState(null, '', location.pathname + location.search);
+            document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
+            document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
+            const smallAdapter = a => !a?.limits || a.limits.maxBufferSize < 536870912 || a.limits.maxStorageBufferBindingSize < 268435456;
+            const hardFits = (a, id) => {
+                const l = a?.limits, d = demos[id], b = (a?.features.has('texture-formats-tier1') ? 64 : d.buf) * 1048576;
+                return !!l && l.maxTextureDimension2D >= 8192 && l.maxTextureDimension3D >= d.max3d
+                    && l.maxStorageBuffersPerShaderStage >= 6 && l.maxStorageTexturesPerShaderStage >= 2
+                    && l.maxBufferSize >= b && l.maxStorageBufferBindingSize >= b;
+            };
+            const menuFits = (a, id) => hardFits(a, id) && (id === 'dambreak10' || (a.features.has('texture-formats-tier1') ? demos[id].mb1 : demos[id].mb) * 1048576 <= a.limits.maxBufferSize * 1.85);
             if (!navigator.gpu) fail('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
             else {
                 let boot;
+                const abort = e => {
+                    if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
+                    fail(e?.message ?? e);
+                };
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261225d', './wave/gpu.js?v=20261225d', './wave/shaders.js?v=20261225d', './wave/timeline.js?v=20261225d', './camera.js?v=20261225d', './common.js?v=20261225d']);
-                    const worker = new Worker('./wave/decode.js?v=20261225d', { type: 'module' });
-                    boot = { worker, msgs: [], workerError: false, dead: false, size, activeId };
+                    preload(['./wave/main.js?v=20261225e', './wave/gpu.js?v=20261225e', './wave/shaders.js?v=20261225e', './wave/timeline.js?v=20261225e', './camera.js?v=20261225e', './common.js?v=20261225e']);
+                    const worker = new Worker('./wave/decode.js?v=20261225e', { type: 'module' });
+                    boot = { worker, msgs: [], workerError: false, dead: false, activeId };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
-                    const rawAdapterP = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).catch(() => null);
+                    const rawAdapterP = requestAdapter();
                     const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
                     const needT0 = !(Number(params.get('t')) > 0);
                     const loadMeta = base => {
@@ -485,9 +487,7 @@
                     boot.adapterP = rawAdapterP.then(a => {
                         if (boot.dead) return a;
                         if (name === 'dambreak' && !askSize && !isPhone) {
-                            const s = smallAdapter(a) ? '10' : '40';
-                            activeId = setCurrent(s);
-                            boot.size = s; boot.activeId = activeId;
+                            boot.activeId = setCurrent(smallAdapter(a) ? '10' : '40');
                         }
                         if (a) {
                             boot.small = smallAdapter(a);
@@ -504,7 +504,7 @@
                         boot.metaP = loadMeta(base);
                         boot.chunk0P = needT0 ? loadChunk0(base) : null;
                     } else {
-                        const chosenP = boot.adapterP.then(() => baseOf(boot.size));
+                        const chosenP = boot.adapterP.then(() => baseOf(size));
                         boot.metaP = chosenP.then(loadMeta);
                         boot.chunk0P = needT0 ? chosenP.then(loadChunk0) : null;
                     }
@@ -514,20 +514,19 @@
                     boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261225d').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
+                    import('./wave/main.js?v=20261225e').catch(abort);
                 } catch (e) {
-                    if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
-                    fail(e?.message ?? e);
+                    abort(e);
                 }
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261225d`).then(r => r.ok ? r.text() : null, () => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261225e`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261225d', './camera.js?v=20261225d', './mls-mpm/mls-mpm.js?v=20261225d',
-                    './render/fluidRender.js?v=20261225d', './common.js?v=20261225d', './scenes.js?v=20261216b',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225d'] : []),
+                    './main.js?v=20261225e', './camera.js?v=20261225e', './mls-mpm/mls-mpm.js?v=20261225e',
+                    './render/fluidRender.js?v=20261225e', './common.js?v=20261225e', './scenes.js?v=20261225e',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225e'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -536,7 +535,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && import('./main.js?v=20261225d');
+            const river = navigator.gpu && import('./main.js?v=20261225e');
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1
@@ -553,9 +552,7 @@
             if (!navigator.gpu) {
                 fallbackReason = 'Showing video: this browser does not support WebGPU.';
             } else {
-                const rawAdapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
-                    .then(a => a ?? navigator.gpu.requestAdapter())
-                    .catch(() => null);
+                const rawAdapter = await requestAdapter();
                 if (!rawAdapter) {
                     fallbackReason = 'Showing video: WebGPU is unavailable on this device.';
                 } else if (!hasCoreLimits(rawAdapter.limits)) {

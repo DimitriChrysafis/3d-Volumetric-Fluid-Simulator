@@ -142,31 +142,18 @@ export class Camera {
         };
 
         window.addEventListener('mousemove', (event) => {
-            if (this.mode === 'fly') {
-                let dx, dy;
-                if (this.isLocked) {
-                    if (this._ignoreMoveEvents > 0) {
-                        this._ignoreMoveEvents--;
-                        return;
-                    }
-                    dx = event.movementX || 0;
-                    dy = event.movementY || 0;
-                    if (dx === 0 && dy === 0) return;
-                    if ((Math.abs(dx) > 250 || Math.abs(dy) > 250) && performance.now() - this._lockTimeMs < 120) {
-                        return;
-                    }
-                    dx = Math.max(-200, Math.min(200, dx));
-                    dy = Math.max(-200, Math.min(200, dy));
-                } else if (this.isDragging) {
-                    dx = event.clientX - this.prevX;
-                    dy = event.clientY - this.prevY;
-                    this.prevX = event.clientX;
-                    this.prevY = event.clientY;
-                    if (dx === 0 && dy === 0) return;
-                } else {
+            if (this.mode === 'fly' && this.isLocked) {
+                if (this._ignoreMoveEvents > 0) {
+                    this._ignoreMoveEvents--;
                     return;
                 }
-                look(dx, dy);
+                const dx = event.movementX || 0;
+                const dy = event.movementY || 0;
+                if (dx === 0 && dy === 0) return;
+                if ((Math.abs(dx) > 250 || Math.abs(dy) > 250) && performance.now() - this._lockTimeMs < 120) {
+                    return;
+                }
+                look(Math.max(-200, Math.min(200, dx)), Math.max(-200, Math.min(200, dy)));
                 return;
             }
 
@@ -259,8 +246,6 @@ export class Camera {
                 this._grabbed = false;
             } else if (!this._grabbed) {
                 setTouch(t);
-            } else {
-                this._touchN = 0;
             }
         };
         canvasElement.addEventListener('touchend', endTouch);
@@ -362,10 +347,8 @@ export class Camera {
         if (!key) return;
         const prev = this.keys[key];
         this.keys[key] = pressed;
-        if (key === 'fast') {
-            if (this.mode === 'fly' && pressed !== prev) {
-                this._notifyState();
-            }
+        if (key === 'fast' && this.mode === 'fly' && pressed !== prev) {
+            this._notifyState();
         }
     }
 
@@ -388,31 +371,27 @@ export class Camera {
         const el = this.canvasElement;
         const active = document.activeElement;
         if (active === el) return;
-        if (active && active !== document.body && active !== document.documentElement && typeof active.blur === 'function') {
-            active.blur();
+        if (active && active !== document.body && active !== document.documentElement) {
+            active.blur?.();
         }
-        if (el && typeof el.focus === 'function') {
-            el.focus({ preventScroll: true });
-        }
+        el.focus({ preventScroll: true });
     }
 
     async requestFlyLock() {
         if (this.mode !== 'fly' || this.isLocked) return;
         this.focusCanvas();
         const el = this.canvasElement;
-        if (!el || !el.requestPointerLock) {
+        if (!el.requestPointerLock) {
             this._emitLockError();
             return;
         }
         try {
-            const p = el.requestPointerLock({ unadjustedMovement: true });
-            if (p && typeof p.then === 'function') await p;
+            await el.requestPointerLock({ unadjustedMovement: true });
         } catch (err) {
             if (this.mode !== 'fly' || this.isLocked) return;
             if (err?.name === 'NotSupportedError' || err?.name === 'TypeError') {
                 try {
-                    const p2 = el.requestPointerLock();
-                    if (p2 && typeof p2.then === 'function') await p2;
+                    await el.requestPointerLock();
                 } catch {
                     if (this.mode === 'fly' && !this.isLocked) this._emitLockError();
                 }

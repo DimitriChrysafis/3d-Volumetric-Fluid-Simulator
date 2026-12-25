@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261225d';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261225d';
-import { FluidRenderer } from './render/fluidRender.js?v=20261225d';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261225d';
+import { Camera } from './camera.js?v=20261225e';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261225e';
+import { FluidRenderer } from './render/fluidRender.js?v=20261225e';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261225e';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -9,7 +9,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
   RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261216b';
+} from './scenes.js?v=20261225e';
 
 const AUTO_LEVELS = [
   { scale: 1.0, fastSmooth: false },
@@ -80,15 +80,6 @@ async function init(adapter) {
   const sgMax = adapter.info?.subgroupMaxSize ?? 0;
   const wgslLang = navigator.gpu.wgslLanguageFeatures;
   const wantSubgroups = allowSubgroups && adapter.features.has('subgroups');
-  const wantSortSg = wantSubgroups && (wgslLang?.has('subgroup_id') ?? false) && sgMin >= 16 && sgMax >= sgMin && sgMax <= 128;
-  const wantSg32 = wantSubgroups && sgMin === 32 && sgMax === 32;
-  for (const name of [
-    'mls-mpm/sceneSdf', 'mls-mpm/particlePos', wantSortSg ? 'mls-mpm/sortB6_subgroups' : 'mls-mpm/sortB6',
-    'mls-mpm/clearGrid', 'mls-mpm/allocBricks', 'mls-mpm/p2g_1', 'mls-mpm/p2g_2', 'mls-mpm/updateGrid',
-    'mls-mpm/g2p', 'mls-mpm/ducks', 'render/common', 'render/submerge', 'render/scene', 'render/duck',
-    'render/sphere', 'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
-    ...(urlParams.get('mode') === 'fluid' ? ['render/ssfr', 'render/ssfrSmooth', ...(wantSg32 ? ['render/spherePrepareFluid'] : [])] : []),
-  ]) loadShader(name).catch(() => {});
 
   const requiredFeatures = [];
   if (wantSubgroups) requiredFeatures.push('subgroups');
@@ -175,13 +166,10 @@ function computeSimRayInto(rect, clientX, clientY, outRo, outRd) {
 
   const vx = invP[0] * ndcX;
   const vy = invP[5] * ndcY;
-  const vz = -1.0;
-  const vlen = Math.hypot(vx, vy, vz) || 1;
-  const dvx = vx / vlen, dvy = vy / vlen, dvz = vz / vlen;
 
-  let rdx = invV[0] * dvx + invV[4] * dvy + invV[8] * dvz;
-  let rdy = invV[1] * dvx + invV[5] * dvy + invV[9] * dvz;
-  let rdz = invV[2] * dvx + invV[6] * dvy + invV[10] * dvz;
+  let rdx = invV[0] * vx + invV[4] * vy - invV[8];
+  let rdy = invV[1] * vx + invV[5] * vy - invV[9];
+  let rdz = invV[2] * vx + invV[6] * vy - invV[10];
   const rlen = Math.hypot(rdx, rdy, rdz) || 1;
   rdx /= rlen; rdy /= rlen; rdz /= rlen;
 
@@ -265,7 +253,6 @@ export async function main(adapter) {
       RIVER_CONFIG.emitRate = Math.max(1, Math.round(RIVER_CONFIG.emitRate * scale));
       RIVER_CONFIG.recycleRate = Math.max(1, Math.round(RIVER_CONFIG.recycleRate * scale));
     }
-    const particleCapacity = finalParticles;
     let vramSafeCap = maxSingleBuf >= 1073741824
       ? Math.min(gpuMaxCap, 16000000)
       : (maxSingleBuf >= 268435456 ? Math.min(gpuMaxCap, 8000000) : Math.min(gpuMaxCap, 4000000));
@@ -275,7 +262,7 @@ export async function main(adapter) {
 
     // 500K-16M parity: radius ~ density^(-1/3) on the 0.01 slider grid (1.24 @ 500K, 0.98 @ 1M, 0.78 @ 2M,
     // 0.68 @ 3M, 0.62 @ 4M, 0.57 @ 5M, 0.54 @ 6M, 0.49 @ 8M, 0.46 @ 10M, 0.43 @ 12M, 0.39 @ 16M), per-splat thickness ~ density^(1/6)
-    const densityScale = particleCapacity / 2000000;
+    const densityScale = finalParticles / 2000000;
     const densityInvCbrt = Math.pow(densityScale, -1 / 3);
     const particleRadius = Math.max(0.25, Math.min(1.8, Math.round(0.78 * densityInvCbrt * 100) / 100));
     const fluidRadius = Math.max(0.80 * densityInvCbrt, particleRadius * 1.50);
@@ -292,7 +279,6 @@ export async function main(adapter) {
     // BlockUniforms: 32B header (count/hover/sel/pad + cos/sin/topY/topZ) + 8 * 48B = 416 bytes
     const blockUniformSize = 32 + MAX_BLOCKS * BLOCK_STRIDE_FLOATS * 4;
     const blockBufferData = new ArrayBuffer(blockUniformSize);
-    const blockHeaderU32 = new Uint32Array(blockBufferData, 0, 4);
     const blockHeaderI32 = new Int32Array(blockBufferData, 0, 4);
     const blockTimeScaleF32 = new Float32Array(blockBufferData, 12, 1);
     const blockSlopeF32 = new Float32Array(blockBufferData, 16, 4);
@@ -406,9 +392,7 @@ export async function main(adapter) {
       lastCounterParticles = p;
       lastCounterDucks = babyDucks;
       lastCounterUpdateMs = nowMs;
-      if (particleCounterEl) {
-        particleCounterEl.textContent = `${p.toLocaleString()} particles\n${babyDucks} ducks`;
-      }
+      particleCounterEl.textContent = `${p.toLocaleString()} particles\n${babyDucks} ducks`;
     }
 
     function applySlope(newDeg) {
@@ -430,7 +414,7 @@ export async function main(adapter) {
     }
 
     function syncBlocksToGpu() {
-      blockHeaderU32[0] = blocks.length;
+      blockHeaderI32[0] = blocks.length;
       blockHeaderI32[1] = hoveredIdx;
       blockHeaderI32[2] = selectedIdx;
       blockTimeScaleF32[0] = settings.timeScale;
@@ -503,7 +487,6 @@ export async function main(adapter) {
       blocks = createDefaultBlocks(slopeDeg);
       hoveredIdx = -1;
       selectedIdx = -1;
-      blocksDirty = true;
       sceneVisualDirty = true;
       renderer.invalidateCull();
       syncBlocksToGpu();
@@ -731,11 +714,10 @@ export async function main(adapter) {
           const b = blocks[selectedIdx];
           const ox = b.pos[0], oy = b.pos[1], oz = b.pos[2];
           const hadVel = b.vel[0] !== 0 || b.vel[1] !== 0 || b.vel[2] !== 0;
-          let oldSnapMask = 0;
-          for (let j = 0; j < blocks.length; j++) if (blocks[j].snapped) oldSnapMask |= (1 << j);
+          const snapMask = () => blocks.reduce((m, blk, j) => m | (blk.snapped ? 1 << j : 0), 0);
+          const oldSnapMask = snapMask();
           snapAndPlaceBlock(selectedIdx, hit.x + dragOffsetX, hit.s + dragOffsetS);
-          let newSnapMask = 0;
-          for (let j = 0; j < blocks.length; j++) if (blocks[j].snapped) newSnapMask |= (1 << j);
+          const newSnapMask = snapMask();
           const posChanged = b.pos[0] !== ox || b.pos[1] !== oy || b.pos[2] !== oz;
           const snapChanged = newSnapMask !== oldSnapMask;
           b.vel[0] = Math.max(-2.6, Math.min(2.6, (b.pos[0] - ox) * 0.55));
@@ -830,7 +812,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new (await import('./profiler.js?v=20261225d')).GpuProfiler(device, true, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261225e')).GpuProfiler(device, passTimingEnabled)
       : null;
 
     const profileState = {
@@ -918,12 +900,10 @@ export async function main(adapter) {
       profileLastVisCopyMs = 0;
     }
     if (profileEnabled) {
-      if (profileHudEl) {
-        profileHudEl.style.display = 'block';
-        const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoGov.level].scale}x` : initialRenderScale;
-        lastProfileHudText = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
-        profileHudEl.textContent = lastProfileHudText;
-      }
+      profileHudEl.style.display = 'block';
+      const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoGov.level].scale}x` : initialRenderScale;
+      lastProfileHudText = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
+      profileHudEl.textContent = lastProfileHudText;
       profileVisReadbackBuf = device.createBuffer({
         label: 'profile visible count readback',
         size: renderer.bucketArgsBuffer.size,
@@ -1084,7 +1064,6 @@ export async function main(adapter) {
       flySpeed: camera.flyBaseSpeed,
       resetView: resetCameraView,
     };
-    if (startFluidMode) applyFluidMode(true);
     if (startFastSmooth) applyFastSmooth(true);
 
     const flySpeedEl = document.getElementById('fly-speed');
@@ -1098,24 +1077,20 @@ export async function main(adapter) {
       const locked = inFly && camera.isLocked;
       canvas.classList.toggle('fly-unlocked', inFly && !locked);
       canvas.classList.toggle('fly-locked', locked);
-      if (crosshairEl) crosshairEl.style.display = locked ? 'block' : 'none';
-      if (flySpeedEl) {
-        if (inFly) {
-          const eff = Math.round(camera.getEffectiveFlySpeed());
-          const tag = camera.keys.fast ? 'Boost' : 'Fly';
-          flySpeedEl.textContent = `${tag} ${eff} u/s` + (locked ? ' · Esc unlock' : '');
-          flySpeedEl.style.display = 'block';
-        } else {
-          flySpeedEl.style.display = 'none';
-        }
+      crosshairEl.style.display = locked ? 'block' : 'none';
+      if (inFly) {
+        const eff = Math.round(camera.getEffectiveFlySpeed());
+        const tag = camera.keys.fast ? 'Boost' : 'Fly';
+        flySpeedEl.textContent = `${tag} ${eff} u/s` + (locked ? ' · Esc unlock' : '');
+        flySpeedEl.style.display = 'block';
+      } else {
+        flySpeedEl.style.display = 'none';
       }
-      if (flyHintEl) {
-        if (inFly && !locked) {
-          flyHintEl.textContent = flyLockErrorText || 'Click canvas to immerse cursor · Arrows fly · Space/C up/down · Shift boost · Wheel speed · V orbit';
-          flyHintEl.style.display = 'block';
-        } else {
-          flyHintEl.style.display = 'none';
-        }
+      if (inFly && !locked) {
+        flyHintEl.textContent = flyLockErrorText || 'Click canvas to immerse cursor · Arrows fly · Space/C up/down · Shift boost · Wheel speed · V orbit';
+        flyHintEl.style.display = 'block';
+      } else {
+        flyHintEl.style.display = 'none';
       }
     }
 
@@ -1317,26 +1292,20 @@ export async function main(adapter) {
     let lastTime = performance.now();
     let prevRawMs = lastTime;
     let framesInFlight = 0;
-    const onOom = () => {
+    const halt = (message) => {
       if (lost) return;
       clearTimeout(fluidWarmTimer);
       renderer.disposed = true;
       lost = true;
       stopFrame();
-      fail(new Error('Not enough graphics memory for this scene.'));
+      fail(new Error(message));
     };
+    const onOom = () => halt('Not enough graphics memory for this scene.');
     device.addEventListener('uncapturederror', (ev) => {
       if (typeof GPUOutOfMemoryError !== 'undefined' && ev.error instanceof GPUOutOfMemoryError) onOom();
     });
     if (device.__oom) { onOom(); return; }
-    device.lost.then((info) => {
-      if (lost) return;
-      clearTimeout(fluidWarmTimer);
-      renderer.disposed = true;
-      lost = true;
-      stopFrame();
-      fail(new Error(`The GPU stopped (${info.message || info.reason}). Reload the page.`));
-    });
+    device.lost.then((info) => halt(`The GPU stopped (${info.message || info.reason}). Reload the page.`));
     function frame() {
       rafId = 0;
       if (lost || captureMode || document.hidden) return;
@@ -1455,7 +1424,7 @@ export async function main(adapter) {
         const fps = Math.round((fpsFrames * 1000) / fpsElapsed);
         profileState.fps = fps;
         if (fps !== lastFpsShown) {
-          if (fpsBadgeEl) fpsBadgeEl.textContent = `${fps} FPS`;
+          fpsBadgeEl.textContent = `${fps} FPS`;
           lastFpsShown = fps;
         }
         const winNext = autoGov.window(now, autoActive);
@@ -1463,7 +1432,7 @@ export async function main(adapter) {
         fpsFrames = 0;
         fpsLastSampleMs = now;
       }
-      if (profileEnabled && profileHudEl && (now - profileLastHudMs) >= 250) {
+      if (profileEnabled && (now - profileLastHudMs) >= 250) {
         profileLastHudMs = now;
         const hwMs = profileState.hwGpuMsEma >= 0 ? profileState.hwGpuMsEma : profileState.gpuMsEma;
         const gpuStr = hwMs >= 0 ? `${hwMs.toFixed(2)}ms` : '--ms';
