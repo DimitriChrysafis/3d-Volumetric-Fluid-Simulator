@@ -1,6 +1,6 @@
 // Two-Way Fluid-Rigid Body Floating Rubber Duck Physics (GPU Compute)
-// - Split cell_mass (4B) + cell_vel (12B): checks cell_mass > 3000000 before loading cell_vel!
-// - Hoisted stencil row/col indexing + last_wet_cy + single reused toFlumeLocal(d.pos)
+// - Column-per-lane sampling with descending Y-brick caching & non-atomic s_col_top
+// - Single-barrier fluid gather + lane-0 scalar duck-duck for <= 17 ducks
 // Prepended with sceneSdf.wgsl at pipeline creation.
 
 struct BrickVelF16 {
@@ -40,14 +40,14 @@ override blocks_z: u32 = 40u;
 @group(0) @binding(4) var<uniform> dparams: DuckSimParams;
 @group(0) @binding(5) var<storage, read_write> duck_stats: array<atomic<u32>, 1>;
 
-var<workgroup> s_mv: array<vec4f, 64>;
-var<workgroup> s_curl: array<f32, 64>;
-var<workgroup> s_col_top: array<atomic<u32>, 25>;
+var<workgroup> s_mv: array<vec4f, 32>;
+var<workgroup> s_curl: array<f32, 25>;
+var<workgroup> s_col_top: array<u32, 25>;
 var<workgroup> s_cur_pos: vec4f;
 var<workgroup> s_cur_vel: vec3f;
-var<workgroup> s_dv: array<vec3f, 64>;
+var<workgroup> s_dv: array<vec3f, 32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(32)
 fn updateDucks(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -85,59 +85,57 @@ fn updateDucks(
     let max_x_i = box_x - 1;
     let max_z_i = box_z - 1;
 
-    var mass_sum = 0.0;
-    var vel_sum = vec3f(0.0);
-    var curl_sum = 0.0;
+    if (is_alive && lid < 25u) {
+        let ox_u = lid / 5u;
+        let oz_u = lid - ox_u * 5u;
+        let ox = i32(ox_u) - 2;
+        let oz = i32(oz_u) - 2;
+        let cx = clamp(cx0 + ox * step_h, 0, max_x_i);
+        let cz = clamp(cz0 + oz * step_h, 0, max_z_i);
+        let dx_w = f32(cx - cx0);
+        let dz_w = f32(cz - cz0);
+        let w_col = 1.0 / (1.0 + 0.12 * f32(ox * ox + oz * oz));
 
-    if (is_alive) {
-        let ny = u32(cy_hi - cy_lo + 1);
-        let total_cells = 25u * ny;
-        for (var s = lid; s < total_cells; s += 64u) {
-            let ky = s / 25u;
-            let col = s - ky * 25u;
-            let ox_u = col / 5u;
-            let oz_u = col - ox_u * 5u;
-            let ox = i32(ox_u) - 2;
-            let oz = i32(oz_u) - 2;
-            let cx = clamp(cx0 + ox * step_h, 0, max_x_i);
-            let cz = clamp(cz0 + oz * step_h, 0, max_z_i);
-            let cy = cy_lo + i32(ky);
-            let bi = ((u32(cx) >> 3u) * blocks_y + (u32(cy) >> 3u)) * blocks_z + (u32(cz) >> 3u);
-            let s1 = brick_vel_f16.map[bi];
-            if (s1 > 0u) {
-                let gi = ((s1 - 1u) << 9u) | ((u32(cx) & 7u) << 6u) | ((u32(cy) & 7u) << 3u) | (u32(cz) & 7u);
-                let cv = brick_vel_f16.cells[gi];
-                if ((cv.y >> 16u) > wet_mass_threshold_f16) {
-                    let vy_m = unpack2x16float(cv.y);
-                    let m = vy_m.y;
-                    let cvel = vec3f(unpack2x16float(cv.x), vy_m.x);
-                    let w_col = 1.0 / (1.0 + 0.12 * f32(ox * ox + oz * oz));
-                    let w = m * w_col;
-                    let dx_w = f32(cx - cx0);
-                    let dz_w = f32(cz - cz0);
-                    mass_sum += w;
-                    vel_sum += cvel * w;
-                    curl_sum += (dx_w * cvel.z - dz_w * cvel.x) * w;
-                    atomicMax(&s_col_top[col], u32(cy + 1));
+        let bi_base = (u32(cx) >> 3u) * blocks_y * blocks_z + (u32(cz) >> 3u);
+        let cell_xz = ((u32(cx) & 7u) << 6u) | (u32(cz) & 7u);
+
+        var mass_col = 0.0;
+        var vel_col = vec3f(0.0);
+        var col_top1 = 0u;
+        var cached_by = 0xFFFFFFFFu;
+        var brick_base = 0u;
+
+        for (var cy = cy_hi; cy >= cy_lo; cy--) {
+            let by = u32(cy) >> 3u;
+            if (by != cached_by) {
+                cached_by = by;
+                let s1 = brick_vel_f16.map[bi_base + by * blocks_z];
+                if (s1 == 0u) {
+                    cy = i32(by << 3u);
+                    continue;
                 }
+                brick_base = ((s1 - 1u) << 9u) | cell_xz;
+            }
+            let gi = brick_base | ((u32(cy) & 7u) << 3u);
+            let cv = brick_vel_f16.cells[gi];
+            if ((cv.y >> 16u) > wet_mass_threshold_f16) {
+                if (col_top1 == 0u) {
+                    col_top1 = u32(cy + 1);
+                }
+                let vy_m = unpack2x16float(cv.y);
+                let m = vy_m.y;
+                let cvel = vec3f(unpack2x16float(cv.x), vy_m.x);
+                mass_col += m;
+                vel_col += cvel * m;
             }
         }
+
+        let vel_w = vel_col * w_col;
+        s_mv[lid] = vec4f(vel_w, mass_col * w_col);
+        s_curl[lid] = dx_w * vel_w.z - dz_w * vel_w.x;
+        s_col_top[lid] = col_top1;
     }
 
-    s_mv[lid] = vec4f(vel_sum, mass_sum);
-    s_curl[lid] = curl_sum;
-    workgroupBarrier();
-
-    if (lid < 8u) {
-        var mv = s_mv[lid];
-        var cu = s_curl[lid];
-        for (var k = 1u; k < 8u; k++) {
-            mv += s_mv[lid + k * 8u];
-            cu += s_curl[lid + k * 8u];
-        }
-        s_mv[lid] = mv;
-        s_curl[lid] = cu;
-    }
     workgroupBarrier();
 
     var ql = vec3f(0.0);
@@ -147,14 +145,9 @@ fn updateDucks(
     let dcount = dparams.duck_count;
 
     if (is_alive && lid == 0u) {
-        var mv_tot = s_mv[0];
-        curl_sum = s_curl[0];
-        for (var k = 1u; k < 8u; k++) {
-            mv_tot += s_mv[k];
-            curl_sum += s_curl[k];
-        }
-        vel_sum = mv_tot.xyz;
-        mass_sum = mv_tot.w;
+        var mass_sum = 0.0;
+        var vel_sum = vec3f(0.0);
+        var curl_sum = 0.0;
 
         let dt = dparams.dt;
         let fwd_x = sin(d.yaw);
@@ -175,8 +168,14 @@ fn updateDucks(
             let ox2 = f32(ox * ox);
             let row_base = u32((ox + 2) * 5);
             for (var oz = -2; oz <= 2; oz++) {
-                let top1 = atomicLoad(&s_col_top[row_base + u32(oz + 2)]);
+                let col = row_base + u32(oz + 2);
+                let top1 = s_col_top[col];
                 if (top1 > 0u) {
+                    let mv = s_mv[col];
+                    vel_sum += mv.xyz;
+                    mass_sum += mv.w;
+                    curl_sum += s_curl[col];
+
                     let cz = clamp(cz0 + oz * step_h, 0, max_z_i);
                     let dz_w = f32(cz - cz0);
                     let w_col = 1.0 / (1.0 + 0.12 * (ox2 + f32(oz * oz)));
@@ -228,10 +227,10 @@ fn updateDucks(
             let curl = clamp(curl_sum / max(mass_sum * 14.0, 1.0), -2.8, 2.8);
             d.ang_vel += curl * 0.16 * dt;
 
-            let mean_bow = select(mean_surface_y, h_bow / w_bow, w_bow > 0.05);
-            let mean_stern = select(mean_surface_y, h_stern / w_stern, w_stern > 0.05);
-            let mean_right = select(mean_surface_y, h_right / w_right, w_right > 0.05);
-            let mean_left = select(mean_surface_y, h_left / w_left, w_left > 0.05);
+            let mean_bow = select(mean_surface_y, h_bow / max(w_bow, 1e-6), w_bow > 0.05);
+            let mean_stern = select(mean_surface_y, h_stern / max(w_stern, 1e-6), w_stern > 0.05);
+            let mean_right = select(mean_surface_y, h_right / max(w_right, 1e-6), w_right > 0.05);
+            let mean_left = select(mean_surface_y, h_left / max(w_left, 1e-6), w_left > 0.05);
 
             let hull_len = max(d.scale * 1.9, 4.0);
             let hull_wid = max(d.scale * 1.5, 3.2);
@@ -258,7 +257,8 @@ fn updateDucks(
         ql = toFlumeLocal(d.pos);
         let cnt = min(blocks.count, 8u);
         let all_planks = select((1u << cnt) - 1u, 0u, cnt == 0u);
-        let hit = evalSceneSdfHit(d.pos, ql, 0x500u | all_planks, duck_r);
+        let wf_bit = select(0u, 0x400u, d.pos.z < blocks.top_z + 3.5 + duck_r);
+        let hit = evalSceneSdfHit(d.pos, ql, 0x100u | all_planks | wf_bit, duck_r);
         if (hit.x < duck_r) {
             let n = hit.yzw;
             d.pos += n * (duck_r - hit.x);
@@ -299,20 +299,49 @@ fn updateDucks(
         }
 
         if (dcount > 2u) {
-            s_cur_pos = vec4f(d.pos, d.scale);
-            s_cur_vel = d.vel;
+            if (dcount <= 17u) {
+                var dp_acc = vec3f(0.0);
+                var dv_acc = vec3f(0.0);
+                var da_acc = 0.0;
+                for (var j = 1u; j < dcount; j++) {
+                    if (j == idx) { continue; }
+                    let other = previous[j];
+                    if (other.scale <= 0.0) { continue; }
+                    let diff = d.pos - other.pos;
+                    let min_dist = (d.scale + other.scale) * 0.96;
+                    let dist2 = dot(diff, diff);
+                    if (dist2 < min_dist * min_dist && dist2 > 1e-4) {
+                        let inv_dist = inverseSqrt(dist2);
+                        let dist = dist2 * inv_dist;
+                        let n = diff * inv_dist;
+                        dp_acc += n * ((min_dist - dist) * 0.42);
+                        let rel_v = d.vel - other.vel;
+                        let vn = dot(rel_v, n);
+                        if (vn < 0.0) {
+                            dv_acc -= n * (vn * 0.65);
+                            da_acc += (n.x * rel_v.z - n.z * rel_v.x) * 0.06;
+                        }
+                    }
+                }
+                d.pos += dp_acc;
+                d.vel += dv_acc;
+                d.ang_vel += da_acc;
+            } else {
+                s_cur_pos = vec4f(d.pos, d.scale);
+                s_cur_vel = d.vel;
+            }
         }
     }
 
-    if (dcount > 2u) {
+    if (dcount > 17u) {
         workgroupBarrier();
-        let my_ps = s_cur_pos;
-        let my_v = s_cur_vel;
-        var dp_acc = vec3f(0.0);
-        var dv_acc = vec3f(0.0);
-        var da_acc = 0.0;
         if (is_alive) {
-            for (var j = 1u + lid; j < dcount; j += 64u) {
+            let my_ps = s_cur_pos;
+            let my_v = s_cur_vel;
+            var dp_acc = vec3f(0.0);
+            var dv_acc = vec3f(0.0);
+            var da_acc = 0.0;
+            for (var j = 1u + lid; j < dcount; j += 32u) {
                 if (j == idx) { continue; }
                 let other = previous[j];
                 if (other.scale <= 0.0) { continue; }
@@ -332,25 +361,14 @@ fn updateDucks(
                     }
                 }
             }
-        }
-        s_mv[lid] = vec4f(dp_acc, da_acc);
-        s_dv[lid] = dv_acc;
-        workgroupBarrier();
-        if (lid < 8u) {
-            var mp = s_mv[lid];
-            var mv = s_dv[lid];
-            for (var k = 1u; k < 8u; k++) {
-                mp += s_mv[lid + k * 8u];
-                mv += s_dv[lid + k * 8u];
-            }
-            s_mv[lid] = mp;
-            s_dv[lid] = mv;
+            s_mv[lid] = vec4f(dp_acc, da_acc);
+            s_dv[lid] = dv_acc;
         }
         workgroupBarrier();
         if (lid != 0u || !is_alive) { return; }
         var mp_tot = s_mv[0];
         var mv_tot = s_dv[0];
-        for (var k = 1u; k < 8u; k++) {
+        for (var k = 1u; k < 32u; k++) {
             mp_tot += s_mv[k];
             mv_tot += s_dv[k];
         }
@@ -370,11 +388,6 @@ fn updateDucks(
     let rot_alpha = clamp(0.18 * ts, 0.02, 0.35);
     d.pitch = mix(d.pitch, target_pitch, rot_alpha);
     d.roll = mix(d.roll, target_roll, rot_alpha);
-
-    if (d.pos.y < 2.2) {
-        d.pos.y = 2.2;
-        d.vel.y = max(d.vel.y, 0.0);
-    }
 
     if (d.pos.y < 8.0 || ql.z > 158.0 || d.pos.z > f32(box_z) - 3.0) {
         d.scale = 0.0;

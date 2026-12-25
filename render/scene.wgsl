@@ -1,8 +1,8 @@
 // Analytic studio renderer for the wall-free slanted deck, 76-unit waterfall cliff & ledges, and tall wood planks.
 // - Exact analytic intersectRoundedBox + tight flume OBB & waterfall AABB (0 SDF march steps!) + 0-tap analytic bevel normals
-// - Cone-padded 11-bit primitive mask calcSoftShadow (deck, rails, planks, waterfall cliff & ledges),
-//   plank bounding radii hoisted to flat varyings (0 per-pixel sqrt)
-// - Bit-exact flat-deck calcAO fast-out + plank pre-mask + flat-hoisted lights + squaring-chain pow()
+// - Cone-padded 13-bit primitive mask calcSoftShadow (deck, rails, planks, 3 waterfall boxes),
+//   plank & waterfall bounding radii hoisted to flat varyings (0 per-pixel sqrt)
+// - Bit-exact flat-deck & outer-face calcAO fast-outs + plank pre-mask + flat-hoisted lights + squaring-chain pow()
 // Prepended with mls-mpm/sceneSdf.wgsl at pipeline creation.
 
 const FULLSCREEN_VERTS = array<vec2f, 3>(
@@ -25,13 +25,13 @@ fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
 struct SceneVsOut {
     @builtin(position) pos: vec4f,
     @location(0) rd_unnorm: vec3f,
-    @location(1) @interpolate(flat) light_a: vec3f,
-    @location(2) @interpolate(flat) light_b: vec3f,
-    @location(3) @interpolate(flat) q_light_a: vec3f,
-    @location(4) @interpolate(flat) q_light_inv: vec3f,
-    @location(5) @interpolate(flat) w_light_inv: vec3f,
-    @location(6) @interpolate(flat) ro: vec3f,
-    @location(7) @interpolate(flat) qo: vec3f,
+    @location(1) @interpolate(flat) light_a_lip: vec4f,
+    @location(2) @interpolate(flat) light_b_cy0: vec4f,
+    @location(3) @interpolate(flat) q_light_a_hy0: vec4f,
+    @location(4) @interpolate(flat) q_light_inv_wfcy: vec4f,
+    @location(5) @interpolate(flat) w_light_inv_wfcz: vec4f,
+    @location(6) @interpolate(flat) ro_wfby: vec4f,
+    @location(7) @interpolate(flat) qo_wfr: vec4f,
     @location(8) @interpolate(flat) plank_r0: vec4f,
     @location(9) @interpolate(flat) plank_r1: vec4f,
 }
@@ -70,9 +70,30 @@ fn vs_scene(@builtin(vertex_index) vid: u32) -> SceneVsOut {
     let w_light_inv = safeInvDir(light_a);
     let ro = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
     let qo = toFlumeLocal(ro);
+    let lip_y = wfLipY();
+    let y_lo = blocks.top_y - 6.4;
+    let cy0 = 0.5 * (y_lo + lip_y);
+    let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
+    let wf_min_yz = vec2f(blocks.top_y - 7.0, blocks.top_z - 26.5);
+    let wf_max_yz = vec2f(lip_y + 8.5, blocks.top_z + 3.0);
+    let wf_c_yz = 0.5 * (wf_min_yz + wf_max_yz);
+    let wf_b_y = 0.5 * (wf_max_yz.x - wf_min_yz.x);
+    let wf_r = length(vec3f(FLUME_HW + 3.2, wf_b_y, 14.75));
     let plank_r0 = vec4f(plankShadowRadius(0u), plankShadowRadius(1u), plankShadowRadius(2u), plankShadowRadius(3u));
     let plank_r1 = vec4f(plankShadowRadius(4u), plankShadowRadius(5u), plankShadowRadius(6u), plankShadowRadius(7u));
-    return SceneVsOut(vec4f(p, 0.0, 1.0), rd_unnorm, light_a, light_b, q_light_a, q_light_inv, w_light_inv, ro, qo, plank_r0, plank_r1);
+    return SceneVsOut(
+        vec4f(p, 0.0, 1.0),
+        rd_unnorm,
+        vec4f(light_a, lip_y),
+        vec4f(light_b, cy0),
+        vec4f(q_light_a, hy0),
+        vec4f(q_light_inv, wf_c_yz.x),
+        vec4f(w_light_inv, wf_c_yz.y),
+        vec4f(ro, wf_b_y),
+        vec4f(qo, wf_r),
+        plank_r0,
+        plank_r1,
+    );
 }
 
 fn toFlumeDir(v: vec3f) -> vec3f {
@@ -102,12 +123,12 @@ fn studioSky(rd: vec3f) -> vec3f {
 }
 
 // Exact shifted-origin Voronoi-DDA ray vs axis-aligned rounded box (inner half-size b, corner radius r)
-fn intersectRoundedBox(ro: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, b: vec3f, r: f32, best_t: f32) -> f32 {
+fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, ro_inv: vec3f, b: vec3f, r: f32, best_t: f32) -> f32 {
     let B = b + vec3f(r);
-    let ro_inv = ro * inv;
+    let mid = c * inv - ro_inv;
     let rad_t = abs_inv * B;
-    let t1 = -ro_inv - rad_t;
-    let t2 = -ro_inv + rad_t;
+    let t1 = mid - rad_t;
+    let t2 = mid + rad_t;
     let tN = max(max(t1.x, t1.y), t1.z);
     let tF = min(min(t2.x, t2.y), t2.z);
     let t_end = min(tF, best_t);
@@ -116,17 +137,14 @@ fn intersectRoundedBox(ro: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, b: vec3
     }
 
     // Flat-face fast path (~96-99% of box hits: 0 sqrt, 0 loops!)
-    let t0 = max(tN, 0.0);
-    let p0 = ro + rd * t0;
-    if (tN >= 0.0) {
-        let q0 = max(abs(p0) - b, vec3f(0.0));
-        if (q0.x * q0.y + q0.y * q0.z + q0.z * q0.x <= 0.0) {
-            return tN;
-        }
+    let p0 = (ro - c) + rd * tN;
+    let fc = abs(p0) > b;
+    if (!(fc.x && fc.y) && !(fc.y && fc.z) && !(fc.z && fc.x)) {
+        return tN;
     }
 
     // Origin-shifted bevel/corner solver (immune to f32 cancellation up to dist = 900)
-    let u_end = t_end - t0;
+    let u_end = t_end - tN;
     let s = select(vec3f(1.0), vec3f(-1.0), rd > vec3f(0.0));
     let r_o = p0 * s;
     let r_d = rd * s;
@@ -137,7 +155,6 @@ fn intersectRoundedBox(ro: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, b: vec3
 
     var ua = 0.0;
     for (var it = 0; it < 6; it++) {
-        if (ua > u_end) { break; }
         let p_a = r_o + r_d * ua;
         let above_hi = p_a > b + vec3f(1e-4);
         let above_lo = p_a > -b + vec3f(1e-4);
@@ -151,7 +168,7 @@ fn intersectRoundedBox(ro: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, b: vec3
         let Bq = dot(o_v, d_v);
         let C = dot(o_v, o_v) - r * r;
         if (A < 1e-10) {
-            if (C <= 0.0) { return t0 + ua; }
+            if (C <= 0.0) { return tN + ua; }
         } else {
             let disc = Bq * Bq - A * C;
             if (disc >= 0.0) {
@@ -160,11 +177,12 @@ fn intersectRoundedBox(ro: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, b: vec3
                 let r_lo = (-Bq - sq) * invA;
                 let r_hi = (-Bq + sq) * invA;
                 if (r_hi >= ua - 1e-4 && r_lo <= ub + 1e-4) {
-                    return t0 + max(ua, r_lo);
+                    return tN + max(ua, r_lo);
                 }
             }
         }
         ua = max(ub, ua) + 1e-4;
+        if (ua > u_end) { break; }
     }
     return -1.0;
 }
@@ -181,44 +199,82 @@ fn roundedBoxNormal(p_loc: vec3f, b: vec3f) -> vec3f {
     return vec3f(0.0, 0.0, select(-1.0, 1.0, p_loc.z >= 0.0));
 }
 
-fn slabTestPad(ro_c: vec3f, inv: vec3f, abs_inv: vec3f, B: vec3f, pad: f32) -> vec2f {
-    let Bp = B + vec3f(pad);
-    let ro_inv = ro_c * inv;
-    let rad_t = abs_inv * Bp;
-    let t1 = -ro_inv - rad_t;
-    let t2 = -ro_inv + rad_t;
+fn slabTestPadInv(ro_inv: vec3f, c: vec3f, inv: vec3f, abs_inv: vec3f, B: vec3f, pad: f32) -> vec2f {
+    let mid = c * inv - ro_inv;
+    let rad_t = abs_inv * (B + vec3f(pad));
+    let t1 = mid - rad_t;
+    let t2 = mid + rad_t;
     return vec2f(max(max(t1.x, t1.y), t1.z), min(min(t2.x, t2.y), t2.z));
 }
 
-// Cone-padded 11-bit primitive-masked soft shadow (flume deck, rails, planks + world-space waterfall assembly)
-fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f, plank_r0: vec4f, plank_r1: vec4f) -> f32 {
-    let qo = toFlumeLocal(ro);
+// Cone-padded 13-bit primitive-masked soft shadow (flume deck, rails, planks + 3 world-space waterfall boxes)
+fn calcSoftShadow(
+    ro: vec3f,
+    qo: vec3f,
+    rd: vec3f,
+    q_rd: vec3f,
+    q_inv: vec3f,
+    w_inv: vec3f,
+    plank_r0: vec4f,
+    plank_r1: vec4f,
+    lip_y: f32,
+    cy0: f32,
+    hy0: f32,
+    wf_c: vec3f,
+    wf_b: vec3f,
+    wf_r: f32,
+) -> f32 {
     let q_abs_inv = abs(q_inv);
+    let qo_inv = qo * q_inv;
+    let qo_dot_qrd = dot(qo, q_rd);
     let c_obb = vec3f(0.0, 11.1, 0.0);
-    let pad_obb = clamp(dot(c_obb - qo, q_rd) + 172.0, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-    let h_obb = slabTestPad(qo - c_obb, q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), pad_obb);
+    let pad_obb = clamp(11.1 * q_rd.y - qo_dot_qrd + 172.0, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+    let h_obb = slabTestPadInv(qo_inv, c_obb, q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), pad_obb);
     let obb_hit = h_obb.x < h_obb.y && h_obb.y > 1.2 && h_obb.x < 340.0;
-
-    let w_abs_inv = abs(w_inv);
-    let lip_y = wfLipY();
-    let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.2), blocks.top_y - 7.0, blocks.top_z - 26.5);
-    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 3.0);
-    let wf_c = 0.5 * (wf_min + wf_max);
-    let wf_b = 0.5 * (wf_max - wf_min);
 
     var mask = 0u;
     var t_lo = 340.0;
     var t_hi = 0.0;
 
-    // Bit 10: world-space waterfall assembly (cliff monolith, rear headwall, upper curbs)
+    let tz = blocks.top_z;
+    let c_wf0 = vec3f(FLUME_CX, cy0, tz - 12.0);
+    let c_wf1 = vec3f(FLUME_CX, lip_y + 3.6, tz - 21.0);
+
+    // Bits 10..12: world-space waterfall assembly (10 = cliff monolith, 11 = rear headwall, 12 = upper curbs)
     if (!(rd.y >= 0.15 && ro.y > lip_y + 8.5)) {
-        let wf_R = length(wf_b);
-        let pad_wf = clamp(dot(wf_c - ro, rd) + wf_R, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-        let h_wf = slabTestPad(ro - wf_c, w_inv, w_abs_inv, wf_b, pad_wf);
+        let w_abs_inv = abs(w_inv);
+        let ro_inv = ro * w_inv;
+        let ro_dot_rd = dot(ro, rd);
+        let pad_wf = clamp(dot(wf_c, rd) - ro_dot_rd + wf_r, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+        let h_wf = slabTestPadInv(ro_inv, wf_c, w_inv, w_abs_inv, wf_b, pad_wf);
         if (h_wf.x < h_wf.y && h_wf.y > 1.2 && h_wf.x < 340.0) {
-            mask |= 0x400u;
-            t_lo = min(t_lo, max(1.2, h_wf.x));
-            t_hi = max(t_hi, min(340.0, h_wf.y));
+            let pad0 = clamp(dot(c_wf0, rd) - ro_dot_rd + wf_r, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
+            let h0 = slabTestPadInv(ro_inv, c_wf0, w_inv, w_abs_inv, vec3f(FLUME_HW + 2.9, hy0 + 0.5, 13.5), pad0);
+            if (h0.x < h0.y && h0.y > 1.2 && h0.x < 340.0) {
+                mask |= 0x400u;
+            }
+            let pad1 = clamp(dot(c_wf1, rd) - ro_dot_rd + 99.01, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
+            let h1 = slabTestPadInv(ro_inv, c_wf1, w_inv, w_abs_inv, vec3f(FLUME_HW + 2.8, 4.0, 4.9), pad1);
+            if (h1.x < h1.y && h1.y > 1.2 && h1.x < 340.0) {
+                mask |= 0x800u;
+            }
+            let c_wf2_l = vec3f(FLUME_CX - (FLUME_HW + 1.4), lip_y + 3.5, tz - 11.8);
+            let pad2l = clamp(dot(c_wf2_l, rd) - ro_dot_rd + 14.23, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
+            let h2l = slabTestPadInv(ro_inv, c_wf2_l, w_inv, w_abs_inv, vec3f(1.45, 3.75, 13.65), pad2l);
+            var curb_hit = h2l.x < h2l.y && h2l.y > 1.2 && h2l.x < 340.0;
+            if (!curb_hit) {
+                let c_wf2_r = vec3f(FLUME_CX + (FLUME_HW + 1.4), lip_y + 3.5, tz - 11.8);
+                let pad2r = clamp(dot(c_wf2_r, rd) - ro_dot_rd + 14.23, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
+                let h2r = slabTestPadInv(ro_inv, c_wf2_r, w_inv, w_abs_inv, vec3f(1.45, 3.75, 13.65), pad2r);
+                curb_hit = h2r.x < h2r.y && h2r.y > 1.2 && h2r.x < 340.0;
+            }
+            if (curb_hit) {
+                mask |= 0x1000u;
+            }
+            if ((mask & 0x1C00u) != 0u) {
+                t_lo = min(t_lo, max(1.2, h_wf.x));
+                t_hi = max(t_hi, min(340.0, h_wf.y));
+            }
         }
     }
 
@@ -230,10 +286,9 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
         let up_clear = q_rd.y >= 0.15;
 
         // Bit 8: deck (c = (0, -3.2, 0), B = (97.4, 3.6, 138.4), R = 169.3)
-        if (!(up_clear && qo.y > 0.35)) {
-            let c_d = vec3f(0.0, -3.2, 0.0);
-            let pad = clamp(dot(c_d - qo, q_rd) + 169.3, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h = slabTestPad(qo - c_d, q_inv, q_abs_inv, vec3f(97.4, 3.6, 138.4), pad);
+        if (!(up_clear && qo.y > 0.40)) {
+            let pad = clamp(-3.2 * q_rd.y - qo_dot_qrd + 169.3, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+            let h = slabTestPadInv(qo_inv, vec3f(0.0, -3.2, 0.0), q_inv, q_abs_inv, vec3f(97.4, 3.6, 138.4), pad);
             if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
                 mask |= 0x100u;
                 t_lo = min(t_lo, max(1.2, h.x));
@@ -242,17 +297,16 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
         }
         // Bit 9: left & right rails (c = (+/-97.4, 0.45, 0), B = (1.45, 1.40, 138.65), R = 138.7)
         if (!(up_clear && qo.y > 1.85)) {
-            let c_r0 = vec3f(-97.4, 0.45, 0.0);
-            let pad0 = clamp(dot(c_r0 - qo, q_rd) + 138.7, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h0 = slabTestPad(qo - c_r0, q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad0);
+            let r_base = 0.45 * q_rd.y - qo_dot_qrd + 138.7;
+            let pad0 = clamp(-97.4 * q_rd.x + r_base, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+            let h0 = slabTestPadInv(qo_inv, vec3f(-97.4, 0.45, 0.0), q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad0);
             var rail_hit = h0.x < h0.y && h0.y > 1.2 && h0.x < 340.0;
             if (rail_hit) {
                 t_lo = min(t_lo, max(1.2, h0.x));
                 t_hi = max(t_hi, min(340.0, h0.y));
             }
-            let c_r1 = vec3f(97.4, 0.45, 0.0);
-            let pad1 = clamp(dot(c_r1 - qo, q_rd) + 138.7, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h1 = slabTestPad(qo - c_r1, q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad1);
+            let pad1 = clamp(97.4 * q_rd.x + r_base, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+            let h1 = slabTestPadInv(qo_inv, vec3f(97.4, 0.45, 0.0), q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad1);
             if (h1.x < h1.y && h1.y > 1.2 && h1.x < 340.0) {
                 rail_hit = true;
                 t_lo = min(t_lo, max(1.2, h1.x));
@@ -269,8 +323,8 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
                 let c_b = vec3f(blk.pos.x - FLUME_CX, hh, blk.blk_qz);
                 let B_b = vec3f(blk.half_x, hh, blk.half_z);
                 let R_b = select(plank_r1[i & 3u], plank_r0[i & 3u], i < 4u);
-                let pad = clamp(dot(c_b - qo, q_rd) + R_b, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-                let h = slabTestPad(qo - c_b, q_inv, q_abs_inv, B_b, pad);
+                let pad = clamp(dot(c_b, q_rd) - qo_dot_qrd + R_b, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
+                let h = slabTestPadInv(qo_inv, c_b, q_inv, q_abs_inv, B_b, pad);
                 if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
                     mask |= (1u << i);
                     t_lo = min(t_lo, max(1.2, h.x));
@@ -285,6 +339,7 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
     }
 
     let plank_mask = mask & 0xFFu;
+    let wf_mask = mask & 0x1C00u;
 
     var res = 1.0;
     var t = t_lo;
@@ -297,8 +352,17 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
         if ((mask & 0x200u) != 0u) {
             h = min(h, sdBox(vec3f(abs(q.x) - (FLUME_HW + 1.4), q.y - 0.45, q.z), vec3f(1.2, 1.15, 138.4)) - 0.25);
         }
-        if ((mask & 0x400u) != 0u) {
-            h = min(h, evalWaterfallDist(ro + rd * t));
+        if (wf_mask != 0u) {
+            let p = ro + rd * t;
+            if ((wf_mask & 0x400u) != 0u) {
+                h = min(h, sdBox(p - c_wf0, vec3f(FLUME_HW + 2.4, hy0, 13.0)) - 0.5);
+            }
+            if ((wf_mask & 0x800u) != 0u) {
+                h = min(h, sdBox(p - c_wf1, vec3f(FLUME_HW + 2.4, 3.6, 4.5)) - 0.4);
+            }
+            if ((wf_mask & 0x1000u) != 0u) {
+                h = min(h, sdBox(vec3f(abs(p.x - FLUME_CX) - (FLUME_HW + 1.4), p.y - (lip_y + 3.5), p.z - (tz - 11.8)), vec3f(1.2, 3.5, 13.4)) - 0.25);
+            }
         }
         if (plank_mask != 0u) {
             let px = q.x + FLUME_CX;
@@ -306,45 +370,68 @@ fn calcSoftShadow(ro: vec3f, rd: vec3f, q_rd: vec3f, q_inv: vec3f, w_inv: vec3f,
             while (pm != 0u) {
                 let idx = countTrailingZeros(pm);
                 pm &= pm - 1u;
-                h = min(h, evalSingleWoodBlockLocal(px, q, blocks.items[idx]));
+                let blk = blocks.items[idx];
+                let dx = abs(px - blk.pos.x) - blk.half_x;
+                if (dx >= h) { continue; }
+                let qz = abs(q.z - blk.blk_qz) - blk.half_z;
+                if (qz >= h) { continue; }
+                let hh = blk.height * 0.5;
+                let qy = abs(q.y - hh) - hh;
+                if (qy >= h) { continue; }
+                let qb = vec3f(dx, qy, qz) + 0.32;
+                h = min(h, length(max(qb, vec3f(0.0))) + min(max(qb.x, max(qb.y, qb.z)), 0.0) - 0.32);
             }
         }
         if (h < 0.07) { return 0.18; }
         res = min(res, 7.0 * h / t);
+        if (res <= 0.18) { return 0.18; }
         t += clamp(h, 1.4, 24.0);
         if (t > t_hi) { break; }
     }
     return clamp(res, 0.18, 1.0);
 }
 
-// Bit-exact flat-deck & isolated upper-plank AO fast-out + plank pre-mask
-fn calcAO(pos: vec3f, nor: vec3f, best_bid: i32) -> f32 {
-    let q0 = toFlumeLocal(pos);
-    let qn = toFlumeDir(nor);
-    let cnt = min(blocks.count, 8u);
+// Bit-exact flat-deck, outer-face & isolated upper-plank AO fast-outs + plank pre-mask
+fn calcAO(pos: vec3f, nor: vec3f, q0: vec3f, qn: vec3f, win_in_flume: bool, lip_y: f32, best_bid: i32) -> f32 {
+    if (!win_in_flume) {
+        if ((abs(nor.x) > 0.999 && abs(pos.x - FLUME_CX) > FLUME_HW + 2.87)
+            || (nor.y > 0.999 && pos.y > lip_y + 7.5)
+            || (nor.z > 0.999 && q0.y > 10.1 && pos.y < lip_y - 8.5)) {
+            return 1.0;
+        }
+    } else {
+        if ((qn.y < -0.999 && q0.y < -6.5 && q0.z > -120.0)
+            || (abs(qn.x) > 0.999 && abs(q0.x) > 98.6 && q0.z > -120.0)) {
+            return 1.0;
+        }
+    }
+
     var pmask = 0u;
-    var near_flat = false;
-    var other_near = false;
-    let on_flat_deck = abs(q0.y - 0.4) < 0.15 && abs(q0.x) < 87.8 && q0.z > -98.0 && q0.z < 129.8;
-    for (var i = 0u; i < cnt; i++) {
-        let blk = blocks.items[i];
-        let dx = abs(pos.x - blk.pos.x) - blk.half_x;
-        let dz = abs(q0.z - blk.blk_qz) - blk.half_z;
-        if (dx < 8.4 && dz < 8.4) {
-            near_flat = true;
-            pmask |= (1u << i);
-        } else if (dx < 16.4 && dz < 16.4) {
-            pmask |= (1u << i);
+    if (!(q0.y > 46.0 || q0.z < -125.0)) {
+        var near_flat = false;
+        var other_near = false;
+        let on_flat_deck = abs(q0.y - 0.4) < 0.15 && abs(q0.x) < 87.8 && q0.z > -98.0 && q0.z < 129.8;
+        let cnt = min(blocks.count, 8u);
+        for (var i = 0u; i < cnt; i++) {
+            let blk = blocks.items[i];
+            let dx = abs(pos.x - blk.pos.x) - blk.half_x;
+            let dz = abs(q0.z - blk.blk_qz) - blk.half_z;
+            if (dx < 16.4 && dz < 16.4) {
+                pmask |= (1u << i);
+                if (dx < 8.4 && dz < 8.4) {
+                    near_flat = true;
+                }
+                if (best_bid > 0 && i32(i) + 1 != best_bid) {
+                    other_near = true;
+                }
+            }
         }
-        if (i32(i) + 1 != best_bid && dx < 16.4 && dz < 16.4) {
-            other_near = true;
+        if (on_flat_deck && !near_flat) {
+            return 1.0;
         }
-    }
-    if (on_flat_deck && !near_flat) {
-        return 1.0;
-    }
-    if (best_bid > 0 && !other_near && qn.y >= -0.01 && q0.y > 10.2 && q0.z > -98.0) {
-        return 1.0;
+        if (best_bid > 0 && !other_near && qn.y >= -0.01 && q0.y > 10.2 && q0.z > -98.0) {
+            return 1.0;
+        }
     }
     var occ = 0.0;
     var sca = 1.0;
@@ -400,9 +487,9 @@ struct SceneOut {
 
 @fragment
 fn fs_opaque(input: SceneVsOut) -> SceneOut {
-    let rd = normalize(input.rd_unnorm);
-    let z_off = uniforms.render_z_offset;
-    let ro = input.ro;
+    let inv_rd_len = inverseSqrt(dot(input.rd_unnorm, input.rd_unnorm));
+    let rd = input.rd_unnorm * inv_rd_len;
+    let ro = input.ro_wfby.xyz;
 
     var best_t = 1e5;
     var hit_scene = false;
@@ -423,32 +510,40 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     }
 
     // 1. Tight Flume OBB test in flume-local space (rejects 74-80% of screen in 1 slab test!)
-    let qo = input.qo;
+    let qo = input.qo_wfr.xyz;
     let qd = toFlumeDir(rd);
     let q_inv = safeInvDir(qd);
     let q_abs_inv = abs(q_inv);
-    let obb_h = slabTestPad(qo - vec3f(0.0, 11.1, 0.0), q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), 0.0);
+    let qo_inv = qo * q_inv;
+    let obb_h = slabTestPadInv(qo_inv, vec3f(0.0, 11.1, 0.0), q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), 0.0);
     if (obb_h.x < obb_h.y && obb_h.y > 0.0 && obb_h.x < best_t) {
         // Deck: c=(0, -3.2, 0), inner b=(97.0, 3.2, 138.0), r=0.4
-        let td = intersectRoundedBox(qo - vec3f(0.0, -3.2, 0.0), qd, q_inv, q_abs_inv, vec3f(FLUME_HW + 1.0, 3.2, 138.0), 0.4, best_t);
+        let td = intersectRoundedBox(qo, vec3f(0.0, -3.2, 0.0), qd, q_inv, q_abs_inv, qo_inv, vec3f(FLUME_HW + 1.0, 3.2, 138.0), 0.4, best_t);
         if (td >= 0.0 && td < best_t) {
             best_t = td; hit_scene = true; hit_floor = false;
             best_mat = MAT_SLATE; best_bid = 0;
             win_c = vec3f(0.0, -3.2, 0.0); win_b = vec3f(FLUME_HW + 1.0, 3.2, 138.0); win_in_flume = true;
         }
-        // Left Rail: c=(-97.4, 0.45, 0), inner b=(1.2, 1.15, 138.4), r=0.25
-        let tr0 = intersectRoundedBox(qo - vec3f(-(FLUME_HW + 1.4), 0.45, 0.0), qd, q_inv, q_abs_inv, vec3f(1.2, 1.15, 138.4), 0.25, best_t);
-        if (tr0 >= 0.0 && tr0 < best_t) {
-            best_t = tr0; hit_scene = true; hit_floor = false;
-            best_mat = MAT_TRIM; best_bid = 0;
-            win_c = vec3f(-(FLUME_HW + 1.4), 0.45, 0.0); win_b = vec3f(1.2, 1.15, 138.4); win_in_flume = true;
-        }
-        // Right Rail: c=(+97.4, 0.45, 0), inner b=(1.2, 1.15, 138.4), r=0.25
-        let tr1 = intersectRoundedBox(qo - vec3f(FLUME_HW + 1.4, 0.45, 0.0), qd, q_inv, q_abs_inv, vec3f(1.2, 1.15, 138.4), 0.25, best_t);
-        if (tr1 >= 0.0 && tr1 < best_t) {
-            best_t = tr1; hit_scene = true; hit_floor = false;
-            best_mat = MAT_TRIM; best_bid = 0;
-            win_c = vec3f(FLUME_HW + 1.4, 0.45, 0.0); win_b = vec3f(1.2, 1.15, 138.4); win_in_flume = true;
+        // Left & Right Rails: shared 2D (y, z) slab pre-check
+        let r_yz_c = vec2f(0.45, 0.0) * q_inv.yz - qo_inv.yz;
+        let r_yz_r = q_abs_inv.yz * vec2f(1.40, 138.65);
+        let r_yz_t1 = r_yz_c - r_yz_r;
+        let r_yz_t2 = r_yz_c + r_yz_r;
+        let r_yz_n = max(r_yz_t1.x, r_yz_t1.y);
+        let r_yz_f = min(r_yz_t2.x, r_yz_t2.y);
+        if (r_yz_n <= min(r_yz_f, best_t) && r_yz_f > 0.0) {
+            let tr0 = intersectRoundedBox(qo, vec3f(-(FLUME_HW + 1.4), 0.45, 0.0), qd, q_inv, q_abs_inv, qo_inv, vec3f(1.2, 1.15, 138.4), 0.25, best_t);
+            if (tr0 >= 0.0 && tr0 < best_t) {
+                best_t = tr0; hit_scene = true; hit_floor = false;
+                best_mat = MAT_TRIM; best_bid = 0;
+                win_c = vec3f(-(FLUME_HW + 1.4), 0.45, 0.0); win_b = vec3f(1.2, 1.15, 138.4); win_in_flume = true;
+            }
+            let tr1 = intersectRoundedBox(qo, vec3f(FLUME_HW + 1.4, 0.45, 0.0), qd, q_inv, q_abs_inv, qo_inv, vec3f(1.2, 1.15, 138.4), 0.25, best_t);
+            if (tr1 >= 0.0 && tr1 < best_t) {
+                best_t = tr1; hit_scene = true; hit_floor = false;
+                best_mat = MAT_TRIM; best_bid = 0;
+                win_c = vec3f(FLUME_HW + 1.4, 0.45, 0.0); win_b = vec3f(1.2, 1.15, 138.4); win_in_flume = true;
+            }
         }
         // Up to 8 wood planks: c=(pos.x - 114, hh, blk_qz), inner b=(half_x-0.32, hh-0.32, half_z-0.32), r=0.32
         let cnt = min(blocks.count, 8u);
@@ -457,7 +552,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
             let hh = blk.height * 0.5;
             let bc = vec3f(blk.pos.x - FLUME_CX, hh, blk.blk_qz);
             let bb = vec3f(blk.half_x - 0.32, hh - 0.32, blk.half_z - 0.32);
-            let tb = intersectRoundedBox(qo - bc, qd, q_inv, q_abs_inv, bb, 0.32, best_t);
+            let tb = intersectRoundedBox(qo, bc, qd, q_inv, q_abs_inv, qo_inv, bb, 0.32, best_t);
             if (tb >= 0.0 && tb < best_t) {
                 best_t = tb; hit_scene = true; hit_floor = false;
                 best_mat = MAT_OAK + f32(blk.tone % 3u);
@@ -468,55 +563,77 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     }
 
     // 2. World-space Waterfall Assembly (cliff monolith, rear headwall, upper curbs)
-    let lip_y = wfLipY();
-    let wf_min = vec3f(FLUME_CX - (FLUME_HW + 3.2), blocks.top_y - 7.0, blocks.top_z - 26.5);
-    let wf_max = vec3f(FLUME_CX + (FLUME_HW + 3.2), lip_y + 8.5, blocks.top_z + 3.0);
-    let wf_c = 0.5 * (wf_min + wf_max);
-    let wf_b = 0.5 * (wf_max - wf_min);
+    let lip_y = input.light_a_lip.w;
+    let cy0 = input.light_b_cy0.w;
+    let hy0 = input.q_light_a_hy0.w;
+    let wf_c = vec3f(FLUME_CX, input.q_light_inv_wfcy.w, input.w_light_inv_wfcz.w);
+    let wf_b = vec3f(FLUME_HW + 3.2, input.ro_wfby.w, 14.75);
     let w_inv = safeInvDir(rd);
     let w_abs_inv = abs(w_inv);
-    let wf_h_hit = slabTestPad(ro - wf_c, w_inv, w_abs_inv, wf_b, 0.0);
+    let ro_inv = ro * w_inv;
+    let wf_h_hit = slabTestPadInv(ro_inv, wf_c, w_inv, w_abs_inv, wf_b, 0.0);
     if (wf_h_hit.x < wf_h_hit.y && wf_h_hit.y > 0.0 && wf_h_hit.x < best_t) {
-        for (var k = 0u; k < 3u; k++) {
-            let wb = wfBoxByIdx(k);
-            if (k == 2u) {
-                let c_l = vec3f(FLUME_CX - wb.c.x, wb.c.y, wb.c.z);
-                let tl = intersectRoundedBox(ro - c_l, rd, w_inv, w_abs_inv, wb.b, wb.r, best_t);
-                if (tl >= 0.0 && tl < best_t) {
-                    best_t = tl; hit_scene = true; hit_floor = false;
-                    best_mat = wb.mat; best_bid = 0;
-                    win_c = c_l; win_b = wb.b; win_in_flume = false;
-                }
-                let c_r = vec3f(FLUME_CX + wb.c.x, wb.c.y, wb.c.z);
-                let tr = intersectRoundedBox(ro - c_r, rd, w_inv, w_abs_inv, wb.b, wb.r, best_t);
-                if (tr >= 0.0 && tr < best_t) {
-                    best_t = tr; hit_scene = true; hit_floor = false;
-                    best_mat = wb.mat; best_bid = 0;
-                    win_c = c_r; win_b = wb.b; win_in_flume = false;
-                }
-            } else {
-                let tw = intersectRoundedBox(ro - wb.c, rd, w_inv, w_abs_inv, wb.b, wb.r, best_t);
-                if (tw >= 0.0 && tw < best_t) {
-                    best_t = tw; hit_scene = true; hit_floor = false;
-                    best_mat = wb.mat; best_bid = 0;
-                    win_c = wb.c; win_b = wb.b; win_in_flume = false;
-                }
+        let tz = blocks.top_z;
+        let c0 = vec3f(FLUME_CX, cy0, tz - 12.0);
+        let b0 = vec3f(FLUME_HW + 2.4, hy0, 13.0);
+        let tw0 = intersectRoundedBox(ro, c0, rd, w_inv, w_abs_inv, ro_inv, b0, 0.5, best_t);
+        if (tw0 >= 0.0 && tw0 < best_t) {
+            best_t = tw0; hit_scene = true; hit_floor = false;
+            best_mat = MAT_SLATE; best_bid = 0;
+            win_c = c0; win_b = b0; win_in_flume = false;
+        }
+        let c1 = vec3f(FLUME_CX, lip_y + 3.6, tz - 21.0);
+        let b1 = vec3f(FLUME_HW + 2.4, 3.6, 4.5);
+        let tw1 = intersectRoundedBox(ro, c1, rd, w_inv, w_abs_inv, ro_inv, b1, 0.4, best_t);
+        if (tw1 >= 0.0 && tw1 < best_t) {
+            best_t = tw1; hit_scene = true; hit_floor = false;
+            best_mat = MAT_SLATE; best_bid = 0;
+            win_c = c1; win_b = b1; win_in_flume = false;
+        }
+        let c2_yz = vec2f(lip_y + 3.5, tz - 11.8);
+        let w2_yz_c = c2_yz * w_inv.yz - ro_inv.yz;
+        let w2_yz_r = w_abs_inv.yz * vec2f(3.75, 13.65);
+        let w2_yz_t1 = w2_yz_c - w2_yz_r;
+        let w2_yz_t2 = w2_yz_c + w2_yz_r;
+        let w2_yz_n = max(w2_yz_t1.x, w2_yz_t1.y);
+        let w2_yz_f = min(w2_yz_t2.x, w2_yz_t2.y);
+        if (w2_yz_n <= min(w2_yz_f, best_t) && w2_yz_f > 0.0) {
+            let b2 = vec3f(1.2, 3.5, 13.4);
+            let c2_l = vec3f(FLUME_CX - (FLUME_HW + 1.4), c2_yz.x, c2_yz.y);
+            let tl = intersectRoundedBox(ro, c2_l, rd, w_inv, w_abs_inv, ro_inv, b2, 0.25, best_t);
+            if (tl >= 0.0 && tl < best_t) {
+                best_t = tl; hit_scene = true; hit_floor = false;
+                best_mat = MAT_TRIM; best_bid = 0;
+                win_c = c2_l; win_b = b2; win_in_flume = false;
+            }
+            let c2_r = vec3f(FLUME_CX + (FLUME_HW + 1.4), c2_yz.x, c2_yz.y);
+            let tr = intersectRoundedBox(ro, c2_r, rd, w_inv, w_abs_inv, ro_inv, b2, 0.25, best_t);
+            if (tr >= 0.0 && tr < best_t) {
+                best_t = tr; hit_scene = true; hit_floor = false;
+                best_mat = MAT_TRIM; best_bid = 0;
+                win_c = c2_r; win_b = b2; win_in_flume = false;
             }
         }
     }
 
-    let light_a = input.light_a;
+    let light_a = input.light_a_lip.xyz;
     if (!hit_scene && !hit_floor) {
         return SceneOut(vec4f(studioSky(rd), 1.0), 0.0);
     }
 
     let p = ro + rd * best_t;
-    let light_b = input.light_b;
+    let q_hit = qo + qd * best_t;
+    let light_b = input.light_b_cy0.xyz;
+    let q_light_a = input.q_light_a_hy0.xyz;
+    let q_light_inv = input.q_light_inv_wfcy.xyz;
+    let w_light_inv = input.w_light_inv_wfcz.xyz;
+    let wf_r = input.qo_wfr.w;
 
     var color: vec3f;
     if (hit_floor) {
         let sky = studioSky(rd);
-        let sh = calcSoftShadow(p + vec3f(0.0, 0.3, 0.0), light_a, input.q_light_a, input.q_light_inv, input.w_light_inv, input.plank_r0, input.plank_r1);
+        let q_sh = q_hit + vec3f(0.0, 0.3 * blocks.flume_cos, -0.3 * blocks.flume_sin);
+        let sh = calcSoftShadow(p + vec3f(0.0, 0.3, 0.0), q_sh, light_a, q_light_a, q_light_inv, w_light_inv, input.plank_r0, input.plank_r1, lip_y, cy0, hy0, wf_c, wf_b, wf_r);
         let floor_base = vec3f(0.973, 0.98, 0.988);
         let lit = floor_base - vec3f(0.24, 0.21, 0.18) * (1.0 - sh);
         let fog = 1.0 - exp2(-best_t * 0.0022);
@@ -524,10 +641,13 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     } else {
         // 0-tap exact analytic normal from winning rounded box!
         var nor: vec3f;
+        var q_nor: vec3f;
         if (win_in_flume) {
-            nor = fromFlumeDir(roundedBoxNormal((qo + qd * best_t) - win_c, win_b));
+            q_nor = roundedBoxNormal(q_hit - win_c, win_b);
+            nor = fromFlumeDir(q_nor);
         } else {
             nor = roundedBoxNormal(p - win_c, win_b);
+            q_nor = toFlumeDir(nor);
         }
 
         let mat_info = materialAlbedo(best_mat, p);
@@ -538,9 +658,9 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         let diff_b = max(dot(nor, light_b), 0.0);
         var sh = 1.0;
         if (diff_a > 0.01) {
-            sh = calcSoftShadow(p + nor * 0.4, light_a, input.q_light_a, input.q_light_inv, input.w_light_inv, input.plank_r0, input.plank_r1);
+            sh = calcSoftShadow(p + nor * 0.4, q_hit + q_nor * 0.4, light_a, q_light_a, q_light_inv, w_light_inv, input.plank_r0, input.plank_r1, lip_y, cy0, hy0, wf_c, wf_b, wf_r);
         }
-        let ao = calcAO(p, nor, best_bid);
+        let ao = calcAO(p, nor, q_hit, q_nor, win_in_flume, lip_y, best_bid);
 
         let view_dir = -rd;
         let half_a = normalize(light_a + view_dir);
@@ -561,25 +681,28 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         let diffuse_lit = albedo * (vec3f(0.20, 0.26, 0.36) * ao + vec3f(1.0, 0.90, 0.76) * diff_a * 1.12 * sh + vec3f(0.42, 0.60, 0.85) * diff_b * 0.34);
         color = mix(diffuse_lit, env, refl_mix) + vec3f(1.0, 0.94, 0.84) * spec;
 
-        if (best_bid > 0) { color = max(color, albedo * vec3f(0.43, 0.46, 0.51)); }
-        let b_idx = best_bid - 1;
-        if (b_idx >= 0 && u32(b_idx) < min(blocks.count, 8u)) {
-            let blk = blocks.items[u32(b_idx)];
-            if ((blk.snapped != 0u && blocks.selected_idx >= 0) || b_idx == blocks.selected_idx || b_idx == blocks.hovered_idx) {
-                let rim = pow(om, 2.3);
-                if (blk.snapped != 0u && blocks.selected_idx >= 0) {
-                    color += vec3f(0.18, 0.92, 0.62) * (0.14 + 0.60 * rim);
-                } else if (b_idx == blocks.selected_idx) {
-                    color += vec3f(1.0, 0.78, 0.22) * (0.12 + 0.55 * rim);
-                } else {
-                    color += vec3f(0.26, 0.82, 1.0) * (0.08 + 0.48 * rim);
+        if (best_bid > 0) {
+            color = max(color, albedo * vec3f(0.43, 0.46, 0.51));
+            if (blocks.selected_idx >= 0 || blocks.hovered_idx >= 0) {
+                let b_idx = best_bid - 1;
+                if (u32(b_idx) < min(blocks.count, 8u)) {
+                    let blk = blocks.items[u32(b_idx)];
+                    if ((blk.snapped != 0u && blocks.selected_idx >= 0) || b_idx == blocks.selected_idx || b_idx == blocks.hovered_idx) {
+                        let rim = pow(om, 2.3);
+                        if (blk.snapped != 0u && blocks.selected_idx >= 0) {
+                            color += vec3f(0.18, 0.92, 0.62) * (0.14 + 0.60 * rim);
+                        } else if (b_idx == blocks.selected_idx) {
+                            color += vec3f(1.0, 0.78, 0.22) * (0.12 + 0.55 * rim);
+                        } else {
+                            color += vec3f(0.26, 0.82, 1.0) * (0.08 + 0.48 * rim);
+                        }
+                    }
                 }
             }
         }
     }
 
-    let hit_world = p + vec3f(0.0, 0.0, z_off);
-    let vz = min((uniforms.view_matrix * vec4f(hit_world, 1.0)).z, -0.5);
+    let vz = min(-best_t * inv_rd_len, -0.5);
     let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
 
     return SceneOut(vec4f(color, 1.0), frag_depth);

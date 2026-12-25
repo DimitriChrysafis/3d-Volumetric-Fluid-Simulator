@@ -12,8 +12,8 @@ struct SmoothParams {
     speed_row_words: u32,
 }
 
-const WS_COARSE = array<f32, 4>(0.91694903, 0.71047763, 0.47928856, 0.29820525);
-const WS_FINE   = array<f32, 3>(0.85746492, 0.55315741, 0.29820525);
+const LOG2_WS_COARSE = array<f32, 4>(-0.12508655, -0.49313888, -1.0610336, -1.7456224);
+const LOG2_WS_FINE   = array<f32, 3>(-0.22185044, -0.85423803, -1.7456224);
 
 @group(0) @binding(0) var<uniform> uniforms: RenderUniforms;
 @group(0) @binding(1) var<uniform> params: SmoothParams;
@@ -38,6 +38,7 @@ const filter_params = vec3f(0.45, 2.70, 1.32);
 
 fn rawFluidDepth(p: vec2i) -> f32 {
     let hw = textureLoad(splat_depth, p, 0);
+    if (hw <= 0.0) { return 1e5; }
     let bg = textureLoad(bg_depth, p, 0);
     if (hw <= bg) { return 1e5; }
     return uniforms.projection_matrix[3][2] / (hw + uniforms.projection_matrix[2][2]);
@@ -45,10 +46,6 @@ fn rawFluidDepth(p: vec2i) -> f32 {
 
 fn fluid_splat_radius() -> f32 {
     return select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
-}
-
-fn fast_gauss(x: f32) -> f32 {
-    return exp2(-x);
 }
 
 // =========================================================================
@@ -72,7 +69,7 @@ fn classify_tiles(
 
     var max_hw = 0.0;
     if (bx < params.w && by < params.h) {
-        let uv = (vec2f(f32(bx), f32(by)) + 1.0) * vec2f(1.0 / f32(params.w), 1.0 / f32(params.h));
+        let uv = (vec2f(f32(bx), f32(by)) + 1.0) * uniforms.texel_size;
         let hw = textureGather(splat_depth, gather_samp, uv);
         if (max(max(hw.x, hw.y), max(hw.z, hw.w)) > 0.0) {
             let bg = textureGather(bg_depth, gather_samp, uv);
@@ -135,8 +132,9 @@ fn finalize_smooth_args() {
 
 var<workgroup> s_d: array<f32, 896>;
 var<workgroup> s_s: array<f32, 896>;
-var<workgroup> wg_v_mask: atomic<u32>;
-/*SMOOTH_PACK_DECL*/var<workgroup> s_pack: array<u32, 256>;/*END_SMOOTH_PACK_DECL*/
+var<workgroup> s_s_packed: array<u32, 56>;
+/*SMOOTH_PACK_DECL*/var<workgroup> s_pack: array<u32, 256>;
+const INV_CNT = array<u32, 5>(0u, 32768u, 16384u, 10923u, 8192u);/*END_SMOOTH_PACK_DECL*/
 
 @compute @workgroup_size(256)
 fn smooth_h2(
@@ -160,97 +158,84 @@ fn smooth_h2(
     let max_x = i32(params.w) - 1;
     let max_y = i32(params.h) - 1;
 
-    // Row ly of the 16-row stage, columns lx, lx + 16, ... (no runtime integer division)
-    let sy = ly;
+    let row_off = ly * span_x;
+    let gy = clamp(base_y + i32(ly), 0, max_y);
     for (var sx = lx; sx < span_x; sx += 16u) {
-        let idx = sy * span_x + sx;
-        let gx = clamp(base_x + i32(sx) - halo, 0, max_x);
-        let gy = clamp(base_y + i32(sy), 0, max_y);
-        let p = vec2i(gx, gy);
+        let idx = row_off + sx;
+        let p = vec2i(clamp(base_x + i32(sx) - halo, 0, max_x), gy);
         let d = rawFluidDepth(p);
         s_d[idx] = d;
+        var s = 0.0;
         if (d <= 9e4) {
-            s_s[idx] = textureLoad(speed_tex_in, p, 0).r;
-        } else {
-            s_s[idx] = 0.0;
+            s = textureLoad(speed_tex_in, p, 0).r;
         }
+        s_s[idx] = s;
     }
     workgroupBarrier();
+
+    let r_world = fluid_splat_radius();
+    let thr = r_world * filter_params.y;
+    let thr2 = thr * thr;
+    let sigma_r = r_world * filter_params.z;
+    let neg_inv_2sr2 = -0.72134752 / (sigma_r * sigma_r);
+    let stride_num = uniforms.projection_matrix[1][1] * r_world * filter_params.x / (uniforms.texel_size.y * 2.0);
 
     let px = base_x + i32(lx);
     let py = base_y + i32(ly);
     let in_bounds = px < i32(params.w) && py < i32(params.h);
-    let row_off = ly * span_x;
-    let cx = i32(lx) + halo;
+    let c_idx = row_off + lx + u32(halo);
 
     var out_d = 1e5;
     var out_s = 0.0;
 
     if (in_bounds) {
-        let d0 = s_d[row_off + u32(cx)];
+        let d0 = s_d[c_idx];
         if (d0 <= 9e4) {
-            let s0 = s_s[row_off + u32(cx)];
-            let r_world = fluid_splat_radius();
-            let px_r = clamp(
-                uniforms.projection_matrix[1][1] * r_world / (d0 * uniforms.texel_size.y * 2.0),
-                1.0,
-                18.0,
-            );
-            let stride = clamp(i32(round(px_r * filter_params.x)), 1, i32(tile_stride));
-            let thr = r_world * filter_params.y;
-            let sigma_r = r_world * filter_params.z;
-            let inv_2sr2 = 0.72134752 / (sigma_r * sigma_r);
-
-            var sum_d = d0;
-            var sum_s = s0;
-            var sum_w = 1.0;
-
-            for (var i = 1; i <= 4; i++) {
-                let off = stride * i;
-                let ws = WS_COARSE[i - 1];
-
-                let ip = row_off + u32(cx + off);
-                let dp_v = s_d[ip];
-                let dp = dp_v - d0;
-                if (abs(dp) < thr) {
-                    let w = ws * fast_gauss(dp * dp * inv_2sr2);
-                    sum_d += dp_v * w;
-                    sum_s += s_s[ip] * w;
-                    sum_w += w;
-                }
-
-                let in_ = row_off + u32(cx - off);
-                let dn_v = s_d[in_];
-                let dn = dn_v - d0;
-                if (abs(dn) < thr) {
-                    let w = ws * fast_gauss(dn * dn * inv_2sr2);
-                    sum_d += dn_v * w;
-                    sum_s += s_s[in_] * w;
-                    sum_w += w;
-                }
+            var stride = 1u;
+            if (tile_stride > 1u) {
+                stride = u32(clamp(round(stride_num / d0), 1.0, f32(tile_stride)));
             }
+
+            let o1 = stride;
+            let o2 = stride * 2u;
+            let o3 = stride * 3u;
+            let o4 = stride * 4u;
+            var sum_dd = 0.0;
+            var sum_s = s_s[c_idx];
+            var sum_w = 1.0;
+            var dp: f32;
+            var dp2: f32;
+            var w: f32;
+            var ti: u32;
+
+            ti = c_idx + o1; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx - o1; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx + o2; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx - o2; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx + o3; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx - o3; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx + o4; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
+            ti = c_idx - o4; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
 
             let inv_w = 1.0 / sum_w;
             let coverage = mix(1.0, smoothstep(2.4, 5.7, sum_w), smoothstep(36.0, 60.0, d0));
-            out_d = sum_d * inv_w + 0.72 * r_world * (1.0 - coverage);
+            out_d = d0 + sum_dd * inv_w + 0.72 * r_world * (1.0 - coverage);
             out_s = sum_s * inv_w * mix(0.55, 1.0, coverage);
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_d, 0.0, 0.0, 0.0));
     }
 
-    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x100u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
+    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x10000u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
     workgroupBarrier();
 
     if ((lx & 7u) == 0u && (ly & 1u) == 0u && in_bounds) {
         var packed = 0u;
         for (var b = 0u; b < 4u; b++) {
             let bx = lx + b * 2u;
-            let p00 = s_pack[ly * 16u + bx];
-            let p10 = s_pack[ly * 16u + bx + 1u];
-            let p01 = s_pack[(ly + 1u) * 16u + bx];
-            let p11 = s_pack[(ly + 1u) * 16u + bx + 1u];
-            let cnt = (p00 >> 8u) + (p10 >> 8u) + (p01 >> 8u) + (p11 >> 8u);
-            let v = select(0u, ((p00 & 255u) + (p10 & 255u) + (p01 & 255u) + (p11 & 255u) + (cnt >> 1u)) / cnt, cnt > 0u);
+            let q = s_pack[ly * 16u + bx] + s_pack[ly * 16u + bx + 1u]
+                  + s_pack[(ly + 1u) * 16u + bx] + s_pack[(ly + 1u) * 16u + bx + 1u];
+            let cnt = q >> 16u;
+            let v = (((q & 0xFFFFu) + (cnt >> 1u)) * INV_CNT[cnt]) >> 15u;
             packed |= v << (b * 8u);
         }
         speed_out[(u32(py) >> 1u) * params.speed_row_words + (u32(px) >> 3u)] = packed;
@@ -271,120 +256,118 @@ fn smooth_v2(
     let tx = entry & 0xFFFu;
     let ty = (entry >> 12u) & 0xFFFu;
     let tile_stride = entry >> 24u;
-    let v_stride = min(tile_stride + 1u, 5u);
+    let row_t = ty * params.tiles_x;
+    var m_nb = tile_stride;
+    if (tile_stride < 5u) {
+        if (tx > 0u) { m_nb = max(m_nb, tile_mask_ro[row_t + tx - 1u]); }
+        if (tx + 1u < params.tiles_x) { m_nb = max(m_nb, tile_mask_ro[row_t + tx + 1u]); }
+    }
+    var v_mask = 4u;
+    if (ty > 0u && tile_mask_ro[row_t - params.tiles_x + tx] != 0u) { v_mask |= 2u; }
+    if (ty + 1u < params.tiles_y && tile_mask_ro[row_t + params.tiles_x + tx] != 0u) { v_mask |= 8u; }
+    let v_stride = min(m_nb, min(tile_stride + 1u, 5u));
+    if (v_stride == 5u) {
+        if (ty > 1u && tile_mask_ro[row_t - 2u * params.tiles_x + tx] != 0u) { v_mask |= 1u; }
+        if (ty + 2u < params.tiles_y && tile_mask_ro[row_t + 2u * params.tiles_x + tx] != 0u) { v_mask |= 16u; }
+    }
     let halo = i32(v_stride * 4u);
     let span_y = 16u + v_stride * 8u;
-    let total_stage = 16u * span_y;
 
     let base_x = i32(tx * 16u);
     let base_y = i32(ty * 16u);
     let max_x = i32(params.w) - 1;
     let max_y = i32(params.h) - 1;
 
-    if (lid < 5u) {
-        let nty = i32(ty) + i32(lid) - 2;
-        if (nty >= 0 && nty < i32(params.tiles_y) && tile_mask_ro[u32(nty) * params.tiles_x + tx] != 0u) {
-            atomicOr(&wg_v_mask, 1u << lid);
+    let s_idx = 255u - lid;
+    if (s_idx < span_y) {
+        let hy = s_idx >> 1u;
+        let wx = (tx << 1u) + (s_idx & 1u);
+        let gy_c = clamp(base_y + i32(hy * 2u) - halo, 0, max_y);
+        let row_bit = u32(i32(u32(gy_c) >> 4u) - i32(ty) + 2);
+        var sw = 0u;
+        if (((v_mask >> row_bit) & 1u) != 0u && wx < params.speed_row_words) {
+            sw = speed_in[(u32(gy_c) >> 1u) * params.speed_row_words + wx];
         }
+        s_s_packed[s_idx] = sw;
     }
-    workgroupBarrier();
-    let v_mask = atomicLoad(&wg_v_mask);
 
-    for (var idx = lid; idx < total_stage; idx += 256u) {
-        let sy = idx >> 4u;
-        let sx = idx & 15u;
-        let gx = clamp(base_x + i32(sx), 0, max_x);
+    let gx = clamp(base_x + i32(lx), 0, max_x);
+    for (var sy = ly; sy < span_y; sy += 16u) {
         let gy = clamp(base_y + i32(sy) - halo, 0, max_y);
         let row_bit = u32(i32(u32(gy) >> 4u) - i32(ty) + 2);
-        if (((v_mask >> row_bit) & 1u) == 0u) {
-            s_d[idx] = 1e5;
-            s_s[idx] = 0.0;
-        } else {
-            let d = textureLoad(depth_in, vec2i(gx, gy), 0).r;
-            s_d[idx] = d;
-            if (d <= 9e4) {
-                let w = speed_in[(u32(gy) >> 1u) * params.speed_row_words + (u32(gx) >> 3u)];
-                s_s[idx] = f32((w >> (((u32(gx) >> 1u) & 3u) * 8u)) & 255u) * (1.0 / 255.0);
-            } else {
-                s_s[idx] = 0.0;
-            }
+        var d = 1e5;
+        if (((v_mask >> row_bit) & 1u) != 0u) {
+            d = textureLoad(depth_in, vec2i(gx, gy), 0).r;
         }
+        s_d[sy * 16u + lx] = d;
     }
     workgroupBarrier();
+
+    let r_world = fluid_splat_radius();
+    let thr = r_world * filter_params.y;
+    let thr2 = thr * thr;
+    let sigma_r = r_world * filter_params.z;
+    let neg_inv_2sr2 = -0.72134752 / (sigma_r * sigma_r);
+    let stride_num = uniforms.projection_matrix[1][1] * r_world * filter_params.x / (uniforms.texel_size.y * 2.0);
 
     let px = base_x + i32(lx);
     let py = base_y + i32(ly);
     let in_bounds = px < i32(params.w) && py < i32(params.h);
-    let cy = i32(ly) + halo;
+    let cy = ly + u32(halo);
 
     var out_d = 1e5;
     var out_s = 0.0;
 
     if (in_bounds) {
-        let d0 = s_d[u32(cy) * 16u + lx];
+        let d0 = s_d[cy * 16u + lx];
         if (d0 <= 9e4) {
-            let s0 = s_s[u32(cy) * 16u + lx];
-            let r_world = fluid_splat_radius();
-            let px_r = clamp(
-                uniforms.projection_matrix[1][1] * r_world / (d0 * uniforms.texel_size.y * 2.0),
-                1.0,
-                18.0,
-            );
-            let stride = clamp(i32(round(px_r * filter_params.x)), 1, i32(v_stride));
-            let thr = r_world * filter_params.y;
-            let sigma_r = r_world * filter_params.z;
-            let inv_2sr2 = 0.72134752 / (sigma_r * sigma_r);
-
-            var sum_d = d0;
-            var sum_s = s0;
-            var sum_w = 1.0;
-
-            for (var i = 1; i <= 4; i++) {
-                let off = stride * i;
-                let ws = WS_COARSE[i - 1];
-
-                let ip = u32(cy + off) * 16u + lx;
-                let dp_v = s_d[ip];
-                let dp = dp_v - d0;
-                if (abs(dp) < thr) {
-                    let w = ws * fast_gauss(dp * dp * inv_2sr2);
-                    sum_d += dp_v * w;
-                    sum_s += s_s[ip] * w;
-                    sum_w += w;
-                }
-
-                let in_ = u32(cy - off) * 16u + lx;
-                let dn_v = s_d[in_];
-                let dn = dn_v - d0;
-                if (abs(dn) < thr) {
-                    let w = ws * fast_gauss(dn * dn * inv_2sr2);
-                    sum_d += dn_v * w;
-                    sum_s += s_s[in_] * w;
-                    sum_w += w;
-                }
+            let s_col = lx >> 3u;
+            let s_shift = ((lx >> 1u) & 3u) * 8u;
+            var stride = 1u;
+            if (v_stride > 1u) {
+                stride = u32(clamp(round(stride_num / d0), 1.0, f32(v_stride)));
             }
+
+            let o1 = stride;
+            let o2 = stride * 2u;
+            let o3 = stride * 3u;
+            let o4 = stride * 4u;
+            var sum_dd = 0.0;
+            var sum_s = f32((s_s_packed[(cy & ~1u) | s_col] >> s_shift) & 255u);
+            var sum_w = 1.0;
+            var dp: f32;
+            var dp2: f32;
+            var w: f32;
+            var ty_i: u32;
+
+            ty_i = cy + o1; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy - o1; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy + o2; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy - o2; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy + o3; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy - o3; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy + o4; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
+            ty_i = cy - o4; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
 
             let inv_w = 1.0 / sum_w;
             let coverage = mix(1.0, smoothstep(2.4, 5.7, sum_w), smoothstep(36.0, 60.0, d0));
-            out_d = sum_d * inv_w + 0.72 * r_world * (1.0 - coverage);
-            out_s = sum_s * inv_w * mix(0.55, 1.0, coverage);
+            out_d = d0 + sum_dd * inv_w + 0.72 * r_world * (1.0 - coverage);
+            out_s = sum_s * inv_w * mix(0.55 / 255.0, 1.0 / 255.0, coverage);
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_d, 0.0, 0.0, 0.0));
     }
 
-    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x100u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
+    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x10000u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
     workgroupBarrier();
 
     if ((lx & 7u) == 0u && (ly & 1u) == 0u && in_bounds) {
         var packed = 0u;
         for (var b = 0u; b < 4u; b++) {
             let bx = lx + b * 2u;
-            let p00 = s_pack[ly * 16u + bx];
-            let p10 = s_pack[ly * 16u + bx + 1u];
-            let p01 = s_pack[(ly + 1u) * 16u + bx];
-            let p11 = s_pack[(ly + 1u) * 16u + bx + 1u];
-            let cnt = (p00 >> 8u) + (p10 >> 8u) + (p01 >> 8u) + (p11 >> 8u);
-            let v = select(0u, ((p00 & 255u) + (p10 & 255u) + (p01 & 255u) + (p11 & 255u) + (cnt >> 1u)) / cnt, cnt > 0u);
+            let q = s_pack[ly * 16u + bx] + s_pack[ly * 16u + bx + 1u]
+                  + s_pack[(ly + 1u) * 16u + bx] + s_pack[(ly + 1u) * 16u + bx + 1u];
+            let cnt = q >> 16u;
+            let v = (((q & 0xFFFFu) + (cnt >> 1u)) * INV_CNT[cnt]) >> 15u;
             packed |= v << (b * 8u);
         }
         speed_out[(u32(py) >> 1u) * params.speed_row_words + (u32(px) >> 3u)] = packed;
@@ -397,7 +380,27 @@ fn smooth_v2(
 
 var<workgroup> s_d22: array<f32, 484>;
 var<workgroup> s_h1: array<f32, 352>;
-var<workgroup> wg_nb_mask: atomic<u32>;
+
+fn fine_tap(dv: f32, d0: f32, thr2: f32, neg_inv_2sr2: f32, log2_ws: f32) -> vec2f {
+    let dp = dv - d0;
+    let dp2 = dp * dp;
+    let w = select(0.0, exp2(dp2 * neg_inv_2sr2 + log2_ws), dp2 < thr2);
+    return vec2f(dp * w, w);
+}
+
+fn eval_h1(hy: u32, hx: u32, thr2: f32, neg_inv_2sr2: f32) -> f32 {
+    let c = hy * 22u + hx + 3u;
+    let d0 = s_d22[c];
+    if (d0 > 9e4) { return 1e5; }
+    var acc = vec2f(0.0, 1.0);
+    acc += fine_tap(s_d22[c + 1u], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[0]);
+    acc += fine_tap(s_d22[c - 1u], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[0]);
+    acc += fine_tap(s_d22[c + 2u], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[1]);
+    acc += fine_tap(s_d22[c - 2u], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[1]);
+    acc += fine_tap(s_d22[c + 3u], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[2]);
+    acc += fine_tap(s_d22[c - 3u], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[2]);
+    return d0 + acc.x / acc.y;
+}
 
 @compute @workgroup_size(16, 16)
 fn smooth_hv1_fused(
@@ -418,104 +421,68 @@ fn smooth_hv1_fused(
     let max_x = i32(params.w) - 1;
     let max_y = i32(params.h) - 1;
 
-    if (lid < 9u) {
-        let ndy = i32(lid / 3u) - 1;
-        let ndx = i32(lid) - (ndy + 1) * 3 - 1;
-        let ntx = i32(tx) + ndx;
-        let nty = i32(ty) + ndy;
-        if (ntx >= 0 && ntx < i32(params.tiles_x) && nty >= 0 && nty < i32(params.tiles_y)
-            && tile_mask_ro[u32(nty) * params.tiles_x + u32(ntx)] != 0u) {
-            atomicOr(&wg_nb_mask, 1u << lid);
-        }
-    }
-    workgroupBarrier();
-    let nb_mask = atomicLoad(&wg_nb_mask);
+    let cgx = clamp(base_x + i32(lx), 0, max_x);
+    let cgy = clamp(base_y + i32(ly), 0, max_y);
+    s_d22[(ly + 3u) * 22u + (lx + 3u)] = textureLoad(depth_in, vec2i(cgx, cgy), 0).r;
 
-    for (var idx = lid; idx < 484u; idx += 256u) {
-        // idx / 22 as (idx * 2979) >> 16, exact for idx < 484
-        let sy = (idx * 2979u) >> 16u;
-        let sx = idx - sy * 22u;
+    if (lid < 228u) {
+        var sx = 0u;
+        var sy = 0u;
+        if (lid < 132u) {
+            let r = (lid * 2979u) >> 16u;
+            sx = lid - r * 22u;
+            sy = select(r, r + 16u, r >= 3u);
+        } else {
+            let k = lid - 132u;
+            let is_r = k >= 48u;
+            let m = select(k, k - 48u, is_r);
+            sy = 3u + (m & 15u);
+            sx = select(m >> 4u, 19u + (m >> 4u), is_r);
+        }
         let gx = clamp(base_x + i32(sx) - 3, 0, max_x);
         let gy = clamp(base_y + i32(sy) - 3, 0, max_y);
-        let nb_dx = i32(u32(gx) >> 4u) - i32(tx) + 1;
-        let nb_dy = i32(u32(gy) >> 4u) - i32(ty) + 1;
+        let ntx = u32(gx) >> 4u;
+        let nty = u32(gy) >> 4u;
         var d = 1e5;
-        if (((nb_mask >> u32(nb_dy * 3 + nb_dx)) & 1u) != 0u) {
+        if ((ntx == tx && nty == ty) || tile_mask_ro[nty * params.tiles_x + ntx] != 0u) {
             d = textureLoad(depth_in, vec2i(gx, gy), 0).r;
         }
-        s_d22[idx] = d;
+        s_d22[sy * 22u + sx] = d;
     }
     workgroupBarrier();
 
     let r_world = fluid_splat_radius();
     let thr = r_world * 2.30;
+    let thr2 = thr * thr;
     let sigma_r = r_world * 1.08;
-    let inv_2sr2 = 0.72134752 / (sigma_r * sigma_r);
+    let neg_inv_2sr2 = -0.72134752 / (sigma_r * sigma_r);
 
-    for (var idx = lid; idx < 352u; idx += 256u) {
-        let hy = idx >> 4u;
-        let hx = idx & 15u;
-        let row22 = hy * 22u;
-        let cx = hx + 3u;
-        let d0 = s_d22[row22 + cx];
-        var out_h = 1e5;
-        if (d0 <= 9e4) {
-            var sum_d = d0;
-            var sum_w = 1.0;
-            for (var i = 1u; i <= 3u; i++) {
-                let ws = WS_FINE[i - 1u];
+    let cy = ly + 3u;
+    let center_h = eval_h1(cy, lx, thr2, neg_inv_2sr2);
+    s_h1[cy * 16u + lx] = center_h;
 
-                let dp_v = s_d22[row22 + cx + i];
-                let dp = dp_v - d0;
-                if (abs(dp) < thr) {
-                    let w = ws * fast_gauss(dp * dp * inv_2sr2);
-                    sum_d += dp_v * w;
-                    sum_w += w;
-                }
-
-                let dn_v = s_d22[row22 + cx - i];
-                let dn = dn_v - d0;
-                if (abs(dn) < thr) {
-                    let w = ws * fast_gauss(dn * dn * inv_2sr2);
-                    sum_d += dn_v * w;
-                    sum_w += w;
-                }
-            }
-            out_h = sum_d / sum_w;
-        }
-        s_h1[idx] = out_h;
+    if (lid < 96u) {
+        let r = lid >> 4u;
+        let hy = select(r, r + 16u, r >= 3u);
+        let hx = lid & 15u;
+        s_h1[hy * 16u + hx] = eval_h1(hy, hx, thr2, neg_inv_2sr2);
     }
     workgroupBarrier();
 
     let px = base_x + i32(lx);
     let py = base_y + i32(ly);
     if (px < i32(params.w) && py < i32(params.h)) {
-        let cy = ly + 3u;
-        let d0 = s_h1[cy * 16u + lx];
+        let d0 = center_h;
         var out_v = 1e5;
         if (d0 <= 9e4) {
-            var sum_d = d0;
-            var sum_w = 1.0;
-            for (var i = 1u; i <= 3u; i++) {
-                let ws = WS_FINE[i - 1u];
-
-                let dp_v = s_h1[(cy + i) * 16u + lx];
-                let dp = dp_v - d0;
-                if (abs(dp) < thr) {
-                    let w = ws * fast_gauss(dp * dp * inv_2sr2);
-                    sum_d += dp_v * w;
-                    sum_w += w;
-                }
-
-                let dn_v = s_h1[(cy - i) * 16u + lx];
-                let dn = dn_v - d0;
-                if (abs(dn) < thr) {
-                    let w = ws * fast_gauss(dn * dn * inv_2sr2);
-                    sum_d += dn_v * w;
-                    sum_w += w;
-                }
-            }
-            out_v = sum_d / sum_w;
+            var acc = vec2f(0.0, 1.0);
+            acc += fine_tap(s_h1[(cy + 1u) * 16u + lx], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[0]);
+            acc += fine_tap(s_h1[(cy - 1u) * 16u + lx], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[0]);
+            acc += fine_tap(s_h1[(cy + 2u) * 16u + lx], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[1]);
+            acc += fine_tap(s_h1[(cy - 2u) * 16u + lx], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[1]);
+            acc += fine_tap(s_h1[(cy + 3u) * 16u + lx], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[2]);
+            acc += fine_tap(s_h1[(cy - 3u) * 16u + lx], d0, thr2, neg_inv_2sr2, LOG2_WS_FINE[2]);
+            out_v = d0 + acc.x / acc.y;
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_v, 0.0, 0.0, 0.0));
     }

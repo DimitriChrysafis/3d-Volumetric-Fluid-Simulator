@@ -88,6 +88,7 @@ export class FluidRenderer {
     async initialize() {
         const { device, gpuCaps, presentationFormat } = this;
         const sg32 = gpuCaps.subgroups && gpuCaps.sgMin === 32 && gpuCaps.sgMax === 32;
+        this.sg32 = sg32;
         const [shared, submerge, posFns, sceneSdf, scene, duck, sphere, spherePrepare, prepareFluid, hiZBuild, ssfr, ssfrSmooth, binCull] = await Promise.all([
             loadShader('render/common'),
             loadShader('render/submerge'),
@@ -159,7 +160,6 @@ export class FluidRenderer {
         });
         this.sphereLayout = this.device.createBindGroupLayout({
             entries: [
-                { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
                 { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
             ],
         });
@@ -244,6 +244,22 @@ export class FluidRenderer {
             ],
         });
         const preparePipelineLayout = pipelineLayout(this.prepareBindGroupLayout);
+        this.binCullBindGroupLayout = this.device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+            ],
+        });
+        const binCullPipelineLayout = pipelineLayout(this.binCullBindGroupLayout);
 
         const compute = (label, module, entryPoint, constants, layout = 'auto') => device.createComputePipelineAsync({
             label, layout, compute: { module, entryPoint, constants },
@@ -257,20 +273,25 @@ export class FluidRenderer {
             depthStencil: depthCompare && { depthWriteEnabled: true, depthCompare, format: 'depth32float' },
         });
 
-        // Splats: 8 B VisibleInstance (slot 0), plus the parallel 4 B open-tile quad rect in Particles mode (slot 1).
-        // Fluid mode packs a 24-bit rect + 8-bit speed into the second word instead.
-        const visibleStream = (format) => ({
+        // Splats: 8 B packed particle (slot 0) + 4 B open-tile quad rect (slot 1) in Particles mode.
+        // Fluid mode packs (pid, 24-bit rect | 8-bit speed) into slot 0 instead.
+        const rawStream = {
+            arrayStride: 8,
+            stepMode: 'instance',
+            attributes: [{ shaderLocation: 0, offset: 0, format: 'uint32x2' }],
+        };
+        const visibleStream = {
             arrayStride: 8,
             stepMode: 'instance',
             attributes: [
                 { shaderLocation: 0, offset: 0, format: 'uint32' },
-                { shaderLocation: 1, offset: 4, format },
+                { shaderLocation: 1, offset: 4, format: 'uint32' },
             ],
-        });
+        };
         const rectStream = {
             arrayStride: 4,
             stepMode: 'instance',
-            attributes: [{ shaderLocation: 2, offset: 0, format: 'unorm8x4' }],
+            attributes: [{ shaderLocation: 1, offset: 0, format: 'unorm8x4' }],
         };
 
         const compileSmooth = (code) => (label) => {
@@ -338,8 +359,10 @@ export class FluidRenderer {
     let base = subgroupBroadcastFirst(sg_base);
     if (is_visible) {
         let slot = base + sg_rank;
-        visible[slot] = VisibleInstance(vis_pid, pack_visible(rect, speed9));
-        if (!is_fluid) {
+        if (is_fluid) {
+            visible[slot] = vec2<u32>(vis_pid, rect | (min(unpackSpeed9(vis_raw), 255u) << 24u));
+        } else {
+            visible[slot] = vis_raw;
             rects[slot] = rect;
         }
     }` : `
@@ -367,8 +390,10 @@ export class FluidRenderer {
     let base = subgroupBroadcastFirst(sg_base);
     if (is_visible) {
         let slot = base + sg_rank;
-        visible[slot] = VisibleInstance(vis_pid, pack_visible(rect, speed9));
-        if (!is_fluid) {
+        if (is_fluid) {
+            visible[slot] = vec2<u32>(vis_pid, rect | (min(unpackSpeed9(vis_raw), 255u) << 24u));
+        } else {
+            visible[slot] = vis_raw;
             rects[slot] = rect;
         }
     }`;
@@ -392,7 +417,7 @@ export class FluidRenderer {
 
         const spherePipelineLayout = pipelineLayout(this.sphereLayout);
         const compileSphere = (code) => (label) => draw(label, spherePipelineLayout, createModule(label, code, ...splatFns), 'vs', 'fs', {
-            depthCompare: 'greater', topology: 'triangle-strip', buffers: [visibleStream('unorm8x4'), rectStream],
+            depthCompare: 'greater', topology: 'triangle-strip', buffers: [rawStream, rectStream],
         });
         const f16SphereCode = () => 'enable f16;\n' + sphere
             .replace(blockRe('F16_UV_T'), 'vec2h')
@@ -424,7 +449,7 @@ export class FluidRenderer {
             const mod = createModule(label, code, ...splatFns);
             return Promise.all([
                 draw(`${label} fluid depth + speed`, ssfrSplatPipelineLayout, mod, 'vs_depth', 'fs_depth', {
-                    format: 'r8unorm', depthCompare: 'greater', topology: 'triangle-strip', buffers: [visibleStream('uint32')],
+                    format: 'r8unorm', depthCompare: 'greater', topology: 'triangle-strip', buffers: [visibleStream],
                 }),
                 draw(`${label} water composite`, ssfrCompositePipelineLayout, mod, 'vs_composite', 'fs_composite'),
                 draw(`${label} water composite above tile`, ssfrCompositePipelineLayout, mod, 'vs_composite_tile', 'fs_composite_above_tile', { topology: 'triangle-strip' }),
@@ -453,14 +478,187 @@ export class FluidRenderer {
     sm = min(sm, subgroupShuffleXor(sm, 8u));
     sm = max(sm, top_push);
     if (ci == 0u) {
-        hiz[hiz_params.off_super + sidx] = sm;
+        if (sm > super_in) { hiz[hiz_params.off_super + sidx] = sm; }
         wg_s_out[si] = sm;
     }
     workgroupBarrier();
-    let mm = subgroupMin(wg_s_out[lid & 15u]);
-    if (lid == 0u) {
-        hiz[hiz_params.off_mega + midx] = max(mm, mega_in);
+    if (sg_id == 0u) {
+        let mm = max(subgroupMin(wg_s_out[lid & 15u]), mega_in);
+        if (lid == 0u && mm > mega_in) {
+            hiz[hiz_params.off_mega + midx] = mm;
+        }
     }`);
+
+        const sgBinCullCode = () => 'enable subgroups;\n' + binCull
+            .replace(blockRe('BC_LID'), '@builtin(subgroup_invocation_id) lid: u32,')
+            .replace(blockRe('BC_HIZ_TEST'), `var alive = true;
+        if (sw >= 3u || sh >= 3u) {
+            let mx0 = sx0 >> 2u;
+            let mx1 = sx1 >> 2u;
+            let my0 = sy0 >> 2u;
+            let my1 = sy1 >> 2u;
+            let mwn = mx1 - mx0 + 1u;
+            let mcnt = mwn * (my1 - my0 + 1u);
+            let inv_mwn = 1.0 / f32(mwn);
+            var m_open = false;
+            for (var i = lid; i < mcnt; i += 32u) {
+                let dy = u32((f32(i) + 0.5) * inv_mwn);
+                let dx = i - dy * mwn;
+                if (hiz[hiz_params.off_mega + (my0 + dy) * hiz_params.mega_w + (mx0 + dx)] <= box_key) {
+                    m_open = true;
+                    break;
+                }
+            }
+            alive = subgroupAny(m_open);
+        }
+
+        if (scnt <= 128u) {
+            var osx0 = sx1 + 1u;
+            var osx1 = 0u;
+            var osy0 = sy1 + 1u;
+            var osy1 = 0u;
+            if (alive) {
+                let inv_sw = 1.0 / f32(sw);
+                for (var i = lid; i < scnt; i += 32u) {
+                    let dy = u32((f32(i) + 0.5) * inv_sw);
+                    let dx = i - dy * sw;
+                    let sx = sx0 + dx;
+                    let sy = sy0 + dy;
+                    if (hiz[hiz_params.off_super + sy * hiz_params.super_w + sx] <= box_key) {
+                        osx0 = min(osx0, sx);
+                        osx1 = max(osx1, sx);
+                        osy0 = min(osy0, sy);
+                        osy1 = max(osy1, sy);
+                    }
+                }
+            }
+            let r_osx0 = subgroupMin(osx0);
+            let r_osx1 = subgroupMax(osx1);
+            let r_osy0 = subgroupMin(osy0);
+            let r_osy1 = subgroupMax(osy1);
+            if (alive) {
+                if (r_osx0 > sx1) {
+                    alive = false;
+                } else {
+                    cx0 = max(cx0, r_osx0 << 2u);
+                    cx1 = min(cx1, (r_osx1 << 2u) + 3u);
+                    cy0 = max(cy0, r_osy0 << 2u);
+                    cy1 = min(cy1, (r_osy1 << 2u) + 3u);
+                }
+            }
+        }
+
+        let nx = cx1 - cx0 + 1u;
+        let ny = cy1 - cy0 + 1u;
+        let n_tiles = nx * ny;
+        var open = false;
+        var cone: ConeCtx;
+        var inv_nx = 0.0;
+        if (alive) {
+            if (n_tiles > 1024u) {
+                open = true;
+            } else {
+                cone = make_cone(lo, hi, zmin, r, fx, fy, inv_w2, inv_h2);
+                inv_nx = 1.0 / f32(nx);
+                if (lid < n_tiles) {
+                    let dy = u32((f32(lid) + 0.5) * inv_nx);
+                    let dx = lid - dy * nx;
+                    open = tile_open(cx0 + dx, cy0 + dy, box_key, cone);
+                }
+            }
+        }
+        let hit0 = subgroupAny(open);
+        if (max_tiles > 32u) {
+            if (alive && !hit0 && n_tiles > 32u && n_tiles <= 1024u) {
+                for (var ti = lid + 32u; ti < n_tiles; ti += 32u) {
+                    let dy = u32((f32(ti) + 0.5) * inv_nx);
+                    let dx = ti - dy * nx;
+                    if (tile_open(cx0 + dx, cy0 + dy, box_key, cone)) {
+                        open = true;
+                        break;
+                    }
+                }
+            }
+            let hit1 = subgroupAny(open);
+            keep = hit0 || hit1;
+        } else {
+            keep = hit0;
+        }`)
+            .replace(blockRe('BC_EMIT'), `let n_sub = min((ab.z - ab.y + 255u) >> 8u, MAX_SUB_CHUNKS);
+    let is_elect = subgroupElect();
+    var base_slot = 0u;
+    if (keep && is_elect) {
+        base_slot = atomicAdd(&survive_count[0], n_sub);
+        if (depth_bucket_count > 1u) {
+            if (count_bucket_chunks) {
+                atomicAdd(&bucket_cnts[bucket], n_sub);
+            }
+            atomicAdd(&bucket_cnts[depth_bucket_count + bucket], min(ab.z - ab.y, n_sub << 8u));
+        }
+    }
+    let slot0 = subgroupBroadcastFirst(base_slot);
+    if (keep) {
+        let b_shift = select(0u, bucket << 27u, depth_bucket_count > 1u);
+        for (var j = lid; j < n_sub; j += 32u) {
+            let slot = 1u + slot0 + j;
+            let s0 = ab.y + (j << 8u);
+            if (slot < arrayLength(&surviving)) {
+                surviving[slot] = vec2<u32>(s0, min(s0 + 256u, ab.z) | b_shift);
+            }
+        }
+    }`);
+        const compileBinCull = (code) => (label) => {
+            const mod = createModule(label, code);
+            return Promise.all((sg32 ? [0, 1] : [0]).map((count_bucket_chunks) => compute(
+                `${label}${count_bucket_chunks ? ' sort' : ''}`, mod, 'bin_cull',
+                { ...bucketConstants, count_bucket_chunks }, binCullPipelineLayout,
+            )));
+        };
+        const sgBucketSortCode = () => 'enable subgroups;\n' + hiZBuild
+            .replace(blockRe('BS_BUILTIN'), '@builtin(subgroup_invocation_id) sg_lid: u32,')
+            .replace(blockRe('BS_SCATTER_BODY'), `for (var base = 0u; base < n; base += 256u) {
+            let i = base + lid;
+            let valid = i < n;
+            var s = vec2<u32>(0u);
+            var b = 0xFFFFFFFFu;
+            if (valid) {
+                s = surviving_out[1u + i];
+                b = s.y >> 27u;
+            }
+            let b0 = subgroupMin(b);
+            let m0 = valid && (b == b0);
+            let mask0 = subgroupBallot(m0).x;
+            let cnt0 = countOneBits(mask0);
+            let rank0 = countOneBits(mask0 & ((1u << sg_lid) - 1u));
+            var base0_raw = 0u;
+            if (subgroupElect() && cnt0 > 0u) {
+                base0_raw = atomicAdd(&wg_bs_chunk_cur[b0], cnt0);
+            }
+            let dst0 = subgroupBroadcastFirst(base0_raw) + rank0;
+            if (m0 && dst0 < cap) {
+                bs_surv_out[1u + dst0] = s;
+            }
+            let rem1 = valid && !m0;
+            let b1 = subgroupMin(select(0xFFFFFFFFu, b, rem1));
+            let m1 = rem1 && (b == b1);
+            let mask1 = subgroupBallot(m1).x;
+            let cnt1 = countOneBits(mask1);
+            let rank1 = countOneBits(mask1 & ((1u << sg_lid) - 1u));
+            var base1_raw = 0u;
+            if (subgroupElect() && cnt1 > 0u) {
+                base1_raw = atomicAdd(&wg_bs_chunk_cur[b1], cnt1);
+            }
+            let dst1 = subgroupBroadcastFirst(base1_raw) + rank1;
+            if (m1 && dst1 < cap) {
+                bs_surv_out[1u + dst1] = s;
+            }
+            if (rem1 && !m1) {
+                let dst = atomicAdd(&wg_bs_chunk_cur[b], 1u);
+                if (dst < cap) {
+                    bs_surv_out[1u + dst] = s;
+                }
+            }
+        }`);
 
         const sceneModule = createModule('scene', sceneSdf, scene);
         const duckModule = createModule('duck', duck);
@@ -475,14 +673,15 @@ export class FluidRenderer {
             this.spherePipeline,
             [this.fluidDepthPipeline, this.fluidCompositePipeline, this.compositeAboveTilePipeline, this.bgCopyPipeline],
             this.buildCoarsePipeline,
+            [this.binCullPipeline, this.binCullSortPipeline],
+            this.bucketSortPipeline,
+            this.finalizeBucketsPipeline,
             this.probeCamWaterPipeline,
             this.markBinsPipeline,
             this.bakeStaticCoverPipeline,
-            this.binCullPipeline,
             this.binPreCullPipeline,
             this.finalizeSurvivePipeline,
             this.finalizeCandPipeline,
-            this.bucketSortPipeline,
             this.bakeFoamLutPipeline,
             this.scenePipeline,
             this.blitPipeline,
@@ -513,16 +712,24 @@ export class FluidRenderer {
                 ...(gpuCaps.subgroupsScan256 ? [['hiZBuild_sg', (label) => compute(label, createModule(label, sgHiZCode()), 'build_coarse')]] : []),
                 ['hiZBuild', (label) => compute(label, hiZBuildModule, 'build_coarse')],
             ]),
+            compileFirst(device, [
+                ...(sg32 ? [['binCull_sg', compileBinCull(sgBinCullCode())]] : []),
+                ['binCull', compileBinCull(binCull)],
+            ]),
+            compileFirst(device, [
+                ...(sg32 ? [['bucketSort_sg', (label) => compute(label, createModule(label, sgBucketSortCode()), 'bucket_sort_bins', bucketConstants)]] : []),
+                ...(sg32 ? [['bucketSort', (label) => compute(label, hiZBuildModule, 'bucket_sort_bins', bucketConstants)]] : []),
+                ['no bucket sort', async () => null],
+            ]),
+            compute('finalize depth buckets pipeline', hiZBuildModule, 'finalize_buckets', bucketConstants),
             compute('probe camera water pipeline', hiZBuildModule, 'probe_cam_water', { ...boxConstants, inv_rest_mass_fp: 1.0 / REST_DENSITY }),
             compute('sphere mark surviving bins pipeline', sphereMarkModule, 'mark_bins', submergeConstants),
             compute('bake static cover pipeline', hiZBuildModule, 'bake_static_cover'),
-            compute('row-slab bin cull pipeline', binCullModule, 'bin_cull', bucketConstants),
             compute('frustum + buried-interior bin pre-cull pipeline', binCullModule, 'bin_pre_cull', {
                 ...boxConstants, shell_mass_thresh: f32ToF16Bits(SHELL_DENSITY_FRAC * REST_DENSITY),
             }),
             compute('finalize surviving args pipeline', hiZBuildModule, 'finalize_survive_args'),
             compute('finalize cand args pipeline', hiZBuildModule, 'finalize_cand_args'),
-            compute('bucket sort surviving bins pipeline', hiZBuildModule, 'bucket_sort_bins', bucketConstants),
             compute('bake foam LUT pipeline', hiZBuildModule, 'bake_foam_lut'),
             draw('cached deck + wood planks pipeline', pipelineLayout(sceneLayout), sceneModule, 'vs_scene', 'fs_opaque', { depthCompare: 'always' }),
             draw('static scene color+depth blit pipeline', pipelineLayout(this.blitLayout), sceneModule, 'vs', 'fs_blit', { depthCompare: 'always' }),
@@ -556,6 +763,9 @@ export class FluidRenderer {
 
         this.sceneBindGroup = this._bindGroup(sceneLayout, {
             0: this.renderUniformBuffer, 1: this.blockBuffer,
+        });
+        this.sphereBindGroup = this._bindGroup(this.sphereLayout, {
+            1: this.renderUniformBuffer,
         });
         this._rebuildParticleRenderBindGroups();
 
@@ -616,7 +826,7 @@ export class FluidRenderer {
     _createChunkBuffers() {
         const chunkBytes = 8 * (1 + Math.floor(this.particleCapacity / 256) + this.maxActiveBins);
         this.survivingBuffer = this._buffer('surviving bin sub-chunks buffer', chunkBytes, GPUBufferUsage.STORAGE);
-        this.survSortedBuffer = this._buffer('depth-bucketed surviving sub-chunks buffer', chunkBytes, GPUBufferUsage.STORAGE);
+        this.survSortedBuffer = this.sg32 ? this._buffer('depth-bucketed surviving sub-chunks buffer', chunkBytes, GPUBufferUsage.STORAGE) : null;
         const visBytes = 4 * Math.ceil(this.particleCapacity / 32);
         this.visBitsBufs = [0, 1, 2].map((i) => this._buffer(`visibility bitset ${i}`, visBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST));
         this.visIdx = 0;
@@ -631,15 +841,23 @@ export class FluidRenderer {
         this.finalizePreSurviveBindGroup = this._bindGroup(this.finalizeSurvivePipeline.getBindGroupLayout(0), {
             12: this.preSurvCountBuffer, 13: this.survivingBuffer, 14: this.survArgsBuffer,
         });
-        this.finalizeCandBindGroup = this._bindGroup(this.finalizeCandPipeline.getBindGroupLayout(0), {
-            12: this.candCountBuffer, 13: this.rectBuffer, 14: this.candArgsBuffer,
-            21: this.survSortedBuffer,
-        });
-        this.bucketSortBindGroup = this._bindGroup(this.bucketSortPipeline.getBindGroupLayout(0), {
+        this.finalizeBucketsBindGroup = this._bindGroup(this.finalizeBucketsPipeline.getBindGroupLayout(0), {
             12: this.survCountBuffer, 13: this.survivingBuffer, 14: this.survArgsBuffer,
-            20: this.bucketCountsBuffer, 21: this.survSortedBuffer, 22: this.bucketArgsBuffer,
-            23: this.cullParamsBuffer,
+            20: this.bucketCountsBuffer, 22: this.bucketArgsBuffer, 23: this.cullParamsBuffer,
         });
+        if (this.prepareCoarseFluidPipeline && this.survSortedBuffer) {
+            this.finalizeCandBindGroup = this._bindGroup(this.finalizeCandPipeline.getBindGroupLayout(0), {
+                12: this.candCountBuffer, 13: this.rectBuffer, 14: this.candArgsBuffer,
+                21: this.survSortedBuffer,
+            });
+        }
+        if (this.bucketSortPipeline && this.survSortedBuffer) {
+            this.bucketSortBindGroup = this._bindGroup(this.bucketSortPipeline.getBindGroupLayout(0), {
+                12: this.survCountBuffer, 13: this.survivingBuffer, 14: this.survArgsBuffer,
+                20: this.bucketCountsBuffer, 21: this.survSortedBuffer, 22: this.bucketArgsBuffer,
+                23: this.cullParamsBuffer,
+            });
+        }
     }
 
     _rebuildDuckBindGroup() {
@@ -664,9 +882,6 @@ export class FluidRenderer {
     }
 
     _rebuildParticleRenderBindGroups() {
-        this.sphereBindGroups = [0, 1].map((idx) => this._bindGroup(this.sphereLayout, {
-            0: this.posBufs[idx], 1: this.renderUniformBuffer,
-        }));
         this.ssfrSplatBindGroups = [0, 1].map((idx) => this._bindGroup(this.ssfrSplatLayout, {
             0: this.renderUniformBuffer, 13: this.posBufs[idx],
         }));
@@ -674,7 +889,7 @@ export class FluidRenderer {
 
     // Called after the simulator grew its particle capacity
     setParticleBuffers() {
-        const old = [this.survivingBuffer, this.survSortedBuffer, ...this.visBitsBufs];
+        const old = [this.survivingBuffer, ...(this.survSortedBuffer ? [this.survSortedBuffer] : []), ...this.visBitsBufs];
         this._readSimulatorBuffers();
         this._createChunkBuffers();
         if (this.maxActiveBins > this.binKeepCapacity) {
@@ -816,7 +1031,7 @@ export class FluidRenderer {
         this.buildCoarseBindGroup = this._bindGroup(this.buildCoarsePipeline.getBindGroupLayout(0), {
             2: this.staticCoverBuffer, 3: this.hiZPyramidBuffer, 7: this.hiZParamsBuffer,
         });
-        this.binCullBindGroup = this._bindGroup(this.binCullPipeline.getBindGroupLayout(0), {
+        this.binCullBindGroup = this._bindGroup(this.binCullBindGroupLayout, {
             0: this.renderUniformBuffer, 1: this.camWaterBuffer, 2: this.activeBinsBuffer,
             3: this.renderBinBoundsBuffer, 4: this.hiZPyramidBuffer, 5: this.b6IndirectBuffer,
             6: this.survivingBuffer, 7: this.survCountBuffer, 8: this.hiZParamsBuffer,
@@ -830,7 +1045,7 @@ export class FluidRenderer {
         // Zero-VRAM aliasing: write VisibleInstance into the stale ping-pong posBufs[idx ^ 1]
         this.prepareBindGroups = [0, 1].map((idx) => [0, 1].map((vi) => this._bindGroup(this.prepareBindGroupLayout, {
             0: this.posBufs[idx], 1: this.renderUniformBuffer, 2: this.cullParamsBuffer,
-            3: this.hiZPyramidBuffer, 4: this.posBufs[idx ^ 1], 6: this.survSortedBuffer,
+            3: this.hiZPyramidBuffer, 4: this.posBufs[idx ^ 1], 6: this.survivingBuffer,
             7: this.rectBuffer, 8: this.hiZParamsBuffer, 9: this.camWaterBuffer,
             10: this.cellMassBuffer, 11: this.visBitsBufs[vi], 12: this.bucketArgsBuffer,
         })));
@@ -870,9 +1085,10 @@ export class FluidRenderer {
         const offMega = offSuper + superCount;
         const megaCount = megaW * megaH;
         const offFmin2 = offMega + megaCount;
-        const totalWords = offFmin2 + fmin2W * fmin2H;
+        const fmin2Count = fmin2W * fmin2H;
+        const totalWords = offFmin2 + fmin2Count + megaCount;
         const totalBytes = totalWords * 4;
-        const staticBytes = fmin2W * fmin2H * 4;
+        const staticBytes = (fmin2Count + 4 * megaCount) * 4;
 
         const limit = Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize);
         if (totalBytes > limit) {
@@ -1020,10 +1236,10 @@ export class FluidRenderer {
             }
             this.hiZParamsData[13] = (this.hiZGen << 24) >>> 0;
             this.device.queue.writeBuffer(this.hiZParamsBuffer, 52, this.hiZGenView);
-            commandEncoder.clearBuffer(this.survCountBuffer, 0, 4);
             commandEncoder.clearBuffer(this.preSurvCountBuffer, 0, 4);
-            commandEncoder.clearBuffer(this.candCountBuffer, 0, 4);
-            commandEncoder.clearBuffer(this.bucketCountsBuffer);
+            if (this.renderMode === 'fluid' && this.prepareCoarseFluidPipeline && this.texW <= 4096 && this.texH <= 4096) {
+                commandEncoder.clearBuffer(this.candCountBuffer, 0, 4);
+            }
             return { carryVis: this.visCarryActive, visInIdx: this.visIdx };
         }
         return null;
@@ -1056,14 +1272,15 @@ export class FluidRenderer {
         computePass.setPipeline(this.buildCoarsePipeline);
         computePass.setBindGroup(0, this.buildCoarseBindGroup);
         computePass.dispatchWorkgroups(this.hiZMegaW, this.hiZMegaH, 1);
+        const useTwoStageFluid = this.renderMode === 'fluid' && !!this.prepareCoarseFluidPipeline && this.texW <= 4096 && this.texH <= 4096;
         if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_bin');
-        computePass.setPipeline(this.binCullPipeline);
+        computePass.setPipeline(useTwoStageFluid ? this.binCullSortPipeline : this.binCullPipeline);
         computePass.setBindGroup(0, this.binCullBindGroup);
         computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
-        computePass.setPipeline(this.bucketSortPipeline);
-        computePass.setBindGroup(0, this.bucketSortBindGroup);
-        computePass.dispatchWorkgroups(1);
-        if (this.renderMode === 'fluid' && this.prepareCoarseFluidPipeline && this.texW <= 4096 && this.texH <= 4096) {
+        if (useTwoStageFluid) {
+            computePass.setPipeline(this.bucketSortPipeline);
+            computePass.setBindGroup(0, this.bucketSortBindGroup);
+            computePass.dispatchWorkgroups(1);
             if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare_coarse');
             computePass.setPipeline(this.prepareCoarseFluidPipeline);
             computePass.setBindGroup(0, this.prepareCoarseFluidBGs[posIdx]);
@@ -1079,6 +1296,9 @@ export class FluidRenderer {
             computePass.setBindGroup(0, this.prepareBindGroups[posIdx][this.visIdx ^ 1]);
             computePass.dispatchWorkgroupsIndirect(this.candArgsBuffer, 16);
         } else {
+            computePass.setPipeline(this.finalizeBucketsPipeline);
+            computePass.setBindGroup(0, this.finalizeBucketsBindGroup);
+            computePass.dispatchWorkgroups(1);
             if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare');
             computePass.setPipeline(this.renderMode === 'fluid' ? this.prepareFluidPipeline : this.prepareParticlesPipeline);
             computePass.setBindGroup(0, this.prepareBindGroups[posIdx][this.visIdx ^ 1]);
@@ -1224,7 +1444,7 @@ export class FluidRenderer {
 
         if (numParticles > 0) {
             pass.setPipeline(this.spherePipeline);
-            pass.setBindGroup(0, this.sphereBindGroups[this.lastCullPosIdx]);
+            pass.setBindGroup(0, this.sphereBindGroup);
             pass.setVertexBuffer(0, this.posBufs[this.lastCullPosIdx ^ 1]);
             pass.setVertexBuffer(1, this.rectBuffer);
             for (let b = 0; b < this.depthBuckets; b++) {

@@ -354,25 +354,46 @@ fn gatherGlobal(pos: vec3f) -> G2POut {
 }
 
 struct G2PEnv {
-    real_box_size: vec3f,
     sim_dt: f32,
     sdf_damp: f32,
     deck_n: vec3f,
     duck_damp: f32,
     wall_k: f32,
+    spill_back: f32,
     nd: u32,
 }
 
 fn outerBoxFlag(lo: vec3f, hi: vec3f, box_size: vec3f, max_move: f32, sim_dt: f32, flg: u32) -> u32 {
-    if ((flg & 0x5FFu) != 0u) { return 0x800u; }
-    let m = max_move + 0.65 + 4.2 * sim_dt * 3.0 + 0.05;
+    if (blocks.selected_idx >= 0 && (flg & 0x5FFu) != 0u) { return 0x800u; }
+    let sdf_push = select(0.0, select(select(4.3, 6.0, (flg & 0xFFu) != 0u), 14.5, (flg & 0x400u) != 0u), (flg & 0x25FFu) != 0u);
+    let m = max_move + sdf_push + 4.2 * sim_dt * 3.0 + 0.05;
     let inside = all(lo >= vec3f(3.0 + m)) && all(hi <= box_size - vec3f(4.0 + m));
     return select(0x800u, 0u, inside);
 }
 
+fn finalizeWgFlags(lo: vec3f, hi: vec3f, box_size: vec3f, max_move: f32, sim_dt: f32) -> u32 {
+    var flg = computeWgSdfFlagsAabb(lo, hi, max_move, 0.65);
+    if ((flg & 0x5FFu) == 0x100u && blocks.selected_idx < 0) {
+        if (lo.x - max_move >= 20.25 && hi.x + max_move <= 207.75) {
+            let c = 0.5 * (lo + hi);
+            let h = 0.5 * (hi - lo);
+            let qc = toFlumeLocal(c);
+            let ac = abs(blocks.flume_cos);
+            let as_ = abs(blocks.flume_sin);
+            let m_q = max_move + 0.05;
+            let qmin_y = qc.y - (h.y * ac + h.z * as_);
+            let qh_z = h.y * as_ + h.z * ac;
+            if (qmin_y - m_q > -3.15 && (qc.z - qh_z) - m_q > -134.75 && (qc.z + qh_z) + m_q < 134.75) {
+                flg = 0x2000u;
+            }
+        }
+    }
+    return flg | outerBoxFlag(lo, hi, box_size, max_move, sim_dt, flg);
+}
+
 fn duckHull(dk: Duck) -> Hull {
     let s = dk.scale;
-    let br = s * 1.20 + 0.65;
+    let br = s * 1.135 + 0.55;
     let inv_r = DUCK_INV_ELLIPSOID * (1.0 / s);
     return Hull(vec4f(dk.pos, br * br), vec4f(dk.vel, dk.ang_vel),
                 vec4f(cos(dk.yaw), sin(dk.yaw), s, inv_r.x), inv_r.yz);
@@ -383,17 +404,30 @@ fn candidateCount() -> u32 {
     return select(n, dparams.duck_count - 1u, n > 16u);
 }
 
-/*G2P_SUB1*/
-fn computeSub1AabbFlags(bb: vec2<u32>, ox: i32, oy: i32, oz: i32, max_move: f32, box_size: vec3f, sim_dt: f32) -> u32 {
-    let bb_lo = vec3i(i32((bb.x >> 20u) & 1023u), i32((bb.x >> 10u) & 1023u), i32(bb.x & 1023u));
-    let bb_hi = vec3i(i32((bb.y >> 20u) & 1023u), i32((bb.y >> 10u) & 1023u), i32(bb.y & 1023u));
-    let bb_valid = all(bb_lo <= bb_hi);
-    let aabb_lo = select(vec3f(f32(ox - 1), f32(oy - 1), f32(oz - 1)), vec3f(bb_lo), bb_valid);
-    let aabb_hi = select(vec3f(f32(ox + 7), f32(oy + 7), f32(oz + 7)), vec3f(bb_hi + vec3i(1)), bb_valid);
-    let flg = computeWgSdfFlagsAabb(aabb_lo, aabb_hi, max_move, 0.65);
-    return flg | outerBoxFlag(aabb_lo, aabb_hi, box_size, max_move, sim_dt, flg);
+fn cullDucksAabb(lid: u32, aabb_lo: vec3f, aabb_hi: vec3f, sim_dt: f32) {
+    let dcount = dparams.duck_count;
+    if (dcount > 1u) {
+        let mv_pad = 4.2 * sim_dt + 1.80;
+        for (var j = 1u + lid; j < dcount; j += 128u) {
+            let dk = ducks[j];
+            let s = dk.scale;
+            if (s > 0.0) {
+                let cy_e = dk.pos.y - 0.02 * s;
+                let dy = cy_e - clamp(cy_e, aabb_lo.y, aabb_hi.y);
+                if (abs(dy) < 0.58 * s + 0.451 + mv_pad) {
+                    let diff = dk.pos - clamp(dk.pos, aabb_lo, aabb_hi);
+                    let rad = s * 1.135 + 0.55 + mv_pad;
+                    if (dot(diff, diff) < rad * rad) {
+                        let slot = atomicAdd(&wg_duck_cnt, 1u);
+                        if (slot < 16u) {
+                            wg_dc[slot] = duckHull(dk);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
-/*END_G2P_SUB1*/
 
 fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G2PEnv, speed_w: bool, is_sub0: bool, q_seed: u32) -> vec3u {
     var velocity = r.v;
@@ -417,79 +451,132 @@ fn g2pFinish(p: u32, raw: PosRaw, orig_pos: vec3f, r: G2POut, flags: u32, env: G
 
     var position = orig_pos + velocity * env.sim_dt;
 
-    if (env.nd > 0u) {
-        for (var di = 0u; di < env.nd; di++) {
-            var hull: Hull;
-            var rel: vec3f;
-            if (env.nd > 16u) {
-                let dk = ducks[di + 1u];
-                if (dk.scale <= 0.0) { continue; }
-                rel = position - dk.pos;
-                let br = dk.scale * 1.20 + 0.65;
-                if (dot(rel, rel) > br * br) { continue; }
-                hull = duckHull(dk);
-            } else {
-                hull = wg_dc[di];
-                rel = position - hull.pos.xyz;
-                if (dot(rel, rel) > hull.pos.w) { continue; }
+    if ((flags | env.nd) != 0u) {
+        if (flags == 0x2000u && env.nd == 0u) {
+            let qy = (position.y - 112.0) * env.deck_n.y + (position.z - 169.0) * env.deck_n.z;
+            if (qy < 1.05) {
+                position += env.deck_n * (1.05 - qy);
+                let vn = dot(velocity, env.deck_n);
+                if (vn < 0.0) { velocity = (velocity - vn * env.deck_n) * env.sdf_damp; }
             }
-            let d2 = hull.rot;
-            let d3 = hull.inv;
-            let cy_d = d2.x; let sy_d = d2.y; let s = d2.z;
-            let q = vec3f(rel.x * cy_d - rel.z * sy_d, rel.y + 0.02 * s, rel.x * sy_d + rel.z * cy_d + 0.05 * s);
-            let inv_r = vec3f(d2.w, d3.x, d3.y);
-            let p1 = q * inv_r;
-            let k0 = length(p1);
-            let g = p1 * inv_r;
-            let k1 = length(g);
-            let sd = k0 * (k0 - 1.0) / max(k1, 1e-4);
-            if (sd < 0.45) {
-                let n_loc = select(vec3f(0.0, 1.0, 0.0), g * (1.0 / k1), k1 > 1e-5);
-                let n = vec3f(n_loc.x * cy_d + n_loc.z * sy_d, n_loc.y, -n_loc.x * sy_d + n_loc.z * cy_d);
-                position += n * min(0.45 - sd, 0.90);
-                let d1 = hull.vel;
-                let v_hull = clamp(d1.xyz + vec3f(d1.w * rel.z, 0.0, -d1.w * rel.x), vec3f(-3.6), vec3f(3.6));
-                let v_rel = velocity - v_hull;
-                let vn = dot(v_rel, n);
-                if (vn < 0.0) { velocity = (v_rel - 1.15 * vn * n) * env.duck_damp + v_hull; }
+        } else {
+            if (env.nd > 0u) {
+                var hit_duck = false;
+                for (var di = 0u; di < env.nd; di++) {
+                    var rel: vec3f;
+                    var s: f32;
+                    var cy_d: f32;
+                    var sy_d: f32;
+                    var inv_r: vec3f;
+                    if (env.nd > 16u) {
+                        let dk = ducks[di + 1u];
+                        s = dk.scale;
+                        if (s <= 0.0) { continue; }
+                        rel = position - dk.pos;
+                        let br = s * 1.135 + 0.55;
+                        if (dot(rel, rel) > br * br) { continue; }
+                        if (abs(rel.y + 0.02 * s) >= 0.58 * s + 0.451) { continue; }
+                        inv_r = DUCK_INV_ELLIPSOID * (1.0 / s);
+                        cy_d = cos(dk.yaw);
+                        sy_d = sin(dk.yaw);
+                    } else {
+                        let hp = wg_dc[di].pos;
+                        rel = position - hp.xyz;
+                        if (dot(rel, rel) > hp.w) { continue; }
+                        let d2 = wg_dc[di].rot;
+                        s = d2.z;
+                        if (abs(rel.y + 0.02 * s) >= 0.58 * s + 0.451) { continue; }
+                        let d3 = wg_dc[di].inv;
+                        cy_d = d2.x;
+                        sy_d = d2.y;
+                        inv_r = vec3f(d2.w, d3.x, d3.y);
+                    }
+                    let q = vec3f(rel.x * cy_d - rel.z * sy_d, rel.y + 0.02 * s, rel.x * sy_d + rel.z * cy_d + 0.05 * s);
+                    let p1 = q * inv_r;
+                    let k0_lim = 1.0 + 0.451 * inv_r.y;
+                    let p1_sq = dot(p1, p1);
+                    if (p1_sq >= k0_lim * k0_lim) { continue; }
+                    let k0 = sqrt(p1_sq);
+                    let g = p1 * inv_r;
+                    let k1 = length(g);
+                    let sd = k0 * (k0 - 1.0) / max(k1, 1e-4);
+                    if (sd < 0.45) {
+                        hit_duck = true;
+                        let n_loc = select(vec3f(0.0, 1.0, 0.0), g * (1.0 / k1), k1 > 1e-5);
+                        let n = vec3f(n_loc.x * cy_d + n_loc.z * sy_d, n_loc.y, -n_loc.x * sy_d + n_loc.z * cy_d);
+                        position += n * min(0.45 - sd, 0.90);
+                        var d1: vec4f;
+                        if (env.nd > 16u) {
+                            let dk = ducks[di + 1u];
+                            d1 = vec4f(dk.vel, dk.ang_vel);
+                        } else {
+                            d1 = wg_dc[di].vel;
+                        }
+                        let v_hull = clamp(d1.xyz + vec3f(d1.w * rel.z, 0.0, -d1.w * rel.x), vec3f(-3.6), vec3f(3.6));
+                        let v_rel = velocity - v_hull;
+                        let vn = dot(v_rel, n);
+                        if (vn < 0.0) { velocity = (v_rel - 1.15 * vn * n) * env.duck_damp + v_hull; }
+                    }
+                }
+                if (hit_duck) {
+                    let spd2_post = dot(velocity, velocity);
+                    if (spd2_post > 17.64) { velocity *= 4.2 * inverseSqrt(spd2_post); }
+                }
             }
-        }
-        let spd2_post = dot(velocity, velocity);
-        if (spd2_post > 17.64) { velocity *= 4.2 * inverseSqrt(spd2_post); }
-    }
 
-    if ((flags & 0x7FFu) != 0u) {
-        var ql = toFlumeLocal(position);
-        if ((flags & 0x5FFu) != 0u) {
-            let hit = evalSceneSdfHit(position, ql, flags, 0.65);
-            if (hit.x < 0.65) {
-                let n = hit.yzw;
-                position += n * (0.65 - hit.x);
-                let v_obs = sceneObstacleVelocity(position);
-                let v_rel = velocity - v_obs;
-                let vn = dot(v_rel, n);
-                if (vn < 0.0) { velocity = (v_rel - vn * n) * env.sdf_damp + v_obs; }
-                ql = toFlumeLocal(position);
+            if ((flags & 0x2000u) != 0u) {
+                let qy = (position.y - 112.0) * env.deck_n.y + (position.z - 169.0) * env.deck_n.z;
+                if (qy < 1.05) {
+                    position += env.deck_n * (1.05 - qy);
+                    let vn = dot(velocity, env.deck_n);
+                    if (vn < 0.0) { velocity = (velocity - vn * env.deck_n) * env.sdf_damp; }
+                }
+            } else if ((flags & 0x7FFu) != 0u) {
+                var ql = vec3f(0.0);
+                if ((flags & 0x3FFu) != 0u) {
+                    ql = toFlumeLocal(position);
+                }
+                var did_sdf_hit = false;
+                if ((flags & 0x5FFu) != 0u) {
+                    let hit = evalSceneSdfHit(position, ql, flags, 0.65);
+                    if (hit.x < 0.65) {
+                        did_sdf_hit = true;
+                        let n = hit.yzw;
+                        position += n * (0.65 - hit.x);
+                        if (blocks.selected_idx >= 0) {
+                            let v_obs = sceneObstacleVelocity(position);
+                            let v_rel = velocity - v_obs;
+                            let vn = dot(v_rel, n);
+                            if (vn < 0.0) { velocity = (v_rel - vn * n) * env.sdf_damp + v_obs; }
+                        } else {
+                            let vn = dot(velocity, n);
+                            if (vn < 0.0) { velocity = (velocity - vn * n) * env.sdf_damp; }
+                        }
+                        ql = toFlumeLocal(position);
+                    }
+                }
+                if ((flags & 0x200u) != 0u || did_sdf_hit) {
+                    if (position.x < 18.8) { position.x = 18.8; velocity.x = abs(velocity.x) * 0.35; }
+                    else if (position.x > 209.2) { position.x = 209.2; velocity.x = -abs(velocity.x) * 0.35; }
+                    if (position.z < env.spill_back) {
+                        position.z = env.spill_back;
+                        if (velocity.z < 0.0) { velocity.z = -velocity.z * 0.35; }
+                    }
+                    if (ql.z < 135.5 && ql.z > -135.5 && ql.y < 0.55) {
+                        position += env.deck_n * (0.55 - ql.y);
+                        let vn = dot(velocity, env.deck_n);
+                        if (vn < 0.0) { velocity -= env.deck_n * (1.15 * vn); }
+                    }
+                }
+            }
+
+            if ((flags & 0x800u) != 0u) {
+                let real_box_size = sim_state.real_box_size;
+                position = clamp(position, vec3f(2.0), real_box_size - 2.5);
+                let x_n = position + velocity * (env.sim_dt * 3.0);
+                velocity += env.wall_k * (clamp(x_n, vec3f(3.0), real_box_size - 4.0) - x_n);
             }
         }
-        if (position.x < 18.8) { position.x = 18.8; velocity.x = abs(velocity.x) * 0.35; }
-        else if (position.x > 209.2) { position.x = 209.2; velocity.x = -abs(velocity.x) * 0.35; }
-        let spill_back = wfSpillBackZ() + 0.65;
-        if (position.z < spill_back) {
-            position.z = spill_back;
-            if (velocity.z < 0.0) { velocity.z = -velocity.z * 0.35; }
-        }
-        if (ql.z < 135.5 && ql.z > -135.5 && ql.y < 0.55) {
-            position += env.deck_n * (0.55 - ql.y);
-            let vn = dot(velocity, env.deck_n);
-            if (vn < 0.0) { velocity -= env.deck_n * (1.15 * vn); }
-        }
-    }
-
-    if ((flags & 0x800u) != 0u) {
-        position = clamp(position, vec3f(2.0), env.real_box_size - 2.5);
-        let x_n = position + velocity * (env.sim_dt * 3.0);
-        velocity += env.wall_k * (clamp(x_n, vec3f(3.0), env.real_box_size - 4.0) - x_n);
     }
 
     vel_cmat_buf[p] = packVelWithC(velocity, r.cp);
@@ -513,7 +600,6 @@ fn g2p_sub0(
     let oy = i32((orig >> 10u) & 1023u);
     let oz = i32(orig & 1023u);
 
-    let wg_center = vec3f(f32(ox) + 3.0, f32(oy) + 3.0, f32(oz) + 3.0);
     if (lid == 0u) {
         atomicStore(&wg_min_x, 1023u);
         atomicStore(&wg_min_y, 1023u);
@@ -569,43 +655,27 @@ fn g2p_sub0(
         }
     }
 
-    let dcount = dparams.duck_count;
-    if (dcount > 1u) {
-        for (var j = 1u + lid; j < dcount; j += 128u) {
-            let dk = ducks[j];
-            if (dk.scale > 0.0) {
-                let diff = dk.pos - wg_center;
-                let rad = 9.6 + dk.scale * 1.28;
-                if (dot(diff, diff) < rad * rad) {
-                    let slot = atomicAdd(&wg_duck_cnt, 1u);
-                    if (slot < 16u) {
-                        wg_dc[slot] = duckHull(dk);
-                    }
-                }
-            }
-        }
-    }
     let sim_dt = sim_state.sim_dt;
-    let real_box_size = sim_state.real_box_size;
     let aabb_lo = vec3f(f32(ox), f32(oy), f32(oz));
+    let aabb_hi = aabb_lo + vec3f(6.0);
+    cullDucksAabb(lid, aabb_lo, aabb_hi, sim_dt);
     workgroupBarrier();
     if (lid == 0u) {
         let nd0 = candidateCount();
         let max_move = 4.2 * sim_dt + 0.90 * f32(nd0);
-        let sfl = computeWgSdfFlagsAabb(aabb_lo, aabb_lo + vec3f(6.0), max_move, 0.65);
-        let flg = sfl | outerBoxFlag(aabb_lo, aabb_lo + vec3f(6.0), real_box_size, max_move, sim_dt, sfl);
-        wg_sdf_flags = (nd0 << 13u) | flg;
+        let flg = finalizeWgFlags(aabb_lo, aabb_hi, sim_state.real_box_size, max_move, sim_dt);
+        wg_sdf_flags = (nd0 << 16u) | flg;
     }
     let sdf_meta = workgroupUniformLoad(&wg_sdf_flags);
-    let nd = sdf_meta >> 13u;
-    let wg_flags = sdf_meta & 0x1FFFu;
+    let nd = sdf_meta >> 16u;
+    let wg_flags = sdf_meta & 0xFFFFu;
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
 
     let ts = blocks.time_scale;
     let sdf_damp = 1.0 - 0.02 * ts;
     let duck_damp = 1.0 - 0.03 * ts;
     let wall_k = 0.3 * ts;
-    let env = G2PEnv(real_box_size, sim_dt, sdf_damp, deck_n, duck_damp, wall_k, nd);
+    let env = G2PEnv(sim_dt, sdf_damp, deck_n, duck_damp, wall_k, wfSpillBackZ() + 0.65, nd);
 
     let o = vec3i(ox, oy, oz);
     var lmin = vec3u(1023u);
@@ -666,7 +736,6 @@ fn prepareSub1(lid: u32, e: u32, orig: u32) -> Sub1Tile {
     let oy = i32((orig >> 10u) & 1023u);
     let oz = i32(orig & 1023u);
 
-    let wg_center = vec3f(f32(ox) + 3.0, f32(oy) + 3.0, f32(oz) + 3.0);
     if (lid == 0u) {
         atomicStore(&wg_min_x, 1023u);
         atomicStore(&wg_min_y, 1023u);
@@ -744,40 +813,30 @@ fn prepareSub1(lid: u32, e: u32, orig: u32) -> Sub1Tile {
         }
     }
 
-    let dcount = dparams.duck_count;
-    if (dcount > 1u) {
-        for (var j = 1u + lid; j < dcount; j += 128u) {
-            let dk = ducks[j];
-            if (dk.scale > 0.0) {
-                let diff = dk.pos - wg_center;
-                let rad = 10.6 + dk.scale * 1.28;
-                if (dot(diff, diff) < rad * rad) {
-                    let slot = atomicAdd(&wg_duck_cnt, 1u);
-                    if (slot < 16u) {
-                        wg_dc[slot] = duckHull(dk);
-                    }
-                }
-            }
-        }
-    }
     let sim_dt = sim_state.sim_dt;
-    let real_box_size = sim_state.real_box_size;
+    let bb_lo = vec3i(i32((bb.x >> 20u) & 1023u), i32((bb.x >> 10u) & 1023u), i32(bb.x & 1023u));
+    let bb_hi = vec3i(i32((bb.y >> 20u) & 1023u), i32((bb.y >> 10u) & 1023u), i32(bb.y & 1023u));
+    let bb_valid = all(bb_lo <= bb_hi);
+    let aabb_lo = select(vec3f(f32(ox - 1), f32(oy - 1), f32(oz - 1)), vec3f(bb_lo), bb_valid);
+    let aabb_hi = select(vec3f(f32(ox + 7), f32(oy + 7), f32(oz + 7)), vec3f(bb_hi + vec3i(1)), bb_valid);
+    cullDucksAabb(lid, aabb_lo, aabb_hi, sim_dt);
     workgroupBarrier();
     if (lid == 0u) {
         let nd0 = candidateCount();
-        let flg = computeSub1AabbFlags(bb, ox, oy, oz, 4.2 * sim_dt + 0.90 * f32(nd0), real_box_size, sim_dt);
-        wg_sdf_flags = (nd0 << 13u) | flg;
+        let max_move = 4.2 * sim_dt + 0.90 * f32(nd0);
+        let flg = finalizeWgFlags(aabb_lo, aabb_hi, sim_state.real_box_size, max_move, sim_dt);
+        wg_sdf_flags = (nd0 << 16u) | flg;
     }
     let sdf_meta = workgroupUniformLoad(&wg_sdf_flags);
-    let nd = sdf_meta >> 13u;
-    let wg_flags = sdf_meta & 0x1FFFu;
+    let nd = sdf_meta >> 16u;
+    let wg_flags = sdf_meta & 0xFFFFu;
     let deck_n = vec3f(0.0, blocks.flume_cos, blocks.flume_sin);
 
     let ts = blocks.time_scale;
     let sdf_damp = 1.0 - 0.02 * ts;
     let duck_damp = 1.0 - 0.03 * ts;
     let wall_k = 0.3 * ts;
-    let env = G2PEnv(real_box_size, sim_dt, sdf_damp, deck_n, duck_damp, wall_k, nd);
+    let env = G2PEnv(sim_dt, sdf_damp, deck_n, duck_damp, wall_k, wfSpillBackZ() + 0.65, nd);
     return Sub1Tile(vec3i(ox, oy, oz), wg_flags, env);
 }
 
@@ -882,33 +941,37 @@ fn g2p_sub1_hist(
     let end = ab.z;
     let tile = prepareSub1(lid, e, ab.w);
     let b0_u = (vec3u(tile.origin + 3) * 10923u) >> vec3u(16u);
-    let b0 = vec3i(b0_u);
     let b0_lo = b0_u * 6u;
-    let b0_hi = b0_lo + vec3u(6u);
     var lmin = vec3u(1023u);
     var lmax = vec3u(0u);
     var c_stay = 0u;
     var c_last_slot = 0xFFFFFFFFu;
     var c_last_cnt = 0u;
+    var c_s2 = 0xFFFFFFFFu;
+    var c_n2 = 0u;
 
     let q_seed = substepSeed(1u);
     if (start + lid < end) {
         for (var p = start + lid; p < end; p += 128u) {
             let c = advanceSub1(p, tile, true, q_seed);
             lmin = min(lmin, c); lmax = max(lmax, c);
-            if (all(c >= b0_lo) && all(c < b0_hi)) {
+            if (all(c - b0_lo < vec3u(6u))) {
                 c_stay += 1u;
             } else {
                 let bc = (c * 10923u) >> vec3u(16u);
-                let hd = vec3i(bc) - b0 + vec3i(1);
-                if (all(hd >= vec3i(0)) && all(hd <= vec3i(2))) {
-                    let hs = u32(hd.x * 9 + hd.y * 3 + hd.z);
+                let hd = bc + 1u - b0_u;
+                if (all(hd < vec3u(3u))) {
+                    let hs = hd.x * 9u + hd.y * 3u + hd.z;
                     if (hs == c_last_slot) {
                         c_last_cnt += 1u;
+                    } else if (hs == c_s2) {
+                        c_n2 += 1u;
                     } else {
-                        if (c_last_cnt > 0u) {
-                            atomicAdd(&wg_local_hist[c_last_slot], c_last_cnt);
+                        if (c_n2 > 0u) {
+                            atomicAdd(&wg_local_hist[c_s2], c_n2);
                         }
+                        c_s2 = c_last_slot;
+                        c_n2 = c_last_cnt;
                         c_last_slot = hs;
                         c_last_cnt = 1u;
                     }
@@ -917,9 +980,20 @@ fn g2p_sub1_hist(
                 }
             }
         }
-        if (c_last_cnt > 0u) {
-            atomicAdd(&wg_local_hist[c_last_slot], c_last_cnt);
-        }
+    }
+
+    let s0 = subgroupMin(c_last_slot);
+    let m1 = c_last_slot == s0;
+    let m2 = c_s2 == s0;
+    let n0 = subgroupAdd(select(0u, c_last_cnt, m1) + select(0u, c_n2, m2));
+    if (subgroupElect() && s0 < 27u) {
+        atomicAdd(&wg_local_hist[s0], n0);
+    }
+    if (!m1 && c_last_cnt > 0u) {
+        atomicAdd(&wg_local_hist[c_last_slot], c_last_cnt);
+    }
+    if (!m2 && c_n2 > 0u) {
+        atomicAdd(&wg_local_hist[c_s2], c_n2);
     }
 
     /*G2P_HIST_STAY*/
@@ -942,12 +1016,12 @@ fn g2p_sub1_hist(
     if (lid < 27u) {
         let c_hist = atomicLoad(&wg_local_hist[lid]);
         if (c_hist > 0u) {
-            let dx = i32(lid / 9u) - 1;
-            let rem = i32(lid) - (dx + 1) * 9;
-            let dy = rem / 3 - 1;
-            let dz = rem - (dy + 1) * 3 - 1;
-            let nb = b0 + vec3i(dx, dy, dz);
-            atomicAdd(&b6_counts[b6Id(u32(nb.x), u32(nb.y), u32(nb.z))], c_hist);
+            let dx = lid / 9u;
+            let rem = lid - dx * 9u;
+            let dy = rem / 3u;
+            let dz = rem - dy * 3u;
+            let nb = b0_u + vec3u(dx, dy, dz) - vec3u(1u);
+            atomicAdd(&b6_counts[b6Id(nb.x, nb.y, nb.z)], c_hist);
         }
     }
 

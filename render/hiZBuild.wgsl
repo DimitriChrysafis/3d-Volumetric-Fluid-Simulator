@@ -19,36 +19,58 @@ override inv_rest_mass_fp: f32 = 0.25;
 @group(0) @binding(2) var<storage, read_write> static_cover: array<u32>;
 @group(0) @binding(7) var<uniform> hiz_params: HiZParams;
 
+var<workgroup> wg_has_static: atomic<u32>;
+
 @compute @workgroup_size(16, 16)
-fn bake_static_cover(@builtin(global_invocation_id) id: vec3<u32>) {
+fn bake_static_cover(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if (lid == 0u) {
+        atomicStore(&wg_has_static, 0u);
+    }
+    workgroupBarrier();
+
     let bx = id.x;
     let by = id.y;
     let f2w = hiz_params.fmin2_w;
     let f2h = hiz_params.pad_h >> 1u;
-    if (bx >= f2w || by >= f2h) { return; }
-
-    let x0 = bx << 1u;
-    let y0 = by << 1u;
-    let w = hiz_params.w;
-    let h = hiz_params.h;
-    var key = 0u;
-    if (x0 + 1u < w && y0 + 1u < h) {
-        let ix0 = i32(x0);
-        let ix1 = ix0 + 1;
-        let ty0 = i32(h - 1u - y0);
-        let ty1 = ty0 - 1;
-        let hw00 = textureLoad(cached_depth_tex, vec2i(ix0, ty0), 0);
-        let hw10 = textureLoad(cached_depth_tex, vec2i(ix1, ty0), 0);
-        let hw01 = textureLoad(cached_depth_tex, vec2i(ix0, ty1), 0);
-        let hw11 = textureLoad(cached_depth_tex, vec2i(ix1, ty1), 0);
-        let hw_min = min(min(hw00, hw10), min(hw01, hw11));
-        if (hw_min > 1e-6) {
-            let d_max = uniforms.projection_matrix[3][2] / (hw_min + uniforms.projection_matrix[2][2]);
-            let d_safe = max(0.01, d_max * 1.0001 + 0.08);
-            key = (0x7f800000u - bitcast<u32>(d_safe)) >> 7u;
+    if (bx < f2w && by < f2h) {
+        let x0 = bx << 1u;
+        let y0 = by << 1u;
+        let w = hiz_params.w;
+        let h = hiz_params.h;
+        var key = 0u;
+        if (x0 + 1u < w && y0 + 1u < h) {
+            let ix0 = i32(x0);
+            let ix1 = ix0 + 1;
+            let ty0 = i32(h - 1u - y0);
+            let ty1 = ty0 - 1;
+            let hw00 = textureLoad(cached_depth_tex, vec2i(ix0, ty0), 0);
+            let hw10 = textureLoad(cached_depth_tex, vec2i(ix1, ty0), 0);
+            let hw01 = textureLoad(cached_depth_tex, vec2i(ix0, ty1), 0);
+            let hw11 = textureLoad(cached_depth_tex, vec2i(ix1, ty1), 0);
+            let hw_min = min(min(hw00, hw10), min(hw01, hw11));
+            if (hw_min > 1e-6) {
+                let d_max = uniforms.projection_matrix[3][2] / (hw_min + uniforms.projection_matrix[2][2]);
+                let d_safe = max(0.01, d_max * 1.0001 + 0.08);
+                key = (0x7f800000u - bitcast<u32>(d_safe)) >> 7u;
+            }
+        }
+        static_cover[by * f2w + bx] = key;
+        if (key != 0u) {
+            atomicStore(&wg_has_static, 1u);
         }
     }
-    static_cover[by * f2w + bx] = key;
+    workgroupBarrier();
+    if (lid == 0u) {
+        let sq_w = hiz_params.mega_w << 1u;
+        let sq_h = hiz_params.mega_h << 1u;
+        if (wg_id.x < sq_w && wg_id.y < sq_h) {
+            static_cover[f2w * f2h + wg_id.y * sq_w + wg_id.x] = atomicLoad(&wg_has_static);
+        }
+    }
 }
 
 // --- 2. 1-Thread Camera Water Submergence Probe from Live MLS-MPM brick_mass ---
@@ -103,7 +125,7 @@ fn probe_cam_water() {
 }
 
 // --- 3. Single-Pass Push-Down + Pull-Up Hi-Z Pyramid in ONE buffer (coarse -> super -> mega) + fmin2 merge ---
-@group(0) @binding(2) var<storage, read> static_fmin2: array<u32>;
+@group(0) @binding(2) var<storage, read> static_fmin2: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> hiz: array<u32>;
 
 /*HIZ_WG_DECLS*/
@@ -113,6 +135,17 @@ var<workgroup> wg_s4: array<u32, 64>;
 var<workgroup> wg_s: array<u32, 16>;
 var<workgroup> wg_s_out: array<u32, 16>;
 var<workgroup> wg_mega: u32;
+var<workgroup> wg_flags: u32;
+
+fn reduce2x2(r_a: u32, r_b: u32, floor_key: u32) -> u32 {
+    let v0 = hiz[r_a];
+    if (v0 <= floor_key) { return floor_key; }
+    let v1 = min(v0, hiz[r_a + 1u]);
+    if (v1 <= floor_key) { return floor_key; }
+    let v2 = min(v1, hiz[r_b]);
+    if (v2 <= floor_key) { return floor_key; }
+    return max(min(v2, hiz[r_b + 1u]), floor_key);
+}
 
 @compute @workgroup_size(256)
 fn build_coarse(
@@ -125,11 +158,27 @@ fn build_coarse(
     let mw = hiz_params.mega_w;
     let f2w = hiz_params.fmin2_w;
     let gb = hiz_params.gen_base;
+    let f2h = hiz_params.pad_h >> 1u;
 
     let midx = wg_id.y * mw + wg_id.x;
     if (lid == 0u) {
-        wg_mega = max(hiz[hiz_params.off_mega + midx], gb);
+        let off_touched = hiz_params.off_fmin2 + f2w * f2h;
+        let touched = hiz[off_touched + midx] == gb;
+        let sq_base = cw * f2h + (wg_id.y << 1u) * mw + wg_id.x;
+        let q0 = static_fmin2[sq_base];
+        let q1 = static_fmin2[sq_base + mw];
+        let st_mask = select(0u, 1u, q0.x != 0u)
+            | select(0u, 2u, q0.y != 0u)
+            | select(0u, 4u, q1.x != 0u)
+            | select(0u, 8u, q1.y != 0u);
+        wg_flags = st_mask | select(0u, 16u, touched);
+        wg_mega = gb;
+        if (touched) {
+            wg_mega = max(hiz[hiz_params.off_mega + midx], gb);
+        }
     }
+    let flags = workgroupUniformLoad(&wg_flags);
+    if (flags == 0u) { return; }
 
     let si = lid >> 4u;
     let ci = lid & 15u;
@@ -138,37 +187,75 @@ fn build_coarse(
     let cx = (wg_id.x << 4u) + lx;
     let cy = (wg_id.y << 4u) + ly;
     let sidx = (cy >> 2u) * sw + (cx >> 2u);
-    if (ci == 0u) {
-        wg_s[si] = max(hiz[hiz_params.off_super + sidx], gb);
-    }
-    workgroupBarrier();
-
-    let mega_in = wg_mega;
-    let super_in = wg_s[si];
-    let top_push = max(super_in, mega_in);
-
-    let r0 = (cy << 2u) * pw + (cx << 2u);
-    let r1 = r0 + pw;
-    let r2 = r1 + pw;
-    let r3 = r2 + pw;
     let s2_0 = (cy << 1u) * f2w + (cx << 1u);
-    let s2_1 = s2_0 + f2w;
-    let f00 = max(min(min(hiz[r0], hiz[r0 + 1u]), min(hiz[r1], hiz[r1 + 1u])), gb | static_fmin2[s2_0]);
-    let f10 = max(min(min(hiz[r0 + 2u], hiz[r0 + 3u]), min(hiz[r1 + 2u], hiz[r1 + 3u])), gb | static_fmin2[s2_0 + 1u]);
-    let f01 = max(min(min(hiz[r2], hiz[r2 + 1u]), min(hiz[r3], hiz[r3 + 1u])), gb | static_fmin2[s2_1]);
-    let f11 = max(min(min(hiz[r2 + 2u], hiz[r2 + 3u]), min(hiz[r3 + 2u], hiz[r3 + 3u])), gb | static_fmin2[s2_1 + 1u]);
-    let m_fine = min(min(f00, f10), min(f01, f11));
-
+    let sv0 = (cy << 1u) * cw + cx;
     let c_off = hiz_params.off_coarse + cy * cw + cx;
-    let c_push = max(max(hiz[c_off], gb), top_push);
-    let m = max(m_fine, c_push);
-    hiz[c_off] = m;
-
     let b2 = hiz_params.off_fmin2 + s2_0;
-    hiz[b2] = max(f00, c_push);
-    hiz[b2 + 1u] = max(f10, c_push);
-    hiz[b2 + f2w] = max(f01, c_push);
-    hiz[b2 + f2w + 1u] = max(f11, c_push);
+    let qbit = 1u << (((si >> 1u) & 1u) | ((si >> 2u) & 2u));
+    let has_q_static = (flags & qbit) != 0u;
+
+    var mega_in = gb;
+    var super_in = gb;
+    var top_push = gb;
+    var m = gb;
+
+    if ((flags & 16u) == 0u) {
+        if (has_q_static) {
+            let st0 = static_fmin2[sv0];
+            let st1 = static_fmin2[sv0 + cw];
+            let g00 = gb | st0.x;
+            let g10 = gb | st0.y;
+            let g01 = gb | st1.x;
+            let g11 = gb | st1.y;
+            if (g00 > gb) { hiz[b2] = g00; }
+            if (g10 > gb) { hiz[b2 + 1u] = g10; }
+            if (g01 > gb) { hiz[b2 + f2w] = g01; }
+            if (g11 > gb) { hiz[b2 + f2w + 1u] = g11; }
+            m = min(min(g00, g10), min(g01, g11));
+            if (m > gb) { hiz[c_off] = m; }
+        }
+    } else {
+        if (ci == 0u) {
+            wg_s[si] = max(hiz[hiz_params.off_super + sidx], gb);
+        }
+        workgroupBarrier();
+
+        mega_in = wg_mega;
+        super_in = wg_s[si];
+        top_push = max(super_in, mega_in);
+        let c_base = max(hiz[c_off], gb);
+        let c_push = max(c_base, top_push);
+
+        var f00_fl = c_push;
+        var f10_fl = c_push;
+        var f01_fl = c_push;
+        var f11_fl = c_push;
+        if (has_q_static) {
+            let st0 = static_fmin2[sv0];
+            let st1 = static_fmin2[sv0 + cw];
+            f00_fl = max(gb | st0.x, c_push);
+            f10_fl = max(gb | st0.y, c_push);
+            f01_fl = max(gb | st1.x, c_push);
+            f11_fl = max(gb | st1.y, c_push);
+        }
+
+        let r0 = (cy << 2u) * pw + (cx << 2u);
+        let r1 = r0 + pw;
+        let r2 = r1 + pw;
+        let r3 = r2 + pw;
+        let g00 = reduce2x2(r0, r1, f00_fl);
+        let g10 = reduce2x2(r0 + 2u, r1 + 2u, f10_fl);
+        let g01 = reduce2x2(r2, r3, f01_fl);
+        let g11 = reduce2x2(r2 + 2u, r3 + 2u, f11_fl);
+
+        if (g00 > gb) { hiz[b2] = g00; }
+        if (g10 > gb) { hiz[b2 + 1u] = g10; }
+        if (g01 > gb) { hiz[b2 + f2w] = g01; }
+        if (g11 > gb) { hiz[b2 + f2w + 1u] = g11; }
+
+        m = min(min(g00, g10), min(g01, g11));
+        if (m > c_base) { hiz[c_off] = m; }
+    }
 
     /*HIZ_REDUCE_BODY*/
     wg_c[lid] = m;
@@ -183,7 +270,7 @@ fn build_coarse(
     if (ci == 0u) {
         let b = si << 2u;
         let sm = max(min(min(wg_s4[b], wg_s4[b + 1u]), min(wg_s4[b + 2u], wg_s4[b + 3u])), top_push);
-        hiz[hiz_params.off_super + sidx] = sm;
+        if (sm > super_in) { hiz[hiz_params.off_super + sidx] = sm; }
         wg_s_out[si] = sm;
     }
     workgroupBarrier();
@@ -193,7 +280,8 @@ fn build_coarse(
         let m1 = min(min(wg_s_out[4], wg_s_out[5]), min(wg_s_out[6], wg_s_out[7]));
         let m2 = min(min(wg_s_out[8], wg_s_out[9]), min(wg_s_out[10], wg_s_out[11]));
         let m3 = min(min(wg_s_out[12], wg_s_out[13]), min(wg_s_out[14], wg_s_out[15]));
-        hiz[hiz_params.off_mega + midx] = max(min(min(m0, m1), min(m2, m3)), mega_in);
+        let mm = max(min(min(m0, m1), min(m2, m3)), mega_in);
+        if (mm > mega_in) { hiz[hiz_params.off_mega + midx] = mm; }
     }
     /*END_HIZ_REDUCE_BODY*/
 }
@@ -236,30 +324,90 @@ fn finalize_cand_args() {
 }
 
 override depth_bucket_count: u32 = 16u;
-@group(0) @binding(20) var<storage, read> bs_cnts_in: array<u32>;
+@group(0) @binding(12) var<storage, read_write> survive_count_rw: array<u32>;
+@group(0) @binding(20) var<storage, read_write> bs_cnts_rw: array<u32>;
 @group(0) @binding(21) var<storage, read_write> bs_surv_out: array<vec2<u32>>;
 @group(0) @binding(22) var<storage, read_write> bs_bucket_args: array<u32>;
 @group(0) @binding(23) var<uniform> bs_cull_params: vec4<u32>;
 
+var<workgroup> wg_fb_pc: array<u32, 16>;
+var<workgroup> wg_fb_poff: array<u32, 16>;
+
+@compute @workgroup_size(16)
+fn finalize_buckets(@builtin(local_invocation_index) lid: u32) {
+    let nb = depth_bucket_count;
+    if (lid < nb) {
+        wg_fb_pc[lid] = bs_cnts_rw[nb + lid];
+        bs_cnts_rw[lid] = 0u;
+        bs_cnts_rw[nb + lid] = 0u;
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+        let n = min(survive_count_rw[0], arrayLength(&surviving_out) - 1u);
+        survive_count_rw[0] = 0u;
+        var raw_total = 0u;
+        var pad_total = 0u;
+        for (var b = 0u; b < nb; b++) {
+            let pc = wg_fb_pc[b];
+            raw_total += pc;
+            pad_total += (pc + 7u) & ~7u;
+        }
+        let use_pad = pad_total <= bs_cull_params.x;
+        let collapse = select(0u, 1u, n == 0u || nb <= 1u || raw_total > bs_cull_params.x);
+        var poff = 0u;
+        for (var b = 0u; b < nb; b++) {
+            let raw_pc = wg_fb_pc[b];
+            let pc = select(raw_pc, (raw_pc + 7u) & ~7u, use_pad);
+            wg_fb_poff[b] = select(poff, 0u, collapse != 0u);
+            poff += pc;
+        }
+        surviving_out[0] = vec2<u32>(n, collapse);
+        survive_args[0] = min(n, 32768u);
+        survive_args[1] = (n + 32767u) / 32768u;
+        survive_args[2] = 1u;
+    }
+    workgroupBarrier();
+    if (lid < nb) {
+        let base = lid * 4u;
+        bs_bucket_args[base + 0u] = 4u;
+        bs_bucket_args[base + 1u] = 0u;
+        bs_bucket_args[base + 2u] = 0u;
+        bs_bucket_args[base + 3u] = wg_fb_poff[lid];
+    }
+}
+
 var<workgroup> wg_bs_chunk_cur: array<atomic<u32>, 16>;
-var<workgroup> wg_bs_collapse: u32;
+var<workgroup> wg_bs_hdr: vec2<u32>;
 
 @compute @workgroup_size(256)
-fn bucket_sort_bins(@builtin(local_invocation_index) lid: u32) {
+fn bucket_sort_bins(
+    @builtin(local_invocation_index) lid: u32,
+    /*BS_BUILTIN*/ /*END_BS_BUILTIN*/
+) {
     let nb = depth_bucket_count;
-    let n = min(survive_count_in[0], arrayLength(&bs_surv_out) - 1u);
+    let cap = arrayLength(&bs_surv_out) - 1u;
     if (lid == 0u) {
-        var ptotal = 0u;
+        let n = min(survive_count_rw[0], cap);
+        survive_count_rw[0] = 0u;
+        var raw_total = 0u;
+        var pad_total = 0u;
         for (var b = 0u; b < nb; b++) {
-            ptotal += (bs_cnts_in[nb + b] + 7u) & ~7u;
+            let pc = bs_cnts_rw[nb + b];
+            raw_total += pc;
+            pad_total += (pc + 7u) & ~7u;
         }
-        let collapse = select(0u, 1u, n == 0u || ptotal > bs_cull_params.x);
-        wg_bs_collapse = collapse;
+        let use_pad = pad_total <= bs_cull_params.x;
+        let collapse = select(0u, 1u, n == 0u || nb <= 1u || raw_total > bs_cull_params.x);
+        let hdr_w = vec2<u32>(n, collapse);
+        wg_bs_hdr = hdr_w;
         var coff = 0u;
         var poff = 0u;
         for (var b = 0u; b < nb; b++) {
-            let cc = bs_cnts_in[b];
-            let pc = (bs_cnts_in[nb + b] + 7u) & ~7u;
+            let cc = bs_cnts_rw[b];
+            let raw_pc = bs_cnts_rw[nb + b];
+            bs_cnts_rw[b] = 0u;
+            bs_cnts_rw[nb + b] = 0u;
+            let pc = select(raw_pc, (raw_pc + 7u) & ~7u, use_pad);
             atomicStore(&wg_bs_chunk_cur[b], coff);
             coff += cc;
             bs_bucket_args[b * 4u + 0u] = 4u;
@@ -268,26 +416,32 @@ fn bucket_sort_bins(@builtin(local_invocation_index) lid: u32) {
             bs_bucket_args[b * 4u + 3u] = select(poff, 0u, collapse != 0u);
             poff += pc;
         }
-        bs_surv_out[0] = vec2<u32>(n, 0u);
+        bs_surv_out[0] = hdr_w;
+        surviving_out[0] = hdr_w;
         survive_args[0] = min(n, 32768u);
         survive_args[1] = (n + 32767u) / 32768u;
         survive_args[2] = 1u;
     }
-    workgroupBarrier();
-
+    let hdr = workgroupUniformLoad(&wg_bs_hdr);
+    let n = hdr.x;
     if (n == 0u) { return; }
-    let col = wg_bs_collapse;
-    for (var i = lid; i < n; i += 256u) {
-        let s = surviving_out[1u + i];
-        if (col != 0u) {
+    let col = hdr.y;
+    if (col != 0u) {
+        for (var i = lid; i < n; i += 256u) {
+            let s = surviving_out[1u + i];
             bs_surv_out[1u + i] = vec2<u32>(s.x, s.y & 0x07FFFFFFu);
-        } else {
+        }
+    } else {
+        /*BS_SCATTER_BODY*/
+        for (var i = lid; i < n; i += 256u) {
+            let s = surviving_out[1u + i];
             let b = s.y >> 27u;
             let dst = atomicAdd(&wg_bs_chunk_cur[b], 1u);
-            if (dst < arrayLength(&bs_surv_out) - 1u) {
+            if (dst < cap) {
                 bs_surv_out[1u + dst] = s;
             }
         }
+        /*END_BS_SCATTER_BODY*/
     }
 }
 

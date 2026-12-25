@@ -56,7 +56,6 @@ struct SortPidScratch {
 @group(0) @binding(3) var<storage, read_write> vel_cmat_out: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> group_sums: array<vec4<u32>>;
-@group(0) @binding(6) var<storage, read_write> bin_starts: array<u32>;
 @group(0) @binding(7) var<storage, read_write> active_bins: array<vec4<u32>>;
 @group(0) @binding(8) var<storage, read_write> b6_indirect: array<atomic<u32>, 8>;
 @group(0) @binding(9) var<uniform> params: SortParams;
@@ -291,9 +290,10 @@ fn histogram(
     }
 }
 
-var<workgroup> smem: array<u32, 256>;
-var<workgroup> wg_h_cnt: atomic<u32>;
-var<workgroup> wg_total_s: u32;
+var<workgroup> smem: array<u32, 272>;
+var<workgroup> smem_hl: array<u32, 272>;
+var<workgroup> blk_sum: array<u32, 16>;
+var<workgroup> blk_hl: array<u32, 16>;
 
 fn chunks(cnt: u32) -> u32 {
     if (cnt < heavy_bin_threshold) { return 0u; }
@@ -314,64 +314,49 @@ fn scan_blocks(
     if (base_idx + 2u < nb) { c2 = atomicLoad(&counts[base_idx + 2u]); }
     if (base_idx + 3u < nb) { c3 = atomicLoad(&counts[base_idx + 3u]); }
 
-    let s01 = c0 + c1;
-    let s012 = s01 + c2;
-    let sum4 = s012 + c3;
-    smem[lid] = sum4;
+    let sum4 = c0 + c1 + c2 + c3;
+    var hl4 = 0u;
     if (sum4 > 0u) {
         let h4 = chunks(c0) + chunks(c1) + chunks(c2) + chunks(c3);
         let l4 = u32(c0 > 0u && c0 < heavy_bin_threshold) + u32(c1 > 0u && c1 < heavy_bin_threshold)
                + u32(c2 > 0u && c2 < heavy_bin_threshold) + u32(c3 > 0u && c3 < heavy_bin_threshold);
-        atomicAdd(&wg_h_cnt, (h4 << 16u) | l4);
+        hl4 = (h4 << 16u) | l4;
+    }
+
+    let sidx = lid + (lid >> 4u);
+    smem[sidx] = sum4;
+    smem_hl[sidx] = hl4;
+    workgroupBarrier();
+
+    if (lid < 16u) {
+        let base = lid * 17u;
+        var s = 0u;
+        var h = 0u;
+        for (var k = 0u; k < 16u; k++) {
+            s += smem[base + k];
+            h += smem_hl[base + k];
+        }
+        blk_sum[lid] = s;
+        blk_hl[lid] = h;
     }
     workgroupBarrier();
 
-    var offset = 1u;
-    for (var d = 128u; d > 0u; d >>= 1u) {
-        if (lid < d) {
-            let ai = offset * (2u * lid + 1u) - 1u;
-            let bi = offset * (2u * lid + 2u) - 1u;
-            smem[bi] += smem[ai];
-        }
-        offset <<= 1u;
-        workgroupBarrier();
-    }
-
     if (lid == 0u) {
-        let total = smem[255];
-        wg_total_s = total;
+        var total = 0u;
+        var hl_tot = 0u;
+        for (var k = 0u; k < 16u; k++) {
+            total += blk_sum[k];
+            hl_tot += blk_hl[k];
+        }
         if (total == 0u) {
             group_sums[wg.x] = vec4<u32>(0u);
         } else {
-            let hl = atomicLoad(&wg_h_cnt);
-            group_sums[wg.x] = vec4<u32>(total, hl >> 16u, hl & 0xFFFFu, 1u);
+            group_sums[wg.x] = vec4<u32>(total, hl_tot >> 16u, hl_tot & 0xFFFFu, 1u);
         }
-        smem[255] = 0u;
     }
-    workgroupBarrier();
-    if (workgroupUniformLoad(&wg_total_s) == 0u) { return; }
-
-    for (var d = 1u; d < 256u; d <<= 1u) {
-        offset >>= 1u;
-        if (lid < d) {
-            let ai = offset * (2u * lid + 1u) - 1u;
-            let bi = offset * (2u * lid + 2u) - 1u;
-            let t = smem[ai];
-            smem[ai] = smem[bi];
-            smem[bi] += t;
-        }
-        workgroupBarrier();
-    }
-
-    let p0 = smem[lid];
-    if (base_idx + 0u < nb) { bin_starts[base_idx + 0u] = p0; }
-    if (base_idx + 1u < nb) { bin_starts[base_idx + 1u] = p0 + c0; }
-    if (base_idx + 2u < nb) { bin_starts[base_idx + 2u] = p0 + s01; }
-    if (base_idx + 3u < nb) { bin_starts[base_idx + 3u] = p0 + s012; }
 }
 
-fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32) {
-    let origin = packBinOrigin(b);
+fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32, origin: u32) {
     if (ch == 1u) {
         active_bins[slot] = vec4<u32>(b, start, start + cnt, origin);
         return;
@@ -380,16 +365,19 @@ fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32) {
     let rem = cnt % ch;
     var cs = start;
     for (var k = 1u; k <= ch; k++) {
-        let ce = start + width * k + (rem * k) / ch;
+        let ce = cs + width + select(0u, 1u, k <= rem);
         active_bins[slot + k - 1u] = vec4<u32>(b, cs, ce, origin);
         cs = ce;
     }
 }
 
-var<workgroup> wg_gs_pref: array<vec3<u32>, 256>;
-var<workgroup> wg_gs_tot: array<vec3<u32>, 256>;
-var<workgroup> wg_gs_self: vec4<u32>;
+var<workgroup> wg_p: array<vec3<u32>, 16>;
+var<workgroup> wg_t: array<vec2<u32>, 16>;
+var<workgroup> wg_sb_orig: array<u32, 16>;
 var<workgroup> wg_gs_self_w: u32;
+var<workgroup> wg_base_p: u32;
+var<workgroup> wg_base_h: u32;
+var<workgroup> wg_base_l: u32;
 
 @compute @workgroup_size(256)
 fn finalize_bins(
@@ -398,120 +386,140 @@ fn finalize_bins(
 ) {
     let lid = lid_v.x;
     let ng = params.num_groups;
+    let nb = params.num_bins;
     if (lid == 0u) {
-        let sg = group_sums[wg.x];
-        wg_gs_self = sg;
-        wg_gs_self_w = sg.w;
+        wg_gs_self_w = group_sums[wg.x].w;
     }
     let self_w = workgroupUniformLoad(&wg_gs_self_w);
     if (wg.x != 0u && self_w == 0u) { return; }
-    var p_acc = vec3<u32>(0u);
-    var t_acc = vec3<u32>(0u);
-    for (var g = lid; g < ng; g += 256u) {
-        let group = group_sums[g];
-        t_acc += group.xyz;
-        if (g < wg.x) { p_acc += group.xyz; }
+
+    if (lid < 16u) {
+        var p_acc = vec3<u32>(0u);
+        var t_acc = vec2<u32>(0u);
+        for (var g = lid; g < ng; g += 16u) {
+            let group = group_sums[g];
+            t_acc += group.yz;
+            if (g < wg.x) { p_acc += group.xyz; }
+        }
+        wg_p[lid] = p_acc;
+        wg_t[lid] = t_acc;
+        if (self_w != 0u) {
+            let sid = wg.x * 16u + lid;
+            if (sid < ((nb + 63u) >> 6u)) {
+                wg_sb_orig[lid] = packBinOrigin(sid << 6u);
+            }
+        }
     }
-    wg_gs_pref[lid] = p_acc;
-    wg_gs_tot[lid] = t_acc;
+
+    let base_idx = wg.x * 1024u + lid * 4u;
+    let sidx = lid + (lid >> 4u);
+    var c0 = 0u; var c1 = 0u; var c2 = 0u; var c3 = 0u;
+    var s01 = 0u; var s012 = 0u; var sum4 = 0u;
+    var ch = vec4<u32>(0u);
+    var light = vec4<u32>(0u);
+    var hl = 0u;
+    if (self_w != 0u) {
+        if (base_idx + 0u < nb) { c0 = atomicLoad(&counts[base_idx + 0u]); }
+        if (base_idx + 1u < nb) { c1 = atomicLoad(&counts[base_idx + 1u]); }
+        if (base_idx + 2u < nb) { c2 = atomicLoad(&counts[base_idx + 2u]); }
+        if (base_idx + 3u < nb) { c3 = atomicLoad(&counts[base_idx + 3u]); }
+        s01 = c0 + c1;
+        s012 = s01 + c2;
+        sum4 = s012 + c3;
+        if (sum4 > 0u) {
+            let cnt = vec4<u32>(c0, c1, c2, c3);
+            ch = vec4<u32>(chunks(c0), chunks(c1), chunks(c2), chunks(c3));
+            light = vec4<u32>(cnt > vec4<u32>(0u)) - vec4<u32>(ch > vec4<u32>(0u));
+            hl = ((ch.x + ch.y + ch.z + ch.w) << 16u) | (light.x + light.y + light.z + light.w);
+        }
+        smem[sidx] = sum4;
+        smem_hl[sidx] = hl;
+    }
     workgroupBarrier();
 
-    if (ng > 128u) {
-        if (lid < 128u) {
-            wg_gs_pref[lid] += wg_gs_pref[lid + 128u];
-            wg_gs_tot[lid] += wg_gs_tot[lid + 128u];
+    if (lid == 64u) {
+        var pref = vec3<u32>(0u);
+        var tot = vec2<u32>(0u);
+        for (var k = 0u; k < 16u; k++) {
+            pref += wg_p[k];
+            tot += wg_t[k];
         }
-        workgroupBarrier();
-    }
-    if (ng > 64u) {
-        if (lid < 64u) {
-            wg_gs_pref[lid] += wg_gs_pref[lid + 64u];
-            wg_gs_tot[lid] += wg_gs_tot[lid + 64u];
+        wg_base_p = pref.x;
+        wg_base_h = pref.y;
+        wg_base_l = tot.x + pref.z;
+        if (wg.x == 0u) {
+            let n = tot.x + tot.y;
+            let n4 = (n + 3u) >> 2u;
+            atomicStore(&b6_indirect[0], min(n, 32768u));
+            atomicStore(&b6_indirect[1], (n + 32767u) / 32768u);
+            atomicStore(&b6_indirect[2], 1u);
+            atomicStore(&b6_indirect[3], n);
+            atomicStore(&b6_indirect[4], min(n4, 32768u));
+            atomicStore(&b6_indirect[5], (n4 + 32767u) >> 15u);
+            atomicStore(&b6_indirect[6], 1u);
+            atomicStore(&b6_indirect[7], 0u);
         }
-        workgroupBarrier();
     }
-    if (lid < 32u) {
-        wg_gs_pref[lid] += wg_gs_pref[lid + 32u];
-        wg_gs_tot[lid] += wg_gs_tot[lid + 32u];
-    }
-    workgroupBarrier();
+    if (self_w == 0u) { return; }
+
     if (lid < 16u) {
-        wg_gs_pref[lid] += wg_gs_pref[lid + 16u];
-        wg_gs_tot[lid] += wg_gs_tot[lid + 16u];
+        let base = lid * 17u;
+        var sp = 0u;
+        var sh = 0u;
+        for (var k = 0u; k < 16u; k++) {
+            let vp = smem[base + k];
+            smem[base + k] = sp;
+            sp += vp;
+            let vh = smem_hl[base + k];
+            smem_hl[base + k] = sh;
+            sh += vh;
+        }
+        blk_sum[lid] = sp;
+        blk_hl[lid] = sh;
     }
     workgroupBarrier();
-    if (lid < 8u) {
-        wg_gs_pref[lid] += wg_gs_pref[lid + 8u];
-        wg_gs_tot[lid] += wg_gs_tot[lid + 8u];
+
+    if (lid == 0u) {
+        var sp = wg_base_p;
+        var sh = 0u;
+        for (var k = 0u; k < 16u; k++) {
+            let vp = blk_sum[k];
+            blk_sum[k] = sp;
+            sp += vp;
+            let vh = blk_hl[k];
+            blk_hl[k] = sh;
+            sh += vh;
+        }
     }
     workgroupBarrier();
-    if (lid < 4u) {
-        wg_gs_pref[lid] += wg_gs_pref[lid + 4u];
-        wg_gs_tot[lid] += wg_gs_tot[lid + 4u];
+
+    if (sum4 == 0u) { return; }
+    let row = lid >> 4u;
+    let p0 = blk_sum[row] + smem[sidx];
+    let starts = vec4<u32>(p0, p0 + c0, p0 + s01, p0 + s012);
+    if (c0 > 0u) { atomicStore(&counts[base_idx + 0u], starts.x); }
+    if (c1 > 0u) { atomicStore(&counts[base_idx + 1u], starts.y); }
+    if (c2 > 0u) { atomicStore(&counts[base_idx + 2u], starts.z); }
+    if (c3 > 0u) { atomicStore(&counts[base_idx + 3u], starts.w); }
+
+    let orig0 = wg_sb_orig[row]
+              + (((((lid & 1u) | ((lid >> 2u) & 2u)) * 6u) << 20u)
+              |  ((((lid >> 1u) & 2u) * 6u) << 10u)
+              |  ((lid & 2u) * 6u));
+    let slot_hl = blk_hl[row] + smem_hl[sidx];
+    if ((hl >> 16u) > 0u) {
+        var hs = wg_base_h + (slot_hl >> 16u);
+        if (ch.x > 0u) { emitChunks(base_idx + 0u, starts.x, c0, ch.x, hs, orig0); hs += ch.x; }
+        if (ch.y > 0u) { emitChunks(base_idx + 1u, starts.y, c1, ch.y, hs, orig0 + 6u); hs += ch.y; }
+        if (ch.z > 0u) { emitChunks(base_idx + 2u, starts.z, c2, ch.z, hs, orig0 + (6u << 10u)); hs += ch.z; }
+        if (ch.w > 0u) { emitChunks(base_idx + 3u, starts.w, c3, ch.w, hs, orig0 + ((6u << 10u) | 6u)); }
     }
-    workgroupBarrier();
-    if (lid < 2u) {
-        wg_gs_pref[lid] += wg_gs_pref[lid + 2u];
-        wg_gs_tot[lid] += wg_gs_tot[lid + 2u];
-    }
-    workgroupBarrier();
-    let pref = wg_gs_pref[0] + wg_gs_pref[1];
-    let acc = wg_gs_tot[0] + wg_gs_tot[1];
-    let gs = wg_gs_self;
-    let p_base = pref.x;
-    let h_base = pref.y;
-    let local_total = gs.x;
-    let l_base = acc.y + pref.z;
-    if (wg.x == 0u && lid == 0u) {
-        let n = acc.y + acc.z;
-        let n4 = (n + 3u) >> 2u;
-        atomicStore(&b6_indirect[0], min(n, 32768u));
-        atomicStore(&b6_indirect[1], (n + 32767u) / 32768u);
-        atomicStore(&b6_indirect[2], 1u);
-        atomicStore(&b6_indirect[3], n);
-        atomicStore(&b6_indirect[4], min(n4, 32768u));
-        atomicStore(&b6_indirect[5], (n4 + 32767u) >> 15u);
-        atomicStore(&b6_indirect[6], 1u);
-        atomicStore(&b6_indirect[7], 0u);
-    }
-    if (gs.w == 0u) { return; }
-    let base_idx = wg.x * 1024u + lid * 4u;
-    let nb = params.num_bins;
-    var st0 = local_total; var st1 = local_total;
-    var st2 = local_total; var st3 = local_total;
-    var st4 = local_total;
-    if (base_idx + 0u < nb) { st0 = bin_starts[base_idx + 0u]; }
-    if (base_idx + 1u < nb) { st1 = bin_starts[base_idx + 1u]; }
-    if (base_idx + 2u < nb) { st2 = bin_starts[base_idx + 2u]; }
-    if (base_idx + 3u < nb) { st3 = bin_starts[base_idx + 3u]; }
-    if (lid < 255u && base_idx + 4u < nb) { st4 = bin_starts[base_idx + 4u]; }
-    let local_starts = vec4<u32>(st0, st1, st2, st3);
-    let cnt = vec4<u32>(st1, st2, st3, st4) - local_starts;
-    let starts = local_starts + vec4<u32>(p_base);
-    if (cnt.x > 0u) { atomicStore(&counts[base_idx + 0u], starts.x); }
-    if (cnt.y > 0u) { atomicStore(&counts[base_idx + 1u], starts.y); }
-    if (cnt.z > 0u) { atomicStore(&counts[base_idx + 2u], starts.z); }
-    if (cnt.w > 0u) { atomicStore(&counts[base_idx + 3u], starts.w); }
-    let ch = vec4<u32>(chunks(cnt.x), chunks(cnt.y), chunks(cnt.z), chunks(cnt.w));
-    let h_cnt = ch.x + ch.y + ch.z + ch.w;
-    let light = vec4<u32>(cnt > vec4<u32>(0u)) - vec4<u32>(ch > vec4<u32>(0u));
-    let l_cnt = light.x + light.y + light.z + light.w;
-    let hl = (h_cnt << 16u) | l_cnt;
-    if (hl == 0u) { return; }
-    let slot_hl = atomicAdd(&wg_h_cnt, hl);
-    if (h_cnt > 0u) {
-        var hs = h_base + (slot_hl >> 16u);
-        if (ch.x > 0u) { emitChunks(base_idx + 0u, starts.x, cnt.x, ch.x, hs); hs += ch.x; }
-        if (ch.y > 0u) { emitChunks(base_idx + 1u, starts.y, cnt.y, ch.y, hs); hs += ch.y; }
-        if (ch.z > 0u) { emitChunks(base_idx + 2u, starts.z, cnt.z, ch.z, hs); hs += ch.z; }
-        if (ch.w > 0u) { emitChunks(base_idx + 3u, starts.w, cnt.w, ch.w, hs); }
-    }
-    if (l_cnt > 0u) {
-        var ls = l_base + (slot_hl & 0xFFFFu);
-        if (light.x != 0u) { active_bins[ls] = vec4<u32>(base_idx + 0u, starts.x, starts.x + cnt.x, packBinOrigin(base_idx + 0u)); ls++; }
-        if (light.y != 0u) { active_bins[ls] = vec4<u32>(base_idx + 1u, starts.y, starts.y + cnt.y, packBinOrigin(base_idx + 1u)); ls++; }
-        if (light.z != 0u) { active_bins[ls] = vec4<u32>(base_idx + 2u, starts.z, starts.z + cnt.z, packBinOrigin(base_idx + 2u)); ls++; }
-        if (light.w != 0u) { active_bins[ls] = vec4<u32>(base_idx + 3u, starts.w, starts.w + cnt.w, packBinOrigin(base_idx + 3u)); }
+    if ((hl & 0xFFFFu) > 0u) {
+        var ls = wg_base_l + (slot_hl & 0xFFFFu);
+        if (light.x != 0u) { active_bins[ls] = vec4<u32>(base_idx + 0u, starts.x, starts.x + c0, orig0); ls++; }
+        if (light.y != 0u) { active_bins[ls] = vec4<u32>(base_idx + 1u, starts.y, starts.y + c1, orig0 + 6u); ls++; }
+        if (light.z != 0u) { active_bins[ls] = vec4<u32>(base_idx + 2u, starts.z, starts.z + c2, orig0 + (6u << 10u)); ls++; }
+        if (light.w != 0u) { active_bins[ls] = vec4<u32>(base_idx + 3u, starts.w, starts.w + c3, orig0 + ((6u << 10u) | 6u)); }
     }
 }
 

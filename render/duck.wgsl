@@ -1,7 +1,7 @@
 // High-performance local-space instanced 3D rubber duck SDF renderer.
-// - Tight AABB (-14.4% frags) + exact 2-sphere union (-40% empty rays!) + step mult 1.00
-// - Distance-only evalDuckDist with squared-distance dot() guards + guarded head smin + analytic eye normal
-// - Hoisted flat lights & body albedo + squaring-chain specular pow(48/64/180) + module-scope const cube tables
+// - Tight AABB + hoisted Ellipsoid+Sphere bounding hull + back-face t_exit + Reverse-Z depth clamp
+// - Division-free sdEllipsoidInv & smin_d with squared-distance guards + fused analytic gradient/material
+// - Shared closed-form Euler VS helper across vs/vs_restore (1.00 bit-exact bounds, P*(V*pos))
 
 struct Duck {
     pos: vec3f,
@@ -22,17 +22,15 @@ struct Duck {
 struct VsOut {
     @builtin(position) pos: vec4f,
     @location(0) q_pos: vec3f,
-    @location(1) @interpolate(flat) ro_local: vec3f,
-    @location(2) @interpolate(flat) vz_plane: vec4f,
+    @location(1) @interpolate(flat) ro_c2: vec4f,
+    @location(2) @interpolate(flat) vz_c1: vec4f,
     @location(3) @interpolate(flat) up_eps: vec4f,
-    @location(4) @interpolate(flat) body_albedo: vec3f,
-    @location(5) @interpolate(flat) light_a: vec3f,
-    @location(6) @interpolate(flat) light_b: vec3f,
+    @location(4) @interpolate(flat) albedo_irex: vec4f,
+    @location(5) @interpolate(flat) light_a_irey: vec4f,
+    @location(6) @interpolate(flat) light_b_irez: vec4f,
 }
 
 // Verified exact tight local bounding box enclosing all 7 rubber duck primitives + smin fillets (-14.4% frags)
-const DUCK_BMIN: vec3f = vec3f(-0.89, -0.59, -1.34);
-const DUCK_BMAX: vec3f = vec3f( 0.89,  1.21,  1.32);
 const DUCK_BCENTER: vec3f = vec3f(0.0, 0.31, -0.01);
 const DUCK_BHALF: vec3f = vec3f(0.89, 0.90, 1.33);
 
@@ -55,6 +53,24 @@ const CUBE_IDX = array<u32, 36>(
 const BASE_LIGHT_A = vec3f( 0.6202, 0.6202,  0.4802);
 const BASE_LIGHT_B = vec3f(-0.6514, 0.4209, -0.6313);
 
+fn duckRotInv(d: Duck) -> mat3x3f {
+    let cy = cos(d.yaw);   let sy = -sin(d.yaw);
+    let cp = cos(d.pitch); let sp = -sin(d.pitch);
+    let cr = cos(d.roll);  let sr = -sin(d.roll);
+    let sr_sp = sr * sp;
+    let cr_sp = cr * sp;
+    return mat3x3f(
+        vec3f(cr * cy - sr_sp * sy, sr * cy + cr_sp * sy, -cp * sy),
+        vec3f(-sr * cp,             cr * cp,               sp),
+        vec3f(cr * sy + sr_sp * cy, sr * sy - cr_sp * cy,  cp * cy),
+    );
+}
+
+fn duckClipPos(d: Duck, r_mat: mat3x3f, q_vert: vec3f) -> vec4f {
+    let world_pos = d.pos + (r_mat * q_vert) * d.scale + vec3f(0.0, 0.0, uniforms.render_z_offset);
+    return uniforms.projection_matrix * (uniforms.view_matrix * vec4f(world_pos, 1.0));
+}
+
 @vertex
 fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
     let d = ducks[iid];
@@ -64,32 +80,11 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsO
         return dead;
     }
 
-    let cy = cos(-d.yaw);   let sy = sin(-d.yaw);
-    let cp = cos(-d.pitch); let sp = sin(-d.pitch);
-    let cr = cos(-d.roll);  let sr = sin(-d.roll);
-
-    let my = mat3x3f(
-        vec3f(cy, 0.0, -sy),
-        vec3f(0.0, 1.0, 0.0),
-        vec3f(sy, 0.0, cy),
-    );
-    let mx = mat3x3f(
-        vec3f(1.0, 0.0, 0.0),
-        vec3f(0.0, cp, sp),
-        vec3f(0.0, -sp, cp),
-    );
-    let mz = mat3x3f(
-        vec3f(cr, sr, 0.0),
-        vec3f(-sr, cr, 0.0),
-        vec3f(0.0, 0.0, 1.0),
-    );
-    let r_inv = mz * mx * my;
+    let r_inv = duckRotInv(d);
     let r_mat = transpose(r_inv);
 
     let q_vert = DUCK_BCENTER + CUBE_CORNERS[CUBE_IDX[vid]] * DUCK_BHALF;
-    let world_sim = d.pos + (r_mat * q_vert) * d.scale;
-    let world_pos = world_sim + vec3f(0.0, 0.0, uniforms.render_z_offset);
-    let clip = uniforms.projection_matrix * uniforms.view_matrix * vec4f(world_pos, 1.0);
+    let clip = duckClipPos(d, r_mat, q_vert);
 
     let ro_sim = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
     let ro_local = r_inv * ((ro_sim - d.pos) / d.scale);
@@ -120,32 +115,39 @@ fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsO
     let up_local = r_inv[1];
     let vz_row = vec3f(uniforms.view_matrix[0][2], uniforms.view_matrix[1][2], uniforms.view_matrix[2][2]);
     let vz_origin = dot(vz_row, d.pos + vec3f(0.0, 0.0, uniforms.render_z_offset)) + uniforms.view_matrix[3][2];
-    let vz_plane = vec4f((r_inv * vz_row) * d.scale, vz_origin);
+    let vz_xyz = (r_inv * vz_row) * d.scale;
     let pixel_world_size = (2.0 * uniforms.texel_size.y / abs(uniforms.projection_matrix[1][1])) * max(-vz_origin, 0.5);
     let hit_eps = max(0.035, 0.30 * pixel_world_size) / d.scale;
+
+    let inv_re = 1.0 / (vec3f(0.93, 0.72, 1.26) + vec3f(2.0 * hit_eps));
+    let oc1_s = (ro_local - vec3f(0.0, 0.08, -0.26)) * inv_re;
+    let c1 = dot(oc1_s, oc1_s) - 1.0;
+    let oc2 = ro_local - vec3f(0.0, 0.72, 0.68);
+    let r2 = 0.66 + 2.0 * hit_eps;
+    let c2 = dot(oc2, oc2) - r2 * r2;
 
     return VsOut(
         clip,
         q_vert,
-        ro_local,
-        vz_plane,
+        vec4f(ro_local, c2),
+        vec4f(vz_xyz, c1),
         vec4f(up_local, hit_eps),
-        albedo,
-        light_a,
-        light_b,
+        vec4f(albedo, inv_re.x),
+        vec4f(light_a, inv_re.y),
+        vec4f(light_b, inv_re.z),
     );
 }
 
-fn smin_d(a: f32, b: f32, k: f32) -> f32 {
-    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-    return mix(b, a, h) - k * h * (1.0 - h);
+fn smin_d(a: f32, b: f32, k: f32, qk: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0);
+    return min(a, b) - h * h * qk;
 }
 
 fn sdEllipsoidInv(p: vec3f, inv_r: vec3f) -> f32 {
     let p1 = p * inv_r;
-    let k0 = length(p1);
-    let k1 = length(p1 * inv_r);
-    return k0 * (k0 - 1.0) / max(k1, 1e-4);
+    let k0_sq = dot(p1, p1);
+    let p2 = p1 * inv_r;
+    return (k0_sq - sqrt(k0_sq)) * inverseSqrt(max(dot(p2, p2), 1e-8));
 }
 
 // Precomputed inverse radii for zero divisions in SDF loop!
@@ -155,84 +157,138 @@ const INV_WING: vec3f = vec3f(4.1666667, 2.9411765, 1.7857143);
 const INV_BTOP: vec3f = vec3f(3.8461538, 8.3333333, 3.3333333);
 const INV_BBOT: vec3f = vec3f(4.7619048, 11.111111, 4.1666667);
 
-// Distance-only SDF with bit-exact squared dot() guards (-4 sqrt/eval!)
+// Distance-only SDF with bit-exact squared dot() guards
 fn evalDuckDist(q: vec3f) -> f32 {
     var body_all = sdEllipsoidInv(q - vec3f(0.0, -0.02, -0.05), INV_BODY);
 
     let q_head = q - vec3f(0.0, 0.72, 0.52);
     let r_head = body_all + 0.66;
     if (r_head > 0.0 && dot(q_head, q_head) < r_head * r_head) {
-        body_all = smin_d(body_all, length(q_head) - 0.48, 0.18);
+        body_all = smin_d(body_all, length(q_head) - 0.48, 0.18, 0.25 / 0.18);
     }
 
     let q_tail = q - vec3f(0.0, 0.34, -0.92);
     let r_tail = body_all + 0.58;
     if (r_tail > 0.0 && dot(q_tail, q_tail) < r_tail * r_tail) {
-        body_all = smin_d(body_all, sdEllipsoidInv(q_tail, INV_TAIL), 0.16);
+        body_all = smin_d(body_all, sdEllipsoidInv(q_tail, INV_TAIL), 0.16, 0.25 / 0.16);
     }
 
     let q_wing = vec3f(abs(q.x) - 0.64, q.y - 0.04, q.z + 0.08);
     let r_wing = body_all + 0.68;
     if (r_wing > 0.0 && dot(q_wing, q_wing) < r_wing * r_wing) {
-        body_all = smin_d(body_all, sdEllipsoidInv(q_wing, INV_WING), 0.12);
+        body_all = smin_d(body_all, sdEllipsoidInv(q_wing, INV_WING), 0.12, 0.25 / 0.12);
     }
 
     var d = body_all;
     let q_face = q - vec3f(0.0, 0.72, 0.96);
-    let r_face = body_all + 0.48;
+    let r_face = body_all + 0.42;
     if (r_face > 0.0 && dot(q_face, q_face) < r_face * r_face) {
-        let beak = smin_d(
-            sdEllipsoidInv(q - vec3f(0.0, 0.66, 1.02), INV_BTOP),
-            sdEllipsoidInv(q - vec3f(0.0, 0.57, 0.96), INV_BBOT),
-            0.05,
-        );
         let eye = length(vec3f(abs(q.x) - 0.26, q.y - 0.84, q.z - 0.84)) - 0.095;
-        d = min(d, min(beak, eye));
+        d = min(d, eye);
+        let q_beak = q - vec3f(0.0, 0.62, 1.00);
+        let r_beak = d + 0.38;
+        if (r_beak > 0.0 && dot(q_beak, q_beak) < r_beak * r_beak) {
+            let beak = smin_d(
+                sdEllipsoidInv(q - vec3f(0.0, 0.66, 1.02), INV_BTOP),
+                sdEllipsoidInv(q - vec3f(0.0, 0.57, 0.96), INV_BBOT),
+                0.05, 0.25 / 0.05,
+            );
+            d = min(d, beak);
+        }
     }
     return d;
 }
 
-// Resolve material part ONCE at hit (0 = body, 1 = beak, 2 = eye)
-fn evalDuckPart(q: vec3f) -> u32 {
-    let q_face = q - vec3f(0.0, 0.72, 0.96);
-    if (dot(q_face, q_face) > 0.36) {
-        return 0u;
-    }
-    var body_all = sdEllipsoidInv(q - vec3f(0.0, -0.02, -0.05), INV_BODY);
-    let head = length(q - vec3f(0.0, 0.72, 0.52)) - 0.48;
-    body_all = smin_d(body_all, head, 0.18);
-    let q_wing = vec3f(abs(q.x) - 0.64, q.y - 0.04, q.z + 0.08);
-    let r_wing = body_all + 0.68;
-    if (r_wing > 0.0 && dot(q_wing, q_wing) < r_wing * r_wing) {
-        body_all = smin_d(body_all, sdEllipsoidInv(q_wing, INV_WING), 0.12);
-    }
-
-    let beak = smin_d(
-        sdEllipsoidInv(q - vec3f(0.0, 0.66, 1.02), INV_BTOP),
-        sdEllipsoidInv(q - vec3f(0.0, 0.57, 0.96), INV_BBOT),
-        0.05,
-    );
-    let eye = length(vec3f(abs(q.x) - 0.26, q.y - 0.84, q.z - 0.84)) - 0.095;
-    var best = body_all;
-    var part = 0u;
-    if (beak < best) { best = beak; part = 1u; }
-    if (eye < best) { part = 2u; }
-    return part;
+struct SdfGrad {
+    d: f32,
+    g: vec3f,
 }
 
-// 4-tap tetrahedron normal purely in local space using distance-only evalDuckDist
-fn duckNormalLocal(q: vec3f) -> vec3f {
-    let e = 0.0173;
-    let k0 = vec3f( 1.0, -1.0, -1.0);
-    let k1 = vec3f(-1.0, -1.0,  1.0);
-    let k2 = vec3f(-1.0,  1.0, -1.0);
-    let k3 = vec3f( 1.0,  1.0,  1.0);
-    return normalize(
-        k0 * evalDuckDist(q + k0 * e) +
-        k1 * evalDuckDist(q + k1 * e) +
-        k2 * evalDuckDist(q + k2 * e) +
-        k3 * evalDuckDist(q + k3 * e)
-    );
+struct DuckHit {
+    normal: vec3f,
+    part: u32,
+}
+
+fn sdgEllipsoidInv(p: vec3f, inv_r: vec3f) -> SdfGrad {
+    let p1 = p * inv_r;
+    let k0_sq = dot(p1, p1);
+    let k0_c = max(k0_sq, 1e-12);
+    let inv_k0 = inverseSqrt(k0_c);
+    let k0 = k0_c * inv_k0;
+    let p2 = p1 * inv_r;
+    let k1_sq = max(dot(p2, p2), 1e-8);
+    let inv_k1 = inverseSqrt(k1_sq);
+    let d = (k0_sq - k0) * inv_k1;
+    let g = ((2.0 - inv_k0) * inv_k1) * p2 - (d * inv_k1 * inv_k1) * (p2 * inv_r * inv_r);
+    return SdfGrad(d, g);
+}
+
+fn sdgSphere(p: vec3f, r: f32) -> SdfGrad {
+    let l_sq = dot(p, p);
+    let inv_l = inverseSqrt(max(l_sq, 1e-12));
+    return SdfGrad(l_sq * inv_l - r, p * inv_l);
+}
+
+fn smin_g(a: SdfGrad, b: SdfGrad, k: f32, inv_2k: f32) -> SdfGrad {
+    let h = clamp(0.5 + (b.d - a.d) * inv_2k, 0.0, 1.0);
+    return SdfGrad(mix(b.d, a.d, h) - k * h * (1.0 - h), mix(b.g, a.g, h));
+}
+
+// Fused exact analytic normal + material part (0 = body, 1 = beak, 2 = eye)
+fn evalDuckHit(q: vec3f) -> DuckHit {
+    var body = sdgEllipsoidInv(q - vec3f(0.0, -0.02, -0.05), INV_BODY);
+
+    let q_head = q - vec3f(0.0, 0.72, 0.52);
+    let r_head = body.d + 0.66;
+    if (r_head > 0.0 && dot(q_head, q_head) < r_head * r_head) {
+        body = smin_g(body, sdgSphere(q_head, 0.48), 0.18, 0.5 / 0.18);
+    }
+
+    let q_tail = q - vec3f(0.0, 0.34, -0.92);
+    let r_tail = body.d + 0.58;
+    if (r_tail > 0.0 && dot(q_tail, q_tail) < r_tail * r_tail) {
+        body = smin_g(body, sdgEllipsoidInv(q_tail, INV_TAIL), 0.16, 0.5 / 0.16);
+    }
+
+    let q_wing = vec3f(abs(q.x) - 0.64, q.y - 0.04, q.z + 0.08);
+    let r_wing = body.d + 0.68;
+    if (r_wing > 0.0 && dot(q_wing, q_wing) < r_wing * r_wing) {
+        var wing = sdgEllipsoidInv(q_wing, INV_WING);
+        wing.g.x *= select(-1.0, 1.0, q.x >= 0.0);
+        body = smin_g(body, wing, 0.12, 0.5 / 0.12);
+    }
+
+    var best_d = body.d;
+    var best_g = body.g;
+    var part = 0u;
+
+    let q_face = q - vec3f(0.0, 0.72, 0.96);
+    let r_face = body.d + 0.42;
+    if (r_face > 0.0 && dot(q_face, q_face) < r_face * r_face) {
+        let q_eye = q - vec3f(select(-0.26, 0.26, q.x >= 0.0), 0.84, 0.84);
+        let eye_d = length(q_eye) - 0.095;
+        if (eye_d < best_d) {
+            best_d = eye_d;
+            best_g = q_eye;
+            part = 2u;
+        }
+        let q_beak = q - vec3f(0.0, 0.62, 1.00);
+        let r_beak = best_d + 0.38;
+        if (r_beak > 0.0 && dot(q_beak, q_beak) < r_beak * r_beak) {
+            let beak = smin_g(
+                sdgEllipsoidInv(q - vec3f(0.0, 0.66, 1.02), INV_BTOP),
+                sdgEllipsoidInv(q - vec3f(0.0, 0.57, 0.96), INV_BBOT),
+                0.05, 0.5 / 0.05,
+            );
+            if (beak.d < best_d) {
+                best_d = beak.d;
+                best_g = beak.g;
+                part = 1u;
+            }
+        }
+    }
+
+    return DuckHit(normalize(best_g), part);
 }
 
 fn duckSkyY(ry: f32) -> vec3f {
@@ -246,30 +302,23 @@ struct DuckOut {
 }
 
 fn evalDuckFragment(input: VsOut) -> DuckOut {
-    let ro_l = input.ro_local;
-    let rd_l = normalize(input.q_pos - ro_l);
+    let ro_l = input.ro_c2.xyz;
+    let to_q = input.q_pos - ro_l;
+    let t_exit = length(to_q);
+    if (!(t_exit > 1e-7)) { discard; }
+    let rd_l = to_q / t_exit;
 
-    // Tight local-space ray-AABB intersection
-    let safe_rd = select(rd_l, select(vec3f(1e-7), vec3f(-1e-7), rd_l < vec3f(0.0)), abs(rd_l) < vec3f(1e-7));
-    let inv_rd = 1.0 / safe_rd;
-    let t0 = (DUCK_BMIN - ro_l) * inv_rd;
-    let t1 = (DUCK_BMAX - ro_l) * inv_rd;
-    let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
-    let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-    if (!(tmin < tmax && tmax > 0.0)) { discard; }
+    // Exact Ellipsoid+Sphere bounding hull union
+    let inv_re = vec3f(input.albedo_irex.w, input.light_a_irey.w, input.light_b_irez.w);
+    let oc1_s = (ro_l - vec3f(0.0, 0.08, -0.26)) * inv_re;
+    let rd_s = rd_l * inv_re;
+    let a1 = dot(rd_s, rd_s);
+    let b1 = dot(oc1_s, rd_s);
+    let disc1 = b1 * b1 - a1 * input.vz_c1.w;
 
-    let hit_eps = input.up_eps.w;
-
-    // Exact 2-sphere union bounding hull (rejects 40% of empty OBB rays before step 0!)
-    let oc1 = ro_l - vec3f(0.0, 0.04, -0.24);
-    let b1 = dot(oc1, rd_l);
-    let r1 = 1.17 + hit_eps;
-    let disc1 = b1 * b1 - (dot(oc1, oc1) - r1 * r1);
-
-    let oc2 = ro_l - vec3f(0.0, 0.70, 0.64);
+    let oc2 = ro_l - vec3f(0.0, 0.72, 0.68);
     let b2 = dot(oc2, rd_l);
-    let r2 = 0.82 + hit_eps;
-    let disc2 = b2 * b2 - (dot(oc2, oc2) - r2 * r2);
+    let disc2 = b2 * b2 - input.ro_c2.w;
 
     if (!(disc1 >= 0.0) && !(disc2 >= 0.0)) { discard; }
 
@@ -277,8 +326,9 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     var ts_max = -1e9;
     if (disc1 >= 0.0) {
         let s1 = sqrt(disc1);
-        ts_min = min(ts_min, -b1 - s1);
-        ts_max = max(ts_max, -b1 + s1);
+        let inv_a1 = 1.0 / a1;
+        ts_min = min(ts_min, (-b1 - s1) * inv_a1);
+        ts_max = max(ts_max, (-b1 + s1) * inv_a1);
     }
     if (disc2 >= 0.0) {
         let s2 = sqrt(disc2);
@@ -286,26 +336,33 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
         ts_max = max(ts_max, -b2 + s2);
     }
 
-    let t_start = max(max(tmin, ts_min), 0.0);
-    let t_end = min(tmax, ts_max);
+    let t_start = max(ts_min, 0.0);
+    var t_end = min(t_exit, ts_max);
     if (!(t_start < t_end)) { discard; }
-    if (t_start <= 0.0 && evalDuckDist(ro_l) < 0.0) { discard; }
 
-    // Early-Z skip behind planks/deck using conservative 2-sphere hull entry depth
-    let q_start = ro_l + rd_l * t_start;
-    let vz_start = dot(input.vz_plane.xyz, q_start) + input.vz_plane.w;
-    if (vz_start < -0.5) {
-        let max_hw_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz_start;
-        if (max_hw_depth < textureLoad(cached_depth_tex, vec2i(input.pos.xy), 0) - 1e-7) {
-            discard;
-        }
+    let vz_dir = dot(input.vz_c1.xyz, rd_l);
+    if (!(vz_dir < 0.0) || !(vz_dir * t_end < -0.5)) { discard; }
+
+    // Early-Z reject & Reverse-Z t_end clamp against cached static scene depth
+    let bg_hw = textureLoad(cached_depth_tex, vec2i(input.pos.xy), 0);
+    let p22 = uniforms.projection_matrix[2][2];
+    let p32 = uniforms.projection_matrix[3][2];
+    let bg_denom = bg_hw + p22;
+    let has_bg = bg_denom > 1e-7;
+    var t_bg = 1e9;
+    if (has_bg) {
+        t_bg = (-p32 / bg_denom) / vz_dir;
+        if (!(t_start <= t_bg)) { discard; }
+        t_end = min(t_end, t_bg);
     }
 
+    let hit_eps = input.up_eps.w;
     var t = t_start;
     var hit = false;
     var last_d = 1e9;
     for (var i = 0; i < 24; i++) {
         let d = evalDuckDist(ro_l + rd_l * t);
+        if (t <= 0.0 && d < 0.0) { discard; }
         last_d = d;
         if (d < hit_eps) {
             hit = true;
@@ -314,22 +371,20 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
         t += max(d, hit_eps);
         if (t > t_end) { break; }
     }
-    if (!hit && last_d < hit_eps * 3.0) { hit = true; }
+    if (!hit && last_d < hit_eps * 3.0 && (t <= t_end || t_end == t_exit)) { hit = true; }
     if (!hit) { discard; }
 
-    let q_hit = ro_l + rd_l * t;
-    let part = evalDuckPart(q_hit);
+    let vz = vz_dir * t;
+    if (!(vz < -0.5) || (has_bg && !(t <= t_bg * 1.00001))) { discard; }
 
-    var n_loc: vec3f;
-    if (part == 2u) {
-        // Exact 0-tap analytic normal for glossy eye spheres
-        n_loc = normalize(q_hit - vec3f(select(-0.26, 0.26, q_hit.x >= 0.0), 0.84, 0.84));
-    } else {
-        n_loc = duckNormalLocal(q_hit);
-    }
+    let q_hit = ro_l + rd_l * t;
+    let hit_info = evalDuckHit(q_hit);
+    let n_loc = hit_info.normal;
+    let part = hit_info.part;
+
     let view_dir = -rd_l;
-    let light_a = input.light_a;
-    let light_b = input.light_b;
+    let light_a = input.light_a_irey.xyz;
+    let light_b = input.light_b_irez.xyz;
 
     let diff_a = max(dot(n_loc, light_a), 0.0);
     let diff_b = max(dot(n_loc, light_b), 0.0);
@@ -341,7 +396,7 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let h16 = h8 * h8;
     let h32 = h16 * h16;
 
-    var albedo = input.body_albedo;
+    var albedo = input.albedo_irex.xyz;
     var spec: f32;
     if (part == 1u) {
         albedo = vec3f(0.98, 0.40, 0.06);
@@ -362,10 +417,7 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let lit = albedo * (vec3f(0.22, 0.28, 0.38) + vec3f(1.0, 0.91, 0.78) * diff_a * 1.08 + vec3f(0.45, 0.62, 0.84) * diff_b * 0.34);
     let col = mix(lit, env, 0.08 + 0.24 * fresnel) + vec3f(1.0, 0.95, 0.86) * spec;
 
-    let vz = dot(input.vz_plane.xyz, q_hit) + input.vz_plane.w;
-    if (!(vz < -0.5)) { discard; }
-    let frag_depth = -uniforms.projection_matrix[2][2] - uniforms.projection_matrix[3][2] / vz;
-
+    let frag_depth = -p22 - p32 / vz;
     return DuckOut(vec4f(col, 1.0), frag_depth);
 }
 
@@ -380,16 +432,9 @@ fn vs_restore(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32
     if (!(d.scale > 0.0) || any(d.pos != d.pos)) {
         return vec4f(0.0, 0.0, 2.0, 1.0);
     }
-    let cy = cos(-d.yaw);   let sy = sin(-d.yaw);
-    let cp = cos(-d.pitch); let sp = sin(-d.pitch);
-    let cr = cos(-d.roll);  let sr = sin(-d.roll);
-    let my = mat3x3f(vec3f(cy, 0.0, -sy), vec3f(0.0, 1.0, 0.0), vec3f(sy, 0.0, cy));
-    let mx = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, cp, sp), vec3f(0.0, -sp, cp));
-    let mz = mat3x3f(vec3f(cr, sr, 0.0), vec3f(-sr, cr, 0.0), vec3f(0.0, 0.0, 1.0));
-    let r_mat = transpose(mz * mx * my);
-    let q_vert = DUCK_BCENTER + CUBE_CORNERS[CUBE_IDX[vid]] * (DUCK_BHALF * 1.08);
-    let world_pos = d.pos + (r_mat * q_vert) * d.scale + vec3f(0.0, 0.0, uniforms.render_z_offset);
-    return uniforms.projection_matrix * uniforms.view_matrix * vec4f(world_pos, 1.0);
+    let r_mat = transpose(duckRotInv(d));
+    let q_vert = DUCK_BCENTER + CUBE_CORNERS[CUBE_IDX[vid]] * DUCK_BHALF;
+    return duckClipPos(d, r_mat, q_vert);
 }
 
 @fragment

@@ -781,7 +781,9 @@ export async function main(adapter) {
     ].filter(Boolean).join('+') || 'core';
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
-    const gpuProfiler = profileEnabled ? new GpuProfiler(device, true, passTimingEnabled) : null;
+    const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
+      ? new GpuProfiler(device, true, passTimingEnabled)
+      : null;
 
     const profileState = {
       enabled: profileEnabled,
@@ -808,16 +810,72 @@ export async function main(adapter) {
       samples: 0,
     };
 
+    if (gpuProfiler) {
+      gpuProfiler.onSample = (p) => {
+        profileState.hwGpuMs = p.totalMs;
+        profileState.hwGpuMsEma = p.totalMsEma;
+        profileState.passes = p.passes;
+      };
+    }
+
+    let profileEpoch = 0;
     let profileGpuPending = false;
+    let profileGpuSubmitMs = 0;
+    let profileGpuEpoch = 0;
     let profileVisReadbackBuf = null;
     let profileVisPending = false;
+    let profileVisEpoch = 0;
     let profileLastVisCopyMs = 0;
     let profileLastHudMs = 0;
+    let lastProfileHudText = '';
+    const onProfileGpuDone = () => {
+      const gpuMs = performance.now() - profileGpuSubmitMs;
+      profileGpuPending = false;
+      if (profileGpuEpoch !== profileEpoch) return;
+      profileState.gpuMs = gpuMs;
+      profileState.gpuMsEma = profileState.gpuMsEma < 0 ? gpuMs : (profileState.gpuMsEma * 0.85 + gpuMs * 0.15);
+      profileState.samples++;
+    };
+    const onProfileGpuError = () => {
+      profileGpuPending = false;
+    };
+    const onProfileVisMapped = () => {
+      try {
+        if (profileVisEpoch === profileEpoch) {
+          const arr = new Uint32Array(profileVisReadbackBuf.getMappedRange());
+          let v = 0;
+          for (let i = 1; i < arr.length; i += 4) v += arr[i];
+          profileState.visCount = v;
+        }
+      } catch {
+      } finally {
+        profileVisReadbackBuf.unmap();
+        profileVisPending = false;
+      }
+    };
+    const onProfileVisError = () => {
+      profileVisPending = false;
+    };
+    function resetProfileStats() {
+      profileEpoch++;
+      if (gpuProfiler) gpuProfiler.resetStats();
+      profileState.passes = gpuProfiler ? gpuProfiler.passes : {};
+      profileState.hwGpuMs = -1;
+      profileState.hwGpuMsEma = -1;
+      profileState.gpuMs = 0;
+      profileState.gpuMsEma = -1;
+      profileState.cpuMs = 0;
+      profileState.cpuMsEma = -1;
+      profileState.samples = 0;
+      profileState.visCount = -1;
+      profileLastVisCopyMs = 0;
+    }
     if (profileEnabled) {
       if (profileHudEl) {
         profileHudEl.style.display = 'block';
         const scaleLabel = initialRenderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : initialRenderScale;
-        profileHudEl.textContent = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
+        lastProfileHudText = `GPU --ms · -- FPS · ${canvas.width}x${canvas.height} (${scaleLabel}) · ${vramTier} (${maxBufLabel} ${featTags})`;
+        profileHudEl.textContent = lastProfileHudText;
       }
       profileVisReadbackBuf = device.createBuffer({
         label: 'profile visible count readback',
@@ -1112,7 +1170,7 @@ export async function main(adapter) {
       gpuCaps,
       profile: profileState,
       profiler: gpuProfiler,
-      resetProfileStats: () => { if (gpuProfiler) { gpuProfiler.resetStats(); profileState.passes = gpuProfiler.passes; } },
+      resetProfileStats,
       setFluidMode: applyFluidMode,
       setRenderScale: applyRenderScale,
       setFastSmooth,
@@ -1246,9 +1304,10 @@ export async function main(adapter) {
         renderer.executeCullStandalone(commandEncoder, simulator.numParticles, simulator.bufIdx, frameCameraChanged);
       }
       let queuedVisReadback = false;
-      if (profileVisReadbackBuf && !profileVisPending && (now - profileLastVisCopyMs) >= 250) {
+      if (profileVisReadbackBuf && !profileVisPending && profileVisReadbackBuf.mapState === 'unmapped' && (now - profileLastVisCopyMs) >= 250) {
         commandEncoder.copyBufferToBuffer(renderer.bucketArgsBuffer, 0, profileVisReadbackBuf, 0, renderer.bucketArgsBuffer.size);
         profileVisPending = true;
+        profileVisEpoch = profileEpoch;
         profileLastVisCopyMs = now;
         queuedVisReadback = true;
       }
@@ -1260,9 +1319,6 @@ export async function main(adapter) {
       submitted.then(() => { framesInFlight--; });
       if (gpuProfiler) {
         gpuProfiler.afterSubmit();
-        profileState.hwGpuMs = gpuProfiler.totalMs;
-        profileState.hwGpuMsEma = gpuProfiler.totalMsEma;
-        profileState.passes = gpuProfiler.passes;
       }
       simulator.pollDuckStats();
 
@@ -1273,27 +1329,12 @@ export async function main(adapter) {
         profileState.cpuMsEma = profileState.cpuMsEma < 0 ? cpuMs : (profileState.cpuMsEma * 0.85 + cpuMs * 0.15);
         if (!profileGpuPending) {
           profileGpuPending = true;
-          submitted.then(() => {
-            const gpuMs = performance.now() - tSubmit;
-            profileGpuPending = false;
-            profileState.gpuMs = gpuMs;
-            profileState.gpuMsEma = profileState.gpuMsEma < 0 ? gpuMs : (profileState.gpuMsEma * 0.85 + gpuMs * 0.15);
-            profileState.samples++;
-          }).catch(() => {
-            profileGpuPending = false;
-          });
+          profileGpuSubmitMs = tSubmit;
+          profileGpuEpoch = profileEpoch;
+          submitted.then(onProfileGpuDone, onProfileGpuError);
         }
         if (queuedVisReadback) {
-          profileVisReadbackBuf.mapAsync(GPUMapMode.READ).then(() => {
-            const arr = new Uint32Array(profileVisReadbackBuf.getMappedRange());
-            let v = 0;
-            for (let i = 1; i < arr.length; i += 4) v += arr[i];
-            profileVisReadbackBuf.unmap();
-            profileState.visCount = v;
-            profileVisPending = false;
-          }).catch(() => {
-            profileVisPending = false;
-          });
+          profileVisReadbackBuf.mapAsync(GPUMapMode.READ).then(onProfileVisMapped, onProfileVisError);
         }
       }
 
@@ -1340,7 +1381,11 @@ export async function main(adapter) {
             : ` · vis ${Math.round(profileState.visCount / 1e3)}K`)
           : '';
         const scaleLabel = settings.renderScale === 'Auto' ? `Auto ${AUTO_LEVELS[autoLevel].scale}x` : settings.renderScale;
-        profileHudEl.textContent = `GPU ${gpuStr} · CPU ${cpuStr} · ${fpsStr} FPS · ${canvas.width}x${canvas.height} (${scaleLabel})${visStr} · ${vramTier} (${maxBufLabel} ${featTags})`;
+        const nextHudText = `GPU ${gpuStr} · CPU ${cpuStr} · ${fpsStr} FPS · ${canvas.width}x${canvas.height} (${scaleLabel})${visStr} · ${vramTier} (${maxBufLabel} ${featTags})`;
+        if (nextHudText !== lastProfileHudText) {
+          profileHudEl.textContent = nextHudText;
+          lastProfileHudText = nextHudText;
+        }
       }
       requestAnimationFrame(frame);
     }

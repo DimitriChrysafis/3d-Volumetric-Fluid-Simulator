@@ -128,7 +128,6 @@ export class MLSMPMSimulator {
         });
         this.b6CountsBuffer = this._buffer('b6 counts buffer', this.numB6 * 4, STORAGE | COPY_DST);
         this.b6GroupSumsBuffer = this._buffer('b6 group sums vec4 buffer', 1024 * 16, STORAGE);
-        this.b6BinStartsBuffer = this._buffer('b6 bin starts buffer', this.numB6 * 4, STORAGE);
         this.b6IndirectBuffer = this._buffer('b6 indirect args', 32, STORAGE | INDIRECT | UNIFORM | COPY_DST);
         this.device.queue.writeBuffer(this.b6IndirectBuffer, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]));
         this.sortParamsBuffer = this._buffer('sort params buffer', 16, UNIFORM | COPY_DST);
@@ -572,10 +571,10 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             0: this.posBufs[idx], 4: this.b6CountsBuffer, 9: this.sortParamsBuffer,
         }));
         this.scanBlocksBindGroup = this._bindGroup(this.scanBlocksPipeline, {
-            4: this.b6CountsBuffer, 5: this.b6GroupSumsBuffer, 6: this.b6BinStartsBuffer, 9: this.sortParamsBuffer,
+            4: this.b6CountsBuffer, 5: this.b6GroupSumsBuffer, 9: this.sortParamsBuffer,
         });
         this.finalizeBinsBindGroup = this._bindGroup(this.finalizeBinsPipeline, {
-            4: this.b6CountsBuffer, 5: this.b6GroupSumsBuffer, 6: this.b6BinStartsBuffer,
+            4: this.b6CountsBuffer, 5: this.b6GroupSumsBuffer,
             7: this.activeBinsBuffer, 8: this.b6IndirectBuffer, 9: this.sortParamsBuffer,
         });
         this._rebuildScatterBindGroups();

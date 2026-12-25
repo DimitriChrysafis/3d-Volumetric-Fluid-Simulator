@@ -270,39 +270,87 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
 }`;
 
 export const blend=half=>`
-struct Mix {f:f32,dt:f32,voxel:f32,pad:f32}
+struct Mix {f:f32,dt:f32,voxel:f32,nActive:u32,nFill:u32,p0:u32,p1:u32,p2:u32}
 @group(0) @binding(0) var<uniform> m:Mix;
 @group(0) @binding(1) var samp:sampler;
 @group(0) @binding(2) var A:texture_3d<f32>;
 @group(0) @binding(3) var B:texture_3d<f32>;
 @group(0) @binding(4) var va:texture_3d<f32>;
 @group(0) @binding(5) var vb:texture_3d<f32>;
-@group(0) @binding(6) var da:texture_3d<u32>;
-@group(0) @binding(7) var db:texture_3d<u32>;
+@group(0) @binding(6) var<storage,read> activeList:array<u32>;
+@group(0) @binding(7) var<storage,read> fillList:array<u32>;
 @group(0) @binding(8) var out:texture_storage_3d<${half},write>;
-@group(0) @binding(9) var far:texture_storage_3d<r32uint,write>;
-@group(0) @binding(10) var flow:texture_storage_3d<rgba8snorm,write>;
-@compute @workgroup_size(8,8,1) fn main(@builtin(workgroup_id) g:vec3u,
-    @builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) j:u32) {
-  let k=min(textureLoad(da,g,0).r,textureLoad(db,g,0).r);
-  if(j==0u) {
-    textureStore(far,g,vec4u(max(k,1u)-1u,0,0,0));
-    textureStore(flow,g,mix(textureLoad(va,g,0),textureLoad(vb,g,0),m.f));
+@group(0) @binding(9) var flowOut:texture_storage_3d<rgba8snorm,write>;
+var<workgroup> vf:array<vec3f,27>;
+@compute @workgroup_size(4,4,4) fn flow(@builtin(global_invocation_id) g:vec3u) {
+  if(any(g>=textureDimensions(va))) {return;}
+  textureStore(flowOut,g,mix(textureLoad(va,g,0),textureLoad(vb,g,0),m.f));
+}
+@compute @workgroup_size(8,8,1) fn fill(@builtin(workgroup_id) wg:vec3u,
+    @builtin(num_workgroups) nw:vec3u,@builtin(local_invocation_id) l:vec3u) {
+  let w=wg.x+wg.y*nw.x;
+  if(w>=m.nFill) {return;}
+  let packed=fillList[w];
+  let idx=packed>>1u;
+  let b=textureDimensions(va);
+  let t=idx/b.x;
+  let base=vec3u(idx%b.x,t%b.y,t/b.y)*8u+l;
+  let val=vec4f(select(-8.0,8.0,(packed&1u)!=0u),0.0,0.0,0.0);
+  for(var z=0u;z<8u;z++) {textureStore(out,base+vec3u(0u,0u,z),val);}
+}
+@compute @workgroup_size(8,8,1) fn main(@builtin(workgroup_id) wg:vec3u,
+    @builtin(num_workgroups) nw:vec3u,@builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) j:u32) {
+  let w=wg.x+wg.y*nw.x;
+  if(w>=m.nActive) {return;}
+  let idx=activeList[w];
+  let b=textureDimensions(va);
+  let t=idx/b.x;
+  let g=vec3u(idx%b.x,t%b.y,t/b.y);
+  let n=vec3f(textureDimensions(A));
+  let invN=1.0/n;
+  if(j<27u) {
+    let scale=25.4*m.dt/m.voxel*invN;
+    let c=clamp(vec3i(g)+vec3i(i32(j%3u)-1,i32((j/3u)%3u)-1,i32(j/9u)-1),vec3i(0),vec3i(b)-1);
+    vf[j]=mix(textureLoad(va,c,0).xyz,textureLoad(vb,c,0).xyz,m.f)*scale;
   }
+  workgroupBarrier();
+  let ix=l.x>>2u;
+  let iy=l.y>>2u;
+  let wx=(f32(l.x)-3.5)*0.125+f32(1u-ix);
+  let wy=(f32(l.y)-3.5)*0.125+f32(1u-iy);
+  let bxy=ix+3u*iy;
+  let vPrev=mix(mix(vf[bxy],vf[bxy+1u],wx),mix(vf[bxy+3u],vf[bxy+4u],wx),wy);
+  let vCurr=mix(mix(vf[bxy+9u],vf[bxy+10u],wx),mix(vf[bxy+12u],vf[bxy+13u],wx),wy);
+  let vNext=mix(mix(vf[bxy+18u],vf[bxy+19u],wx),mix(vf[bxy+21u],vf[bxy+22u],wx),wy);
   let base=g*8u+l;
-  if(k>2u) {
-    let v=textureLoad(A,g*8u,0);
-    for(var z=0u;z<8u;z++) {textureStore(out,base+vec3u(0,0,z),v);}
+  let mf=m.f;
+  if(all(vPrev==vec3f(0.0))&&all(vCurr==vec3f(0.0))&&all(vNext==vec3f(0.0))) {
+    for(var z=0u;z<8u;z++) {
+      let p=base+vec3u(0u,0u,z);
+      textureStore(out,p,vec4f(mix(textureLoad(A,p,0).r,textureLoad(B,p,0).r,mf),0.0,0.0,0.0));
+    }
     return;
   }
-  let n=vec3f(textureDimensions(A));
-  for(var z=0u;z<8u;z++) {
-    let p=base+vec3u(0,0,z);
-    let x=(vec3f(p)+0.5)/n;
-    let v=mix(textureSampleLevel(va,samp,x,0.0).xyz,textureSampleLevel(vb,samp,x,0.0).xyz,m.f)*25.4*m.dt/m.voxel/n;
-    let a=textureSampleLevel(A,samp,x-v*m.f,0.0).r;
-    let b=textureSampleLevel(B,samp,x+v*(1.0-m.f),0.0).r;
-    textureStore(out,p,vec4f(mix(a,b,m.f),0,0,0));
+  let omf=1.0-mf;
+  let d0=(vCurr-vPrev)*0.125;
+  var v=vPrev+d0*4.5;
+  for(var z=0u;z<4u;z++) {
+    let p=base+vec3u(0u,0u,z);
+    let x=(vec3f(p)+0.5)*invN;
+    let a=textureSampleLevel(A,samp,x-v*mf,0.0).r;
+    let bval=textureSampleLevel(B,samp,x+v*omf,0.0).r;
+    textureStore(out,p,vec4f(mix(a,bval,mf),0.0,0.0,0.0));
+    v+=d0;
+  }
+  let d1=(vNext-vCurr)*0.125;
+  v=vCurr+d1*0.5;
+  for(var z=4u;z<8u;z++) {
+    let p=base+vec3u(0u,0u,z);
+    let x=(vec3f(p)+0.5)*invN;
+    let a=textureSampleLevel(A,samp,x-v*mf,0.0).r;
+    let bval=textureSampleLevel(B,samp,x+v*omf,0.0).r;
+    textureStore(out,p,vec4f(mix(a,bval,mf),0.0,0.0,0.0));
+    v+=d1;
   }
 }`;
 
@@ -443,8 +491,9 @@ fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
       let out=boxOut(o,d);
       let gate=panels(o,d,out.w,-1.0);
       let water=crossing(o,d,select(out.w,gate,gate>=0.0),select(1.0,-1.0,inside));
-      var tb=bodyMarch(o,d,water.y);
-      if(tb<0.0&&gate>=0.0&&gate<=water.y) {tb=gate;}
+      let wEnd=select(water.y,water.x,water.x>=0.0);
+      var tb=bodyMarch(o,d,wEnd);
+      if(tb<0.0&&gate>=0.0&&gate<=wEnd) {tb=gate;}
       let t=select(water.x,-1.0,tb>=0.0);
       let len=select(select(out.w,tb,tb>=0.0),t,t>=0.0);
       if(inside) {
@@ -753,7 +802,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:vec4f,spread:f32)->Hit {
         alive=false;
       } else if(e.w<0.0) {
         color+=thr*world(o,d,0.0,300.0);
-        if(first&&d.y<0.0) {depth=-o.y/d.y;}
+        if(first) {if(d.y<0.0) {depth=select(0.0,depth,depth<1e4)-o.y/d.y;} else {depth=1e4;}}
         alive=false;
       } else {
         o+=d*e.w;
@@ -794,7 +843,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:vec4f,spread:f32)->Hit {
       let out=boxOut(o,d);
       let water=crossing(o,d,out.w,select(1.0,-1.0,inside));
       if(inside&&water.x==0.0&&water.y==0.0) {place=1;continue;}
-      let tb=solid(o,d,water.y);
+      let tb=solid(o,d,select(out.w,water.x,water.x>=0.0));
       let end=select(out.w,tb,tb>=0.0);
       let t=select(water.x,-1.0,tb>=0.0);
       let len=select(end,t,t>=0.0);
