@@ -1,11 +1,11 @@
-import * as code from './shaders.js?v=20261224a';
+import * as code from './shaders.js?v=20261225a';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
 const transient='TRANSIENT_ATTACHMENT' in GPUTextureUsage?GPUTextureUsage.TRANSIENT_ATTACHMENT:0;
 
 export async function renderer(canvas,meta,sky,shapes,adapter) {
-  let timing,half,f16,dev,ctx,format,dead=false;
+  let timing,half,f16,dev,ctx,format,dead=false,oom=false;
   const errors=[],levels=8;
   const cleanup=()=>{if(dead) return; dead=true; Promise.resolve(sky).then(s=>s?.close?.(),()=>{}); Promise.resolve(meta).catch(()=>{}); Promise.resolve(shapes).catch(()=>{}); dev?.destroy();};
   try {
@@ -26,7 +26,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       },
     }).then(d=>dead?(d.destroy(),null):(dev=d));
     [dev,meta]=await Promise.all([devP,meta]);
-    dev.onuncapturederror=e=>{if(dead) {e.preventDefault();return;} if(errors.length<64) errors.push(e.error.message);console.error(e.error.message);};
+    dev.onuncapturederror=e=>{if(dead) {e.preventDefault();return;} if(errors.length<64) errors.push(e.error.message);console.error(e.error.message);if(typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) oom=true;};
     ctx=canvas.getContext('webgpu');
     if(!ctx) throw Error('WebGPU canvas context unavailable.');
     format=navigator.gpu.getPreferredCanvasFormat();
@@ -54,7 +54,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const foamT=tex(fine,half,T|W);
   const cells=buffer(fine[0]*fine[1]*fine[2]*4,STORAGE|COPY_DST);
   const capacity=1<<21;
-  const drops=buffer(capacity*16,STORAGE);
+  const drops=buffer(capacity*32,STORAGE);
   const aliveBits=buffer((capacity>>5)*4,STORAGE|COPY_DST);
   const seen=buffer(16+capacity*4,STORAGE|COPY_DST|GPUBufferUsage.INDIRECT);
   dev.queue.writeBuffer(seen,0,new Uint32Array([0,1,0,0]));
@@ -149,6 +149,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     draw(module(code.show),'auto',[{format}]),
     skyReady,shapeReady,
   ]).catch(e=>{cleanup();throw e;});
+  if(oom) {cleanup();throw Error('Not enough graphics memory for this scene.');}
   pShrinkP=skyUp=skyReady=shapeReady=sky=shapes=adapter=null;
   const group=(layout,...r)=>dev.createBindGroup({layout,entries:r.map((v,binding)=>({binding,resource:v}))});
   const buf=buffer=>({buffer});

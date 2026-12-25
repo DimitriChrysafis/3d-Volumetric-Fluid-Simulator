@@ -3,7 +3,6 @@
 // - probe_cam_water       : 1-thread trilinear cell_mass density + gradient probe at camera position
 // - build_coarse          : Single-pass 16x16 Push-Down + Pull-Up pyramid inside ONE unified hiz buffer
 //                           (cover -> coarse -> super -> mega) + pure 4x4 coarse_fmin + pure 2x2 fmin2 + 2D bin_cull args
-// - finalize_survive_args : surviving[0] header + 2D prepare dispatch args from the bin_cull survivor count
 // - bake_foam_lut         : One-time 512x512 rgba8unorm periodic tileable foam LUT (Lw=30, Lf=20, exact HNF lattice wrap)
 
 override box_x: i32 = 228;
@@ -290,19 +289,10 @@ fn build_coarse(
     /*END_HIZ_REDUCE_BODY*/
 }
 
-// --- 3b. surviving[0] header + 2D prepare dispatch args (after bin_cull) ---
+// --- 3b. 2D prepare dispatch args ---
 @group(0) @binding(12) var<storage, read> survive_count_in: array<u32>;
 @group(0) @binding(13) var<storage, read_write> surviving_out: array<vec2<u32>>;
 @group(0) @binding(14) var<storage, read_write> survive_args: array<u32>;
-
-@compute @workgroup_size(1)
-fn finalize_survive_args() {
-    let n = min(survive_count_in[0], arrayLength(&surviving_out) - 1u);
-    surviving_out[0] = vec2<u32>(n, 0u);
-    survive_args[0] = min(n, 32768u);
-    survive_args[1] = (n + 32767u) / 32768u;
-    survive_args[2] = 1u;
-}
 
 @compute @workgroup_size(1)
 fn finalize_cand_args() {

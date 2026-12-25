@@ -1,4 +1,4 @@
-import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261224c';
+import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225a';
 
 // High-performance Dual-Mode Renderer (Particles Mode + Photorealistic SSFR Fluid Mode):
 // 1. Dynamic W x H pixel-center exact 6-level Hi-Z pyramid buffer (padW x padH: cover -> coarse -> super -> mega + coarse_fmin + fmin2)
@@ -50,7 +50,6 @@ export class FluidRenderer {
         this.visIdx = 0;
         this.visMarkIdx = 0;
         this.visValid = false;
-        this.visFrame = 0;
         this.visCarryActive = false;
         this.visBitsBufs = null;
     }
@@ -731,8 +730,8 @@ export class FluidRenderer {
                 ? Promise.resolve()
                 : new Promise((r) => {
                     const done = () => { this._wakeFluid = null; r(); };
-                    const id = (window.requestIdleCallback ?? setTimeout)(done, { timeout: 200 });
-                    this._wakeFluid = () => { (window.cancelIdleCallback ?? clearTimeout)(id); done(); };
+                    const id = window.requestIdleCallback ? requestIdleCallback(done, { timeout: 200 }) : setTimeout(done, 50);
+                    this._wakeFluid = () => { (window.requestIdleCallback ? cancelIdleCallback : clearTimeout)(id); done(); };
                 });
             const [ssfr, ssfrSmooth, prepareFluid] = await Promise.all([
                 loadShader('render/ssfr'), loadShader('render/ssfrSmooth'),
@@ -1232,14 +1231,13 @@ export class FluidRenderer {
     prepareCull(commandEncoder, numParticles, willSort = false, cameraChanged = false) {
         const d = this.cullParamsData;
         const markAll = !this.visValid || cameraChanged;
-        const visCtrl = (markAll ? 1 : 0) | ((this.visFrame & 15) << 1);
+        const visCtrl = markAll ? 1 : 0;
         if (d[0] !== numParticles || d[1] !== visCtrl) {
             d[0] = numParticles;
             d[1] = visCtrl;
             this.device.queue.writeBuffer(this.cullParamsBuffer, 0, d);
         }
         if (numParticles > 0) {
-            this.visFrame = (this.visFrame + 1) & 15;
             this.visCarryActive = !!(willSort && !markAll);
             this.visMarkIdx = this.visCarryActive ? 2 : this.visIdx;
             commandEncoder.clearBuffer(this.visBitsBufs[this.visIdx ^ 1]);

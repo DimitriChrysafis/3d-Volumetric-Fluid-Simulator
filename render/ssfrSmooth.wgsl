@@ -1,9 +1,3 @@
-// Tiled Compute SSFR Narrow-Range Filter + Fused H1+V1 (100% Core WebGPU):
-// 1. classify_tiles   : 16x16 per-tile max coarse stride from splat_depth vs bg_depth -> tile_mask + indirect active tile list
-// 2. smooth_h2        : active-tile indirect SMEM-staged horizontal coarse filter -> depth_b (r32f) + packed 4x u8 speed_buf_b
-// 3. smooth_v2        : active-tile indirect SMEM-staged vertical coarse filter (tile_mask guarded) -> depth_a + packed 4x u8 speed_buf_a
-// 4. smooth_hv1_fused : active-tile indirect 22x22 SMEM-staged fused H1+V1 fine filter (tile_mask guarded, !fastSmooth) -> depth_b
-
 struct SmoothParams {
     w: u32,
     h: u32,
@@ -47,10 +41,6 @@ fn rawFluidDepth(p: vec2i) -> f32 {
 fn fluid_splat_radius() -> f32 {
     return select(max(0.45, uniforms.half_size * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0);
 }
-
-// =========================================================================
-// 1. TILE CLASSIFICATION (16x16 tiles -> mask + active indirect list)
-// =========================================================================
 
 var<workgroup> wg_max_stride: atomic<u32>;
 
@@ -126,15 +116,40 @@ fn finalize_smooth_args() {
     comp_draw_args[11] = 0u;
 }
 
-// =========================================================================
-// 2 & 3. COARSE HORIZONTAL + VERTICAL NARROW-RANGE FILTER (SMEM STAGED)
-// =========================================================================
-
 var<workgroup> s_d: array<f32, 896>;
 var<workgroup> s_s: array<f32, 896>;
 var<workgroup> s_s_packed: array<u32, 56>;
 /*SMOOTH_PACK_DECL*/var<workgroup> s_pack: array<u32, 256>;
 const INV_CNT = array<u32, 5>(0u, 32768u, 16384u, 10923u, 8192u);/*END_SMOOTH_PACK_DECL*/
+
+fn coarse_tap(dv: f32, sv: f32, d0: f32, thr2: f32, neg_inv_2sr2: f32, log2_ws: f32) -> vec3f {
+    let dp = dv - d0;
+    let dp2 = dp * dp;
+    let w = select(0.0, exp2(dp2 * neg_inv_2sr2 + log2_ws), dp2 < thr2);
+    return vec3f(dp * w, sv * w, w);
+}
+
+fn packed_speed(y: u32, col: u32, shift: u32) -> f32 {
+    return f32((s_s_packed[(y & ~1u) | col] >> shift) & 255u);
+}
+
+fn pack_speed(lid: u32, lx: u32, ly: u32, px: i32, py: i32, in_bounds: bool, out_d: f32, out_s: f32) {
+    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x10000u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
+    workgroupBarrier();
+
+    if ((lx & 7u) == 0u && (ly & 1u) == 0u && in_bounds) {
+        var packed = 0u;
+        for (var b = 0u; b < 4u; b++) {
+            let bx = lx + b * 2u;
+            let q = s_pack[ly * 16u + bx] + s_pack[ly * 16u + bx + 1u]
+                  + s_pack[(ly + 1u) * 16u + bx] + s_pack[(ly + 1u) * 16u + bx + 1u];
+            let cnt = q >> 16u;
+            let v = (((q & 0xFFFFu) + (cnt >> 1u)) * INV_CNT[cnt]) >> 15u;
+            packed |= v << (b * 8u);
+        }
+        speed_out[(u32(py) >> 1u) * params.speed_row_words + (u32(px) >> 3u)] = packed;
+    }/*END_SMOOTH_PACK_BODY*/
+}
 
 @compute @workgroup_size(256)
 fn smooth_h2(
@@ -200,46 +215,25 @@ fn smooth_h2(
             let o2 = stride * 2u;
             let o3 = stride * 3u;
             let o4 = stride * 4u;
-            var sum_dd = 0.0;
-            var sum_s = s_s[c_idx];
-            var sum_w = 1.0;
-            var dp: f32;
-            var dp2: f32;
-            var w: f32;
-            var ti: u32;
+            var acc = vec3f(0.0, s_s[c_idx], 1.0);
+            acc += coarse_tap(s_d[c_idx + o1], s_s[c_idx + o1], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[0]);
+            acc += coarse_tap(s_d[c_idx - o1], s_s[c_idx - o1], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[0]);
+            acc += coarse_tap(s_d[c_idx + o2], s_s[c_idx + o2], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[1]);
+            acc += coarse_tap(s_d[c_idx - o2], s_s[c_idx - o2], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[1]);
+            acc += coarse_tap(s_d[c_idx + o3], s_s[c_idx + o3], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[2]);
+            acc += coarse_tap(s_d[c_idx - o3], s_s[c_idx - o3], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[2]);
+            acc += coarse_tap(s_d[c_idx + o4], s_s[c_idx + o4], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[3]);
+            acc += coarse_tap(s_d[c_idx - o4], s_s[c_idx - o4], d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[3]);
 
-            ti = c_idx + o1; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx - o1; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx + o2; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx - o2; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx + o3; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx - o3; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx + o4; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-            ti = c_idx - o4; dp = s_d[ti] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += s_s[ti] * w; sum_w += w;
-
-            let inv_w = 1.0 / sum_w;
-            let coverage = mix(1.0, smoothstep(2.4, 5.7, sum_w), smoothstep(36.0, 60.0, d0));
-            out_d = d0 + sum_dd * inv_w + 0.72 * r_world * (1.0 - coverage);
-            out_s = sum_s * inv_w * mix(0.55, 1.0, coverage);
+            let inv_w = 1.0 / acc.z;
+            let coverage = mix(1.0, smoothstep(2.4, 5.7, acc.z), smoothstep(36.0, 60.0, d0));
+            out_d = d0 + acc.x * inv_w + 0.72 * r_world * (1.0 - coverage);
+            out_s = acc.y * inv_w * mix(0.55, 1.0, coverage);
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_d, 0.0, 0.0, 0.0));
     }
 
-    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x10000u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
-    workgroupBarrier();
-
-    if ((lx & 7u) == 0u && (ly & 1u) == 0u && in_bounds) {
-        var packed = 0u;
-        for (var b = 0u; b < 4u; b++) {
-            let bx = lx + b * 2u;
-            let q = s_pack[ly * 16u + bx] + s_pack[ly * 16u + bx + 1u]
-                  + s_pack[(ly + 1u) * 16u + bx] + s_pack[(ly + 1u) * 16u + bx + 1u];
-            let cnt = q >> 16u;
-            let v = (((q & 0xFFFFu) + (cnt >> 1u)) * INV_CNT[cnt]) >> 15u;
-            packed |= v << (b * 8u);
-        }
-        speed_out[(u32(py) >> 1u) * params.speed_row_words + (u32(px) >> 3u)] = packed;
-    }/*END_SMOOTH_PACK_BODY*/
+    pack_speed(lid, lx, ly, px, py, in_bounds, out_d, out_s);
 }
 
 @compute @workgroup_size(256)
@@ -332,51 +326,26 @@ fn smooth_v2(
             let o2 = stride * 2u;
             let o3 = stride * 3u;
             let o4 = stride * 4u;
-            var sum_dd = 0.0;
-            var sum_s = f32((s_s_packed[(cy & ~1u) | s_col] >> s_shift) & 255u);
-            var sum_w = 1.0;
-            var dp: f32;
-            var dp2: f32;
-            var w: f32;
-            var ty_i: u32;
+            var acc = vec3f(0.0, packed_speed(cy, s_col, s_shift), 1.0);
+            acc += coarse_tap(s_d[(cy + o1) * 16u + lx], packed_speed(cy + o1, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[0]);
+            acc += coarse_tap(s_d[(cy - o1) * 16u + lx], packed_speed(cy - o1, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[0]);
+            acc += coarse_tap(s_d[(cy + o2) * 16u + lx], packed_speed(cy + o2, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[1]);
+            acc += coarse_tap(s_d[(cy - o2) * 16u + lx], packed_speed(cy - o2, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[1]);
+            acc += coarse_tap(s_d[(cy + o3) * 16u + lx], packed_speed(cy + o3, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[2]);
+            acc += coarse_tap(s_d[(cy - o3) * 16u + lx], packed_speed(cy - o3, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[2]);
+            acc += coarse_tap(s_d[(cy + o4) * 16u + lx], packed_speed(cy + o4, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[3]);
+            acc += coarse_tap(s_d[(cy - o4) * 16u + lx], packed_speed(cy - o4, s_col, s_shift), d0, thr2, neg_inv_2sr2, LOG2_WS_COARSE[3]);
 
-            ty_i = cy + o1; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy - o1; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[0]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy + o2; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy - o2; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[1]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy + o3; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy - o3; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[2]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy + o4; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-            ty_i = cy - o4; dp = s_d[ty_i * 16u + lx] - d0; dp2 = dp * dp; w = select(0.0, exp2(dp2 * neg_inv_2sr2 + LOG2_WS_COARSE[3]), dp2 < thr2); sum_dd += dp * w; sum_s += f32((s_s_packed[(ty_i & ~1u) | s_col] >> s_shift) & 255u) * w; sum_w += w;
-
-            let inv_w = 1.0 / sum_w;
-            let coverage = mix(1.0, smoothstep(2.4, 5.7, sum_w), smoothstep(36.0, 60.0, d0));
-            out_d = d0 + sum_dd * inv_w + 0.72 * r_world * (1.0 - coverage);
-            out_s = sum_s * inv_w * mix(0.55 / 255.0, 1.0 / 255.0, coverage);
+            let inv_w = 1.0 / acc.z;
+            let coverage = mix(1.0, smoothstep(2.4, 5.7, acc.z), smoothstep(36.0, 60.0, d0));
+            out_d = d0 + acc.x * inv_w + 0.72 * r_world * (1.0 - coverage);
+            out_s = acc.y * inv_w * mix(0.55 / 255.0, 1.0 / 255.0, coverage);
         }
         textureStore(depth_out, vec2i(px, py), vec4f(out_d, 0.0, 0.0, 0.0));
     }
 
-    /*SMOOTH_PACK_BODY*/s_pack[lid] = select(0u, 0x10000u | u32(round(clamp(out_s, 0.0, 1.0) * 255.0)), in_bounds && out_d <= 9e4);
-    workgroupBarrier();
-
-    if ((lx & 7u) == 0u && (ly & 1u) == 0u && in_bounds) {
-        var packed = 0u;
-        for (var b = 0u; b < 4u; b++) {
-            let bx = lx + b * 2u;
-            let q = s_pack[ly * 16u + bx] + s_pack[ly * 16u + bx + 1u]
-                  + s_pack[(ly + 1u) * 16u + bx] + s_pack[(ly + 1u) * 16u + bx + 1u];
-            let cnt = q >> 16u;
-            let v = (((q & 0xFFFFu) + (cnt >> 1u)) * INV_CNT[cnt]) >> 15u;
-            packed |= v << (b * 8u);
-        }
-        speed_out[(u32(py) >> 1u) * params.speed_row_words + (u32(px) >> 3u)] = packed;
-    }/*END_SMOOTH_PACK_BODY*/
+    pack_speed(lid, lx, ly, px, py, in_bounds, out_d, out_s);
 }
-
-// =========================================================================
-// 4. FUSED H1 + V1 FINE NARROW-RANGE FILTER (22x22 -> 16x22 -> 16x16 SMEM)
-// =========================================================================
 
 var<workgroup> s_d22: array<f32, 484>;
 var<workgroup> s_h1: array<f32, 352>;

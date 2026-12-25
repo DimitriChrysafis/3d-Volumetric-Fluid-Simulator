@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261224c';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261224c';
-import { FluidRenderer } from './render/fluidRender.js?v=20261224c';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261224c';
+import { Camera } from './camera.js?v=20261225a';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261225a';
+import { FluidRenderer } from './render/fluidRender.js?v=20261225a';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader, createAutoGovernor, isCameraMoving } from './common.js?v=20261225a';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -35,7 +35,7 @@ function canvasLimits(device, gpuCaps) {
   const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal)
     ? 'High'
     : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal ? 'Mid' : 'Compact');
-  return { maxSingleBuf, maxDim, vramTier, isMobile: gpuCaps.isMobile };
+  return { maxSingleBuf, maxDim, vramTier };
 }
 
 function computeCanvasBackingSize(canvas, limits, scaleMode, autoScale = 1.0) {
@@ -114,6 +114,9 @@ async function init(adapter) {
     console.error('[WebGPU]', msg);
     window.__wgpuErrors = window.__wgpuErrors || [];
     if (window.__wgpuErrors.length < 6) window.__wgpuErrors.push(msg);
+    if (typeof GPUOutOfMemoryError !== 'undefined' && ev.error instanceof GPUOutOfMemoryError) {
+      device.__oom = true;
+    }
   });
 
   const hasSubgroups = device.features.has('subgroups');
@@ -331,7 +334,10 @@ export async function main(adapter) {
     const camera = new Camera(canvas);
 
     let started = false, rafId = 0, fluidWarmTimer = 0, lost = false, captureMode = false, pendingResize = false, wakeSkip = true;
-    const needsLoop = () => !settings.isPaused || pendingResize || pausedRenderDirty || blocksDirty || renderUniformsDirty || sceneVisualDirty || isCameraMoving(camera) || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid) || canvas.width !== renderer.texW || canvas.height !== renderer.texH;
+    const needsLoop = () => !settings.isPaused || pendingResize || pausedRenderDirty
+      || blocksDirty || renderUniformsDirty || sceneVisualDirty || isCameraMoving(camera)
+      || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid)
+      || canvas.width !== renderer.texW || canvas.height !== renderer.texH;
     const scheduleFrame = () => { if (started && !rafId && !lost && !captureMode && !document.hidden) rafId = requestAnimationFrame(frame); };
     const stopFrame = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; wakeSkip = true; } };
 
@@ -799,7 +805,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new (await import('./profiler.js?v=20261216b')).GpuProfiler(device, true, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261225a')).GpuProfiler(device, true, passTimingEnabled)
       : null;
 
     const profileState = {
@@ -1286,6 +1292,18 @@ export async function main(adapter) {
     let lastTime = performance.now();
     let prevRawMs = lastTime;
     let framesInFlight = 0;
+    const onOom = () => {
+      if (lost) return;
+      clearTimeout(fluidWarmTimer);
+      renderer.disposed = true;
+      lost = true;
+      stopFrame();
+      fail(new Error('Not enough graphics memory for this scene.'));
+    };
+    device.addEventListener('uncapturederror', (ev) => {
+      if (typeof GPUOutOfMemoryError !== 'undefined' && ev.error instanceof GPUOutOfMemoryError) onOom();
+    });
+    if (device.__oom) { onOom(); return; }
     device.lost.then((info) => {
       if (lost) return;
       clearTimeout(fluidWarmTimer);

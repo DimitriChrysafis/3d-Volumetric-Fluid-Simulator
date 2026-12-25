@@ -1,6 +1,6 @@
-import { Camera } from '../camera.js?v=20261224c';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261224c';
-import { renderer } from './gpu.js?v=20261224a';
+import { Camera } from '../camera.js?v=20261225a';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261225a';
+import { renderer } from './gpu.js?v=20261225a';
 
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
@@ -10,7 +10,7 @@ const scene={
 }[query.get('scene')];
 const boot=window.__waveBoot;
 delete window.__waveBoot;
-const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261224b',import.meta.url),{type:'module'});
+const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225a',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
@@ -292,7 +292,7 @@ function panel() {
 }
 try {
   skyP=boot?.skyP;
-  if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Chrome.');
+  if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
   if(boot?.workerError) throw Error('Could not load decode.js');
   note('Loading');
   let s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
@@ -312,6 +312,7 @@ try {
   const rawLook=gpu.look;
   gpu.look=v=>{rawLook(v);idle=0;wake();};
   gpu.dev.lost.then(e=>fail(e.message||'The graphics device was lost. Reload the page.'));
+  gpu.dev.addEventListener('uncapturederror',e=>{if(typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.');});
   const untouched=!isCameraMoving(camera)&&!camera.isDragging&&!camera.isPanning&&!camera._touchN&&camera.mode==='orbit';
   resize();
   if(untouched) home();

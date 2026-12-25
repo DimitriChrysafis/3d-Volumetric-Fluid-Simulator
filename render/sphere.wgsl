@@ -253,8 +253,13 @@ fn mark_bins(
             let wi = w0 + lid;
             var w = 0u;
             if (wi < num_words) { w = vis_bits[wi]; }
+            if (w != 0u) {
+                atomicStore(&wg_any, 1u);
+                let base_r = uniforms.half_size;
+                let rad = select(base_r, select(max(0.45, base_r * 1.50), uniforms.sphere_size, uniforms.sphere_size > 0.0), uniforms.fluid_style != 0u);
+                if (rad < 0.52) { w |= 0x55555555u; } else if (rad < 0.65) { w |= 0x11111111u; }
+            }
             wg_w[lid] = w;
-            if (w != 0u) { atomicStore(&wg_any, 1u); }
         }
         workgroupBarrier();
         let steps = select(0u, 4u, atomicLoad(&wg_any) != 0u);

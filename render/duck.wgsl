@@ -1,8 +1,3 @@
-// High-performance local-space instanced 3D rubber duck SDF renderer.
-// - Tight AABB + hoisted Ellipsoid+Sphere bounding hull + back-face t_exit + Reverse-Z depth clamp
-// - Division-free sdEllipsoidInv & smin_d with squared-distance guards + fused analytic gradient/material
-// - Shared closed-form Euler VS helper across vs/vs_restore (1.00 bit-exact bounds, P*(V*pos))
-
 struct Duck {
     pos: vec3f,
     yaw: f32,
@@ -30,7 +25,6 @@ struct VsOut {
     @location(6) @interpolate(flat) light_b_irez: vec4f,
 }
 
-// Verified exact tight local bounding box enclosing all 7 rubber duck primitives + smin fillets (-14.4% frags)
 const DUCK_BCENTER: vec3f = vec3f(0.0, 0.31, -0.01);
 const DUCK_BHALF: vec3f = vec3f(0.89, 0.90, 1.33);
 
@@ -150,14 +144,12 @@ fn sdEllipsoidInv(p: vec3f, inv_r: vec3f) -> f32 {
     return (k0_sq - sqrt(k0_sq)) * inverseSqrt(max(dot(p2, p2), 1e-8));
 }
 
-// Precomputed inverse radii for zero divisions in SDF loop!
 const INV_BODY: vec3f = vec3f(1.3157895, 1.7857143, 1.0416667);
 const INV_TAIL: vec3f = vec3f(3.125,     3.5714286, 2.3809524);
 const INV_WING: vec3f = vec3f(4.1666667, 2.9411765, 1.7857143);
 const INV_BTOP: vec3f = vec3f(3.8461538, 8.3333333, 3.3333333);
 const INV_BBOT: vec3f = vec3f(4.7619048, 11.111111, 4.1666667);
 
-// Distance-only SDF with bit-exact squared dot() guards
 fn evalDuckDist(q: vec3f) -> f32 {
     var body_all = sdEllipsoidInv(q - vec3f(0.0, -0.02, -0.05), INV_BODY);
 
@@ -234,7 +226,7 @@ fn smin_g(a: SdfGrad, b: SdfGrad, k: f32, inv_2k: f32) -> SdfGrad {
     return SdfGrad(mix(b.d, a.d, h) - k * h * (1.0 - h), mix(b.g, a.g, h));
 }
 
-// Fused exact analytic normal + material part (0 = body, 1 = beak, 2 = eye)
+// part: 0 = body, 1 = beak, 2 = eye
 fn evalDuckHit(q: vec3f) -> DuckHit {
     var body = sdgEllipsoidInv(q - vec3f(0.0, -0.02, -0.05), INV_BODY);
 
@@ -301,14 +293,14 @@ struct DuckOut {
     @builtin(frag_depth) frag_depth: f32,
 }
 
-fn evalDuckFragment(input: VsOut) -> DuckOut {
+@fragment
+fn fs(input: VsOut) -> DuckOut {
     let ro_l = input.ro_c2.xyz;
     let to_q = input.q_pos - ro_l;
     let t_exit = length(to_q);
     if (!(t_exit > 1e-7)) { discard; }
     let rd_l = to_q / t_exit;
 
-    // Exact Ellipsoid+Sphere bounding hull union
     let inv_re = vec3f(input.albedo_irex.w, input.light_a_irey.w, input.light_b_irez.w);
     let oc1_s = (ro_l - vec3f(0.0, 0.08, -0.26)) * inv_re;
     let rd_s = rd_l * inv_re;
@@ -343,7 +335,6 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     let vz_dir = dot(input.vz_c1.xyz, rd_l);
     if (!(vz_dir < 0.0) || !(vz_dir * t_end < -0.5)) { discard; }
 
-    // Early-Z reject & Reverse-Z t_end clamp against cached static scene depth
     let bg_hw = textureLoad(cached_depth_tex, vec2i(input.pos.xy), 0);
     let p22 = uniforms.projection_matrix[2][2];
     let p32 = uniforms.projection_matrix[3][2];
@@ -400,14 +391,14 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
     var spec: f32;
     if (part == 1u) {
         albedo = vec3f(0.98, 0.40, 0.06);
-        spec = (h32 * h32) * 0.65; // nh^64
+        spec = (h32 * h32) * 0.65;
     } else if (part == 2u) {
         albedo = vec3f(0.04, 0.04, 0.06);
         let h45 = (h32 * h8 * h4) * nh;
         let h90 = h45 * h45;
-        spec = (h90 * h90) * 1.6; // nh^180
+        spec = (h90 * h90) * 1.6;
     } else {
-        spec = (h32 * h16) * 0.55; // nh^48
+        spec = (h32 * h16) * 0.55;
     }
 
     let om = 1.0 - clamp(dot(n_loc, view_dir), 0.0, 1.0);
@@ -419,11 +410,6 @@ fn evalDuckFragment(input: VsOut) -> DuckOut {
 
     let frag_depth = -p22 - p32 / vz;
     return DuckOut(vec4f(col, 1.0), frag_depth);
-}
-
-@fragment
-fn fs(input: VsOut) -> DuckOut {
-    return evalDuckFragment(input);
 }
 
 @vertex

@@ -1,4 +1,4 @@
-import { renderUniformsViews } from './common.js?v=20261224c'
+import { renderUniformsViews } from './common.js?v=20261225a'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
 const DEFAULT_FLY_SPEED = 140.0;
@@ -227,33 +227,13 @@ export class Camera {
             const t = event.targetTouches;
             if (!this._touchN || !t.length) return;
             event.preventDefault();
-            let n, x, y, d;
-            if (t.length === 1) {
-                n = 1;
-                x = t[0].clientX;
-                y = t[0].clientY;
-                d = 0;
-            } else {
-                const t0 = t[0], t1 = t[1];
-                n = 2;
-                x = (t0.clientX + t1.clientX) * 0.5;
-                y = (t0.clientY + t1.clientY) * 0.5;
-                d = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-            }
-            if (n !== this._touchN) {
-                this._touchN = n;
-                this._touchX = x;
-                this._touchY = y;
-                this._touchD = d;
-                return;
-            }
-            const dx = x - this._touchX;
-            const dy = y - this._touchY;
-            const prevD = this._touchD;
-            this._touchX = x;
-            this._touchY = y;
-            this._touchD = d;
-            if (n === 1) {
+            const prevN = this._touchN, prevX = this._touchX, prevY = this._touchY, prevD = this._touchD;
+            setTouch(t);
+            if (this._touchN !== prevN) return;
+            const dx = this._touchX - prevX;
+            const dy = this._touchY - prevY;
+            const d = this._touchD;
+            if (this._touchN === 1) {
                 if (dx !== 0 || dy !== 0) look(dx, dy);
             } else if (this.mode !== 'fly') {
                 let zoomed = false;
@@ -290,10 +270,7 @@ export class Camera {
             if (locked && this.mode !== 'fly') { this.exitFlyLock(); return; }
             if (locked === this.isLocked) return;
             this.isLocked = locked;
-            this.isDragging = false;
-            this.isPanning = false;
-            this._touchN = 0;
-            this._grabbed = false;
+            this._resetPointer();
             if (locked) {
                 this.focusCanvas();
                 this._ignoreMoveEvents = 2;
@@ -330,8 +307,8 @@ export class Camera {
                 this.focusCanvas();
             }
 
-            if (NAV_KEYS.has(event.code) && onControl(event)) return;
             if (NAV_KEYS.has(event.code)) {
+                if (onControl(event)) return;
                 event.preventDefault();
                 if (this.isLocked || this.mode === 'fly') {
                     event.stopPropagation();
@@ -349,10 +326,7 @@ export class Camera {
         }, true);
 
         const handleFocusLoss = () => {
-            this.isDragging = false;
-            this.isPanning = false;
-            this._touchN = 0;
-            this._grabbed = false;
+            this._resetPointer();
             this.clearKeys();
             this.velocity.fill(0);
             if (this.mode === 'fly') this._notifyState();
@@ -362,6 +336,13 @@ export class Camera {
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) handleFocusLoss();
         });
+    }
+
+    _resetPointer() {
+        this.isDragging = false;
+        this.isPanning = false;
+        this._touchN = 0;
+        this._grabbed = false;
     }
 
     _notifyState() {
@@ -481,10 +462,7 @@ export class Camera {
         this.mode = next;
         this.velocity.fill(0);
         this.clearKeys();
-        this.isDragging = false;
-        this.isPanning = false;
-        this._touchN = 0;
-        this._grabbed = false;
+        this._resetPointer();
 
         if (next === 'orbit') {
             this.exitFlyLock();
@@ -531,10 +509,7 @@ export class Camera {
         this.currentDistance = Math.max(this.minDistance, Math.min(this.maxDistance, initDistance));
         this.velocity.fill(0);
         this.clearKeys();
-        this.isDragging = false;
-        this.isPanning = false;
-        this._touchN = 0;
-        this._grabbed = false;
+        this._resetPointer();
 
         this.setProjection(canvasElement, fov);
         this.syncFlyFromOrbit();
@@ -621,9 +596,9 @@ export class Camera {
         const px = p[0], py = p[1], pz = p[2];
         const iv = this._invView;
         if (
-            iv[0] === Math.fround(rx) && iv[1] === 0 && iv[2] === Math.fround(rz) && iv[3] === 0 &&
-            iv[4] === Math.fround(ux) && iv[5] === Math.fround(uy) && iv[6] === Math.fround(uz) && iv[7] === 0 &&
-            iv[8] === Math.fround(bx) && iv[9] === Math.fround(by) && iv[10] === Math.fround(bz) && iv[11] === 0 &&
+            iv[0] === Math.fround(rx) && iv[2] === Math.fround(rz) &&
+            iv[4] === Math.fround(ux) && iv[5] === Math.fround(uy) && iv[6] === Math.fround(uz) &&
+            iv[8] === Math.fround(bx) && iv[9] === Math.fround(by) && iv[10] === Math.fround(bz) &&
             iv[12] === Math.fround(px) && iv[13] === Math.fround(py) && iv[14] === Math.fround(pz) && iv[15] === 1
         ) return;
 

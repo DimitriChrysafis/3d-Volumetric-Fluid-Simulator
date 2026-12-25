@@ -3,12 +3,9 @@ export class GpuProfiler {
         this.device = device;
         this.enabled = !!(enabled && device?.features?.has('timestamp-query'));
         this.splitPasses = this.enabled && !!splitPasses;
-        this.maxPasses = maxPasses;
         this.maxQueries = maxPasses * 2;
         this.onSample = null;
         this.recording = false;
-        this.pending = false;
-        this.pendingCount = 0;
         this.epoch = 0;
         this.cursor = 0;
         this.passes = {};
@@ -157,8 +154,6 @@ export class GpuProfiler {
         this.recording = false;
         slot.pending = true;
         slot.epoch = this.epoch;
-        this.pendingCount++;
-        this.pending = true;
         slot.buf.mapAsync(GPUMapMode.READ, 0, slot.cursor * 8).then(slot.onMapped, slot.onError);
     }
 
@@ -197,21 +192,13 @@ export class GpuProfiler {
             }
         } finally {
             slot.buf.unmap();
-            if (slot.pending) {
-                slot.pending = false;
-                this.pendingCount--;
-                this.pending = this.pendingCount > 0;
-            }
+            slot.pending = false;
         }
         if (updated && this.onSample) this.onSample(this);
     }
 
     _onSlotError(slot) {
-        if (slot.pending) {
-            slot.pending = false;
-            this.pendingCount--;
-            this.pending = this.pendingCount > 0;
-        }
+        slot.pending = false;
     }
 
     resetStats() {

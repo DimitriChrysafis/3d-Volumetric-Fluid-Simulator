@@ -30,5 +30,5 @@ The river used `36.4 B/particle` and passed the 3,200-frame growth test. All 10 
 - Click the giant mother duck or press `U` to drop a flock of ducks
 - `F` toggles Fluid Render mode
 - `S` toggles Slow Mode (continuous full-FPS time scale)
-- `P` toggles pause, `R` resets the river (keeping planks in place)
-- Use the top-right panel for slope (`0-50°`), slow mode speed, particle radius, lighting, and camera mode
+- `A` adds 1M particles, `V` switches between orbit and fly, `P` toggles pause, `R` resets the river (keeping planks in place)
+- Use the top-right panel for render scale (defaults to Auto), fast smooth, slope (`0-50°`), slow mode speed, particle radius, lighting, and camera mode

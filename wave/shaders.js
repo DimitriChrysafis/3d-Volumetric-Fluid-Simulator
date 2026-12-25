@@ -14,20 +14,6 @@ const INV_2HALF=${f(0.5/meta.half)};
 const TWO_HALF=${f(2*meta.half)};
 struct Body {m0:vec4f,m1:vec4f,m2:vec4f,center:vec4f,rest:vec4f,color:vec4f}
 struct Drop {pos:vec3f,life:f32,vel:vec3f,kind:f32}
-fn packDrop(d:Drop)->vec4u {
-  let q=vec3u(clamp(d.pos/(S.tank.xyz+vec3f(0,9,0)),vec3f(0),vec3f(1))*vec3f(262143.0,131071.0,65535.0)+0.5);
-  let l=clamp(u32(round(d.life*8191.0)),1u,8191u);
-  return vec4u(q.x|((q.y&0x3fffu)<<18u),(q.y>>14u)|(q.z<<3u)|(l<<19u),pack2x16float(d.vel.xy),pack2x16float(vec2f(d.vel.z,d.kind)));
-}
-fn unpackDrop(p:vec4u)->Drop {
-  let qx=p.x&0x3ffffu;
-  let qy=(p.x>>18u)|((p.y&7u)<<14u);
-  let qz=(p.y>>3u)&0xffffu;
-  let pos=vec3f(f32(qx)*(1.0/262143.0),f32(qy)*(1.0/131071.0),f32(qz)*(1.0/65535.0))*(S.tank.xyz+vec3f(0,9,0));
-  let vxy=unpack2x16float(p.z);
-  let vzk=unpack2x16float(p.w);
-  return Drop(pos,f32(p.y>>19u)*(1.0/8191.0),vec3f(vxy,vzk.x),vzk.y);
-}
 struct Step {dt:f32,births:u32,copies:u32,head:u32,capacity:u32,seed:u32,count:u32}
 struct Scene {
   eye:vec4f, right:vec4f, up:vec4f, front:vec4f,
@@ -282,9 +268,8 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
   for(var u=0u;u<8u;u++) {s=fma(v[u],basis[x*8u+u],s);}
   return s;
 }
-@compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) g:vec3u,@builtin(num_workgroups) n:vec3u,
-    @builtin(local_invocation_id) l:vec3u) {
-  let i=table[g.x+n.x*(g.y+n.y*g.z)];
+@compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) l:vec3u) {
+  let i=table[g.x+${meta.field[0]/8}u*(g.y+${meta.field[1]/8}u*g.z)];
   var v:array<f32,8>;
   if(i>=0) {
     for(var z=0u;z<8u;z++) {
@@ -311,7 +296,7 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
 }`;
 
 export const blend=half=>`
-struct Mix {f:f32,dt:f32,voxel:f32,nActive:u32,nFill:u32,p0:u32,p1:u32,p2:u32}
+struct Mix {f:f32,dt:f32,voxel:f32,nActive:u32,nFill:u32}
 @group(0) @binding(0) var<uniform> m:Mix;
 @group(0) @binding(1) var samp:sampler;
 @group(0) @binding(2) var A:texture_3d<f32>;
@@ -327,9 +312,8 @@ var<workgroup> vf:array<vec3f,27>;
   if(any(g>=textureDimensions(va))) {return;}
   textureStore(flowOut,g,mix(textureLoad(va,g,0),textureLoad(vb,g,0),m.f));
 }
-@compute @workgroup_size(8,8,1) fn fill(@builtin(workgroup_id) wg:vec3u,
-    @builtin(num_workgroups) nw:vec3u,@builtin(local_invocation_id) l:vec3u) {
-  let w=wg.x+wg.y*nw.x;
+@compute @workgroup_size(8,8,1) fn fill(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_id) l:vec3u) {
+  let w=wg.x+wg.y*256u;
   if(w>=m.nFill) {return;}
   let packed=fillList[w];
   let idx=packed>>1u;
@@ -340,8 +324,8 @@ var<workgroup> vf:array<vec3f,27>;
   for(var z=0u;z<8u;z++) {textureStore(out,base+vec3u(0u,0u,z),val);}
 }
 @compute @workgroup_size(8,8,1) fn main(@builtin(workgroup_id) wg:vec3u,
-    @builtin(num_workgroups) nw:vec3u,@builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) j:u32) {
-  let w=wg.x+wg.y*nw.x;
+    @builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) j:u32) {
+  let w=wg.x+wg.y*256u;
   if(w>=m.nActive) {return;}
   let idx=activeList[w];
   let b=textureDimensions(va);
@@ -397,7 +381,7 @@ var<workgroup> vf:array<vec3f,27>;
 
 export const foam=`
 @group(1) @binding(0) var<uniform> T:Step;
-@group(1) @binding(1) var<storage,read_write> drops:array<vec4u>;
+@group(1) @binding(1) var<storage,read_write> drops:array<Drop>;
 @group(1) @binding(2) var<storage,read> births:array<Drop>;
 @group(1) @binding(3) var<storage,read_write> cells:array<atomic<u32>>;
 struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>}
@@ -421,15 +405,14 @@ struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>
   let k=0.001+0.999*q.w;
   d.kind=select(k,-k,b.kind>0.5);
   let dst=(T.head+i)%T.capacity;
-  drops[dst]=packDrop(d);
+  drops[dst]=d;
   atomicOr(&aliveBits[dst>>5u],1u<<(dst&31u));
 }
 @compute @workgroup_size(256) fn advance(@builtin(global_invocation_id) g:vec3u) {
   let i=g.x+g.y*65536u;
   if(i>=T.capacity) {return;}
   if((atomicLoad(&aliveBits[i>>5u])&(1u<<(i&31u)))==0u) {return;}
-  var d=unpackDrop(drops[i]);
-  if(d.life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
+  var d=drops[i];
   let h=S.field.w;
   let s=sd(d.pos);
   let dt=T.dt;
@@ -476,7 +459,7 @@ struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>
   d.pos=free;
   d.life-=dt*fade;
   if(d.life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
-  drops[i]=packDrop(d);
+  drops[i]=d;
   if(air||s>-2.2*h) {seen.ids[atomicAdd(&seen.vertices,3u)/3u]=i;}
   let n=vec3i(vec3u(S.field.xyz)/2u);
   let p=grid(d.pos)/2.0-0.25;
@@ -1087,7 +1070,7 @@ struct Wet {@location(0) color:vec4f,@location(1) depth:vec4f,@builtin(frag_dept
   return Wet(h.color,h.depth,(h.depth.x+0.03)/16384.0);
 }`;
 export const spray=`
-@group(1) @binding(0) var<storage,read> drops:array<vec4u>;
+@group(1) @binding(0) var<storage,read> drops:array<Drop>;
 struct Visible {vertices:u32,count:u32,first:u32,base:u32,ids:array<u32>}
 @group(1) @binding(1) var<storage,read> seen:Visible;
 struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpolate(flat) a:f32,@location(2) @interpolate(flat) lit:f32}
@@ -1096,7 +1079,7 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   let i=vertex/3u;
   var v:V;
   v.p=vec4f(0,0,-1,1);
-  let d=unpackDrop(drops[seen.ids[i]]);
+  let d=drops[seen.ids[i]];
   let c=S.proj*vec4f(d.pos,1);
   if(c.w<0.05) {return v;}
   let air=d.kind<0.0;
@@ -1319,7 +1302,7 @@ export const points=`
 struct Visible {vertices:u32,count:u32,first:u32,base:u32,ids:array<u32>}
 @group(1) @binding(0) var<storage,read> dots:array<vec4f>;
 @group(1) @binding(1) var depthT:texture_2d<f32>;
-@group(1) @binding(2) var<storage,read> drops:array<vec4u>;
+@group(1) @binding(2) var<storage,read> drops:array<Drop>;
 @group(1) @binding(3) var<storage,read> seen:Visible;
 @group(1) @binding(4) var glowT:texture_3d<f32>;
 struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpolate(flat) color:vec3f,@location(2) @interpolate(flat) z:f32,@location(3) @interpolate(flat) sun:f32}
@@ -1353,7 +1336,7 @@ fn make(x:vec3f,speed:f32,r:f32,j:u32)->V {
 @vertex fn fly(@builtin(vertex_index) vertex:u32)->V {
   let j=vertex%3u;
   let i=vertex/3u;
-  let d=unpackDrop(drops[seen.ids[i]]);
+  let d=drops[seen.ids[i]];
   if(d.kind>=0.0) {var v:V;v.p=vec4f(0,0,-1,1);return v;}
   return make(d.pos,length(d.vel),S.radius*(0.45+0.4*abs(d.kind)),j);
 }

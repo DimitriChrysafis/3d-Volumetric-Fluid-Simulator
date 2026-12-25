@@ -45,7 +45,9 @@
             color: #ff6b6b;
             padding: 20px 26px;
             border-radius: 12px;
+            width: min(520px, calc(100vw - 32px));
             max-width: 520px;
+            box-sizing: border-box;
             z-index: 200;
             box-shadow: 0 12px 40px rgba(0,0,0,0.35);
         }
@@ -226,15 +228,15 @@
             document.getElementById('error-reason').textContent = reason;
         };
         if (name) {
-            if (!navigator.gpu) fail('This demo needs WebGPU. Open it in a current version of Chrome.');
+            if (!navigator.gpu) fail('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
             else {
                 let boot;
                 try {
                     const dir = name === 'waves' ? './data/' : (size === '10' ? './dam_10m/' : size === '82' ? './dam/' : './dam_40m/');
                     const base = new URL(params.get('data') || new URL(dir, new URL('./wave/', location.href)), location.href).href;
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261224c', './wave/gpu.js?v=20261224a', './wave/shaders.js?v=20261224a', './camera.js?v=20261224c', './common.js?v=20261224c']);
-                    const worker = new Worker('./wave/decode.js?v=20261224b', { type: 'module' });
+                    preload(['./wave/main.js?v=20261225a', './wave/gpu.js?v=20261225a', './wave/shaders.js?v=20261225a', './camera.js?v=20261225a', './common.js?v=20261225a']);
+                    const worker = new Worker('./wave/decode.js?v=20261225a', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
@@ -246,7 +248,7 @@
                     if (!(Number(params.get('t')) > 0)) { const stop = new AbortController(); boot.chunk0Stop = stop; boot.chunk0P = fetch(base + 'first.wave', { signal: stop.signal, cache: 'no-cache' }).then(r => r.ok ? r.arrayBuffer() : null, () => null).then(b => { if (!boot.dead) worker.postMessage({ chunk: -1, data: b }, b ? [b] : []); }); } else boot.chunk0P = null;
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) p?.catch(() => {});
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261224c').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
+                    import('./wave/main.js?v=20261225a').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
                 } catch (e) {
                     if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
                     fail(e?.message ?? e);
@@ -254,12 +256,12 @@
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, fetch(`./${p}.wgsl?v=20261222a`).then(r => r.ok ? r.text() : null, () => null));
+            const grab = p => pref.set(p, fetch(`./${p}.wgsl?v=20261225a`).then(r => r.ok ? r.text() : null, () => null));
             if (pref) {
                 preload([
-                    './main.js?v=20261224c', './camera.js?v=20261224c', './mls-mpm/mls-mpm.js?v=20261224c',
-                    './render/fluidRender.js?v=20261224c', './common.js?v=20261224c', './scenes.js?v=20261216b',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261216b'] : []),
+                    './main.js?v=20261225a', './camera.js?v=20261225a', './mls-mpm/mls-mpm.js?v=20261225a',
+                    './render/fluidRender.js?v=20261225a', './common.js?v=20261225a', './scenes.js?v=20261216b',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225a'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -268,7 +270,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && import('./main.js?v=20261224c');
+            const river = navigator.gpu && import('./main.js?v=20261225a');
             const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).then(a => {
                 const l = a?.limits;
                 return l?.maxStorageBuffersPerShaderStage >= 8 && l.maxBufferSize >= 63058416 && l.maxStorageBufferBindingSize >= 63058416 ? a : null;

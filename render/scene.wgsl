@@ -1,9 +1,4 @@
-// Analytic studio renderer for the wall-free slanted deck, 76-unit waterfall cliff & ledges, and tall wood planks.
-// - Exact analytic intersectRoundedBox + tight flume OBB & waterfall AABB (0 SDF march steps!) + 0-tap analytic bevel normals
-// - Cone-padded 13-bit primitive mask calcSoftShadow (deck, rails, planks, 3 waterfall boxes),
-//   plank & waterfall bounding radii hoisted to flat varyings (0 per-pixel sqrt)
-// - Bit-exact flat-deck & outer-face calcAO fast-outs + plank pre-mask + flat-hoisted lights + squaring-chain pow()
-// Prepended with mls-mpm/sceneSdf.wgsl at pipeline creation.
+// Studio scene renderer; prepended with mls-mpm/sceneSdf.wgsl.
 
 const FULLSCREEN_VERTS = array<vec2f, 3>(
     vec2f(-1.0, -1.0),
@@ -36,7 +31,6 @@ struct SceneVsOut {
     @location(9) @interpolate(flat) plank_r1: vec4f,
 }
 
-// Shadow bounding radius of plank i (same expression the per-pixel loop used)
 fn plankShadowRadius(i: u32) -> f32 {
     let blk = blocks.items[i];
     return length(vec3f(blk.half_x, blk.height * 0.5, blk.half_z));
@@ -63,9 +57,7 @@ fn vs_scene(@builtin(vertex_index) vid: u32) -> SceneVsOut {
         BASE_LIGHT_B.y,
         BASE_LIGHT_B.x * sa + BASE_LIGHT_B.z * ca,
     );
-    let fc = blocks.flume_cos;
-    let fs = blocks.flume_sin;
-    let q_light_a = vec3f(light_a.x, light_a.y * fc + light_a.z * fs, -light_a.y * fs + light_a.z * fc);
+    let q_light_a = toFlumeDir(light_a);
     let q_light_inv = safeInvDir(q_light_a);
     let w_light_inv = safeInvDir(light_a);
     let ro = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
@@ -104,14 +96,6 @@ fn toFlumeDir(v: vec3f) -> vec3f {
     );
 }
 
-fn fromFlumeDir(n: vec3f) -> vec3f {
-    return vec3f(
-        n.x,
-        n.y * blocks.flume_cos - n.z * blocks.flume_sin,
-        n.y * blocks.flume_sin + n.z * blocks.flume_cos,
-    );
-}
-
 fn safeInvDir(d: vec3f) -> vec3f {
     let sd = select(d, select(vec3f(1e-7), vec3f(-1e-7), d < vec3f(0.0)), abs(d) < vec3f(1e-7));
     return 1.0 / sd;
@@ -122,7 +106,6 @@ fn studioSky(rd: vec3f) -> vec3f {
     return mix(vec3f(1.0), tint, smoothstep(0.0, 0.85, abs(rd.y)));
 }
 
-// Exact shifted-origin Voronoi-DDA ray vs axis-aligned rounded box (inner half-size b, corner radius r)
 fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, ro_inv: vec3f, b: vec3f, r: f32, best_t: f32) -> f32 {
     let B = b + vec3f(r);
     let mid = c * inv - ro_inv;
@@ -137,7 +120,6 @@ fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3
         return -1.0;
     }
 
-    // Flat-face fast path (~96-99% of box hits: 0 sqrt, 0 loops!)
     let p0 = (ro - c) + rd * t0;
     if (tN >= 0.0) {
         let fc = abs(p0) > b;
@@ -146,7 +128,6 @@ fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3
         }
     }
 
-    // Origin-shifted bevel/corner solver (immune to f32 cancellation up to dist = 900)
     let u_end = t_end - t0;
     let s = select(vec3f(1.0), vec3f(-1.0), rd > vec3f(0.0));
     let r_o = p0 * s;
@@ -210,7 +191,6 @@ fn slabTestPadInv(ro_inv: vec3f, c: vec3f, inv: vec3f, abs_inv: vec3f, B: vec3f,
     return vec2f(max(max(t1.x, t1.y), t1.z), min(min(t2.x, t2.y), t2.z));
 }
 
-// Cone-padded 13-bit primitive-masked soft shadow (flume deck, rails, planks + 3 world-space waterfall boxes)
 fn calcSoftShadow(
     ro: vec3f,
     qo: vec3f,
@@ -394,7 +374,6 @@ fn calcSoftShadow(
     return clamp(res, 0.18, 1.0);
 }
 
-// Bit-exact flat-deck, outer-face & isolated upper-plank AO fast-outs + plank pre-mask
 fn calcAO(pos: vec3f, nor: vec3f, q0: vec3f, qn: vec3f, win_in_flume: bool, lip_y: f32, best_bid: i32) -> f32 {
     if (!win_in_flume) {
         if ((abs(nor.x) > 0.999 && abs(pos.x - FLUME_CX) > FLUME_HW + 2.87)
@@ -512,7 +491,6 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         }
     }
 
-    // 1. Tight Flume OBB test in flume-local space (rejects 74-80% of screen in 1 slab test!)
     let qo = input.qo_wfr.xyz;
     let qd = toFlumeDir(rd);
     let q_inv = safeInvDir(qd);
@@ -642,12 +620,11 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         let fog = 1.0 - exp2(-best_t * 0.0022);
         color = mix(lit, sky, clamp(fog, 0.0, 0.94));
     } else {
-        // 0-tap exact analytic normal from winning rounded box!
         var nor: vec3f;
         var q_nor: vec3f;
         if (win_in_flume) {
             q_nor = roundedBoxNormal(q_hit - win_c, win_b);
-            nor = fromFlumeDir(q_nor);
+            nor = flumeToWorldNormal(q_nor);
         } else {
             nor = roundedBoxNormal(p - win_c, win_b);
             q_nor = toFlumeDir(nor);
@@ -711,7 +688,6 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     return SceneOut(vec4f(color, 1.0), frag_depth);
 }
 
-// 1-tap cached static scene blit (color + exact depth32float -> frag_depth)
 @group(0) @binding(0) var cached_color_tex: texture_2d<f32>;
 @group(0) @binding(1) var cached_depth_tex: texture_depth_2d;
 
