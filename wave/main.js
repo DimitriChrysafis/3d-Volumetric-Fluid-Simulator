@@ -5,11 +5,15 @@ import { renderer } from './gpu.js?v=20261225a';
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
 const scene={
-  waves:{data:'./data/',far:17.2,target:[8.2,1.4,2.6]},
-  dambreak:{data:{10:'./dam_10m/',82:'./dam/'}[query.get('size')]??'./dam_40m/',far:31,target:[13.6,3.2,3]},
+  waves:{data:'./data/',far:17.2,target:[8.2,1.4,2.6],tall:[1.58,2.5,.05]},
+  dambreak:{data:{10:'./dam_10m/',82:'./dam/'}[query.get('size')]??'./dam_40m/',far:31,target:[13.6,3.2,3],tall:[1.42,4.6,.45]},
 }[query.get('scene')];
 const boot=window.__waveBoot;
 delete window.__waveBoot;
+let sceneId=boot?.activeId??(query.get('scene')==='waves'?'waves':'dambreak'+({10:'10',82:'82'}[query.get('size')]??'40'));
+const coarse=()=>matchMedia('(pointer:coarse)').matches;
+const isSmall=a=>!a?.limits||a.limits.maxBufferSize<536870912||a.limits.maxStorageBufferBindingSize<268435456;
+let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
 const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261225a',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
@@ -37,17 +41,21 @@ function stopRaf() {
   cancelAnimationFrame(raf);
   raf=0;
 }
-function fail(e) {
+function fail(e,{reload=false,trySmall=false}={}) {
   if(failed) return;
-  failed=true; stopRaf();
-  cancelBoot();
+  failed=true; closing=true; stopRaf(); cancelBoot();
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
-  worker.terminate(); note('');
+  worker.terminate();
+  if(gpu) {try{gpu.dev.destroy();}catch{} gpu=null;}
+  note('');
   $('error-message').style.display='block';
   $('error-reason').textContent=e?.message??e;
+  const rb=$('error-reload'),sm=$('error-small');
+  if(rb) {rb.hidden=!reload;if(reload) rb.onclick=()=>location.reload();}
+  if(sm) sm.hidden=!trySmall;
   console.error(e);
 }
-addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;cancelBoot();skyP?.then(s=>s?.close?.(),()=>{});skyP=null;worker.terminate();gpu?.dev.destroy();}});
+addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;closing=true;cancelBoot();skyP?.then(s=>s?.close?.(),()=>{});skyP=null;worker.terminate();gpu?.dev.destroy();}});
 async function asset(name) {
   const r=await fetch(new URL('./assets/'+name,import.meta.url));
   if(!r.ok) throw Error('Could not load '+name);
@@ -89,13 +97,17 @@ if(boot) {
   worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
 }
 
-const camera=new Camera(canvas),fov=.66;
+const camera=new Camera(canvas),baseFov=.66;
+let fov=baseFov,framed=true,lastAspect=innerWidth>0&&innerHeight>0?innerWidth/innerHeight:1.6;
 const needLoop=()=>!settings.paused||scrub||!!warming||goal!==undefined||waiting.length>0||needResize||isCameraMoving(camera)||idle<106;
-const wake=()=>{if(started&&!failed&&!document.hidden&&!raf) raf=requestAnimationFrame(tick);};
+const wake=()=>{if(started&&!failed&&!lost&&!document.hidden&&!raf) raf=requestAnimationFrame(tick);};
+const viewFov=()=>innerWidth>0&&innerHeight>0&&innerWidth<innerHeight?baseFov+.2*Math.min(1,(1-innerWidth/innerHeight)/.5):baseFov;
 function home() {
-  const far=innerWidth>0&&innerHeight>0?Math.max(1,1.75*innerHeight/innerWidth):1;
-  camera.reset(canvas,scene.far*far*units,scene.target.map(v=>v*units),fov,.5,-.1);
-  idle=0; wake();
+  fov=viewFov();
+  const a=innerWidth>0&&innerHeight>0?innerWidth/innerHeight:1.6,tall=a<1?Math.min(1,(1-a)/.5):0,k=Math.sqrt(tall);
+  const far=a<1?((1.75+(scene.tall[0]-1.75)*k)/a)*(Math.tan(baseFov/2)/Math.tan(fov/2)):Math.max(1,1.75/a);
+  camera.reset(canvas,scene.far*far*units,[scene.target[0]+scene.tall[2]*k,scene.target[1]+scene.tall[1]*tall,scene.target[2]].map(v=>v*units),fov,.5,-.1+.03*tall);
+  framed=true; lastAspect=a; idle=0; wake();
 }
 function view(dt) {
   camera.update(dt);
@@ -153,12 +165,21 @@ function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
   else worker.postMessage({gen,frames:[k],prefetch});
 }
 function resize() {
-  if(innerWidth<1||innerHeight<1) return;
-  const fixed=useQs?Math.max(.25,Math.min(2,qsRaw)):scales[settings.scale],full=Math.min(devicePixelRatio||1,2);
+  if(innerWidth<1||innerHeight<1||!gpu) return;
+  const a=innerWidth/innerHeight,nextFov=viewFov();
+  if(Math.abs(a-lastAspect)>.15) {
+    if(framed&&camera.mode==='orbit') home();
+    else {lastAspect=a;if(nextFov!==fov) {fov=nextFov;camera.setProjection(canvas,fov);camera.recalculateView();}}
+  }
+  const fixed=useQs?Math.max(.25,Math.min(2,qsRaw)):scales[settings.scale];
+  const isPhone=coarse()&&Math.min(innerWidth,innerHeight)<=500,mob=lowLimits||coarse();
+  let full=Math.min(devicePixelRatio||1,2);
+  if(mob&&full>1) full=Math.max(1,Math.min(full,Math.sqrt(((lowLimits||isPhone)?.85e6:1.6e6)/(innerWidth*innerHeight))));
   const cw=Math.max(1,Math.round(innerWidth*full)),ch=Math.max(1,Math.round(innerHeight*full));
   const changed=canvas.width!==cw||canvas.height!==ch;
   if(changed) {canvas.width=cw;canvas.height=ch;camera.setProjection(canvas,fov);}
-  const cap=fixed?1:Math.min(1,Math.sqrt(3.4e6/(innerWidth*innerHeight*full*full)));
+  const budget=(lowLimits||isPhone)?.45e6:coarse()?1e6:3.4e6;
+  const cap=fixed?1:Math.min(1,Math.sqrt(budget/(innerWidth*innerHeight*full*full)));
   const d=useQs?fixed:full*(fixed||quality*cap);
   const rw=Math.max(8,Math.round(innerWidth*d/8)*8),rh=Math.max(8,Math.round(innerHeight*d/8)*8);
   if(changed||rw!==lastRW||rh!==lastRH) {lastRW=rw;lastRH=rh;idle=0;}
@@ -219,7 +240,10 @@ function loading(v) {
 }
 function tick(now) {
   raf=0;
-  if(failed||document.hidden) return;
+  if(failed||lost||!gpu||document.hidden) return;
+  try {stepFrame(now);} catch(e) {console.error(e);onLost();}
+}
+function stepFrame(now) {
   if(needResize) {needResize=false;resize();}
   if(goal!==undefined&&!warming) seek(goal,2);
   if(warming&&!warm()) {lastTime=now;loading(true);if(cache.has(warming.k)) wake();return;}
@@ -237,9 +261,10 @@ function tick(now) {
     if(t+step>=duration()) {gpu.reset();t=shown=0;idle=0;}
   }
   const next=t+step,k=frame(next),needNext=(playing&&!firstOnly)||next*meta.fps-k>=1e-5;
+  const ahead=lowLimits||coarse()?6:14,keep=ahead+4;
   want(k,undefined,playing);
   if(playing||needNext) want(k+1,undefined,playing);
-  if(playing) for(let i=2;i<14;i++) want((k+i)%meta.frames,undefined,true);
+  if(playing) for(let i=2;i<ahead;i++) want((k+i)%meta.frames,undefined,true);
   if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {loading(true);return;}
   loading(false);
   let spawn;
@@ -248,7 +273,7 @@ function tick(now) {
   if(needNext&&!gpu.has(k+1)) gpu.load(cache.get(k+1));
   t=next;
   shown=k;
-  for(const i of cache.keys()) if((i<=k||i>k+20)&&!(i<14&&k>meta.frames-20)) cache.delete(i);
+  for(const i of cache.keys()) if((i<=k||i>k+keep)&&!(i<ahead&&k>meta.frames-keep)) cache.delete(i);
   const autoActive=settings.scale==='Auto'&&!useQs&&playing&&!manual;
   const panicNext=gov.frame(rawDt,now,autoActive);
   if(panicNext>=0) applyAuto(panicNext);
@@ -257,12 +282,14 @@ function tick(now) {
   gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,shutter:step?1/120*settings.speed:0});
   if(autoActive||(!playing&&!waiting.length)) {
     const subAt=inFlight===0?performance.now():0;
+    const gRef=gpu;
     inFlight++;
-    gpu.dev.queue.onSubmittedWorkDone().then(()=>{
+    gRef.dev.queue.onSubmittedWorkDone().then(()=>{
+      if(gpu!==gRef) return;
       inFlight=Math.max(0,inFlight-1);
       if(subAt) gov.noteIdle(performance.now()-subAt,performance.now());
       if(!inFlight&&needLoop()) wake();
-    },()=>{inFlight=Math.max(0,inFlight-1);});
+    },()=>{if(gpu===gRef) inFlight=Math.max(0,inFlight-1);});
   }
   if(playing) {frames++;settings.time=t;if(frames%6===0) gui.time?.updateDisplay();}
   for(const r of waiting.splice(0)) r();
@@ -290,11 +317,47 @@ function panel() {
   g.add(settings,'view').name('Reset View');
   if(matchMedia('(max-width:768px),(max-height:500px),(pointer:coarse)').matches) g.close();
 }
+function attachGpu(g) {
+  gpu=g;
+  const rawLook=gpu.look;
+  gpu.look=v=>{rawLook(v);idle=0;wake();};
+  gpu.dev.lost.then(()=>{if(!failed&&!closing&&gpu===g) onLost();});
+  gpu.dev.addEventListener('uncapturederror',e=>{if(!failed&&!closing&&gpu===g&&typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.',{reload:true,trySmall:sceneId!=='dambreak10'});});
+}
+function onLost() {
+  stopRaf();
+  if(failed||lost) return;
+  lost=true; inFlight=0;
+  const old=gpu; gpu=null;
+  if(old) {closing=true;try{old.dev.destroy();}catch{} closing=false;}
+  if(document.hidden) note(''); else recover();
+}
+async function recover() {
+  if(failed||!lost||recovering||document.hidden) return;
+  const now=performance.now();
+  if(restarts>=2||(restarts>0&&now-lastRestart<3000)) return fail('The graphics device was lost. Reload to try again.',{reload:true,trySmall:sceneId!=='dambreak10'});
+  recovering=true; restarts++; lastRestart=now; note('Restarting');
+  let s;
+  try {
+    s=asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
+    shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;}); shapesMsg.catch(()=>{});
+    worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
+    const g=await renderer(canvas,Promise.resolve(meta),s,shapesMsg.then(sh=>sh.shapes));
+    s=shapesMsg=null;
+    if(failed) return g.dev.destroy();
+    attachGpu(g); lost=false; lastRW=lastRH=0; resize(); seek(t,settings.paused?75:2); note('');
+    if(!document.hidden) wake();
+  } catch {
+    s?.then(img=>img?.close?.(),()=>{}); lost=false;
+    fail('The graphics device was lost. Reload to try again.',{reload:true,trySmall:sceneId!=='dambreak10'});
+  } finally {recovering=false;}
+}
 try {
   skyP=boot?.skyP;
   if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
   if(boot?.workerError) throw Error('Could not load decode.js');
   note('Loading');
+  const adapterP=boot?.adapterP??navigator.gpu.requestAdapter({powerPreference:'high-performance'}).then(a=>a??navigator.gpu.requestAdapter()).catch(()=>null);
   let s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
   skyP=null;
   let shapesReady=Promise.all([ready,shapesMsg]).then(([m,sh])=>{m.reach=sh.reachNorm.map(r=>r*2*m.half*1.12+.02);return sh.shapes;});
@@ -305,21 +368,26 @@ try {
       for(let i=1;i<4;i++) want(i,false,true);
     }
   }).catch(()=>{});
-  gpu=await renderer(canvas,ready,s,shapesReady,boot?.adapterP);
+  const adapter=await adapterP;
+  if(boot?.activeId) sceneId=boot.activeId;
+  lowLimits=boot?.small??isSmall(adapter);
+  if(boot?.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{trySmall:boot.canSmall});throw 0;}
+  const g=await renderer(canvas,ready,s,shapesReady,Promise.resolve(adapter));
   s=shapesReady=shapesMsg=null;
   if(boot) boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
-  if(failed) {gpu.dev.destroy();throw 0;}
-  const rawLook=gpu.look;
-  gpu.look=v=>{rawLook(v);idle=0;wake();};
-  gpu.dev.lost.then(e=>fail(e.message||'The graphics device was lost. Reload the page.'));
-  gpu.dev.addEventListener('uncapturederror',e=>{if(typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.');});
+  if(failed) {g.dev.destroy();throw 0;}
+  attachGpu(g);
   const untouched=!isCameraMoving(camera)&&!camera.isDragging&&!camera.isPanning&&!camera._touchN&&camera.mode==='orbit';
   resize();
   if(untouched) home();
-  addEventListener('resize',()=>{needResize=true;gov.reset(true);wake();});
-  document.addEventListener('keydown',()=>{if(isCameraMoving(camera)) wake();},true);
+  const onResize=()=>{needResize=true;gov.reset(true);wake();};
+  for(const ev of ['resize','orientationchange']) addEventListener(ev,onResize);
+  visualViewport?.addEventListener('resize',onResize);
+  for(const ev of ['gesturestart','gesturechange']) addEventListener(ev,e=>e.preventDefault());
+  document.addEventListener('keydown',()=>{if(isCameraMoving(camera)) {framed=false;wake();}},true);
   addEventListener('mousemove',()=>{if(camera.dirty||camera.isLocked||camera.isDragging||camera.isPanning) wake();});
-  for(const ev of ['wheel','touchstart','touchmove']) canvas.addEventListener(ev,wake,{passive:true});
+  for(const ev of ['mousedown','wheel','touchstart']) canvas.addEventListener(ev,()=>{framed=false;wake();},{passive:true});
+  canvas.addEventListener('touchmove',wake,{passive:true});
   if(query.get('hud')==='0') document.body.classList.add('bare');
   else {
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
@@ -327,10 +395,10 @@ try {
   note('');
   const settle=async n=>{
     for(let i=0;i<n;i++) await new Promise(r=>{waiting.push(r);wake();});
-    await gpu.dev.queue.onSubmittedWorkDone();
+    await gpu?.dev.queue.onSubmittedWorkDone();
   };
   window.wave={
-    gpu,camera,meta,settings,
+    get gpu() {return gpu;},camera,meta,settings,
     async seek(v,n=70) {setPaused(true);seek(v);await settle(n);},
     async film(from,count,step=1/60) {
       setPaused(true);
@@ -342,18 +410,22 @@ try {
     next:settle,
     look({eye,target}) {
       const d=eye.map((v,i)=>v-target[i]),r=Math.hypot(...d);
+      framed=false;
       camera.reset(canvas,r*units,target.map(v=>v*units),fov,Math.atan2(d[0],d[2]),-Math.asin(d[1]/r));
       idle=0; wake();
     },
     setPaused,
     get fps() {return fps;},get time() {return t;},get size() {return [canvas.width,canvas.height,quality];},
   };
-  document.addEventListener('visibilitychange',()=>{
-    frames=0; since=performance.now(); gov.reset(false);
-    if(document.hidden) stopRaf();
-    else if(needLoop()) wake();
-  });
-  addEventListener('pageshow',e=>{if(e.persisted) {gov.reset(false);gpu.redraw();idle=Math.min(idle,105);if(!document.hidden) wake();}});
+  const onWake=()=>{
+    frames=0; since=performance.now(); inFlight=0; gov.reset(false);
+    if(document.hidden) {stopRaf();return;}
+    if(lost) {recover();return;}
+    if(gpu) {gpu.redraw();idle=Math.min(idle,105);needResize=true;wake();}
+  };
+  document.addEventListener('visibilitychange',onWake);
+  document.addEventListener('resume',onWake);
+  addEventListener('pageshow',e=>{if(e.persisted) onWake();});
   started=true;
   if(!document.hidden) raf=requestAnimationFrame(now=>{lastTime=since=now;tick(now);});
-} catch(e) {fail(e);}
+} catch(e) {if(e!==0) fail(e,{trySmall:sceneId!=='dambreak10'&&/memory/i.test(e?.message??'')});}

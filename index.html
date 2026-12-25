@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>River Rapids</title>
     <link rel="icon" href="data:,">
     <style>
@@ -16,7 +16,15 @@
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             user-select: none;
             -webkit-user-select: none;
+            -webkit-touch-callout: none;
             overscroll-behavior: none;
+        }
+        body.demo {
+            position: fixed;
+            inset: 0;
+            height: 100%;
+            height: 100dvh;
+            touch-action: none;
         }
         canvas {
             width: 100%;
@@ -24,7 +32,6 @@
             display: block;
             cursor: grab;
             outline: none;
-            -webkit-touch-callout: none;
         }
         canvas.dragging-cam, canvas.dragging-ob {
             cursor: grabbing;
@@ -57,6 +64,16 @@
         #error-message strong { font-size: 18px; }
         #error-message p { margin: 6px 0 12px; color: #dbe5ee; }
         #error-message a { color: #a5ece4; }
+        #error-actions { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+        #error-reload {
+            background: #a5ece4;
+            color: #0f141c;
+            border: 0;
+            border-radius: 6px;
+            padding: 6px 12px;
+            font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            cursor: pointer;
+        }
         [hidden] { display: none !important; }
         #film { width: 100%; height: 100%; }
         #film:not([hidden]) ~ #back-link { top: 10px; bottom: auto; }
@@ -91,20 +108,20 @@
             display: none;
         }
         #profile-hud {
-            top: 10px;
-            left: 10px;
+            top: calc(10px + env(safe-area-inset-top, 0px));
+            left: calc(10px + env(safe-area-inset-left, 0px));
             display: none;
             color: #fcd34d;
         }
         #fly-speed {
-            left: 10px;
-            bottom: 12px;
+            left: calc(10px + env(safe-area-inset-left, 0px));
+            bottom: calc(12px + env(safe-area-inset-bottom, 0px));
             display: none;
             color: #93c5fd;
         }
         #fly-hint {
             left: 50%;
-            bottom: 12px;
+            bottom: calc(12px + env(safe-area-inset-bottom, 0px));
             transform: translateX(-50%);
             display: none;
             white-space: nowrap;
@@ -127,8 +144,8 @@
         }
         #back-link {
             position: fixed;
-            right: 12px;
-            bottom: 12px;
+            right: calc(12px + env(safe-area-inset-right, 0px));
+            bottom: calc(12px + env(safe-area-inset-bottom, 0px));
             padding: 5px 10px;
             border-radius: 7px;
             background: rgba(14, 22, 32, 0.62);
@@ -147,7 +164,7 @@
         }
         #bar {
             position: fixed;
-            top: 12px;
+            top: calc(12px + env(safe-area-inset-top, 0px));
             left: 50%;
             transform: translateX(-50%);
             display: flex;
@@ -171,7 +188,7 @@
         #bar b { margin-left: auto; padding-left: 14px; font-weight: 400; }
         #status {
             position: fixed;
-            top: 42px;
+            top: calc(42px + env(safe-area-inset-top, 0px));
             left: 50%;
             transform: translateX(-50%);
             color: #475569;
@@ -184,10 +201,28 @@
         body.demo #status { color: #fff; text-shadow: 0 0 3px #000; }
         #fps-badge:not(:empty) + #particle-counter:not(:empty)::before { content: ' / '; }
         .dg.ac { z-index: 100 !important; }
-        body.demo .dg.ac { right: auto !important; }
+        body.demo .dg.ac { right: auto !important; top: env(safe-area-inset-top, 0px); left: env(safe-area-inset-left, 0px); }
         body.demo .dg.main.a { float: left; margin: 0 0 0 15px; }
         @media (max-width: 860px) {
-            .dg.ac { top: 64px !important; }
+            .dg.ac { top: calc(64px + env(safe-area-inset-top, 0px)) !important; }
+        }
+        @media (max-width: 860px), (max-height: 500px) {
+            body.demo #bar { top: calc(10px + env(safe-area-inset-top, 0px)); }
+            body.demo #status { top: calc(40px + env(safe-area-inset-top, 0px)); }
+            body.demo .dg.ac { top: calc(58px + env(safe-area-inset-top, 0px)) !important; }
+            body.demo .dg.main {
+                max-height: calc(100dvh - 74px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+                overflow-y: auto;
+                touch-action: pan-y;
+            }
+        }
+        @media (max-height: 500px) {
+            body.demo .dg.ac { top: calc(40px + env(safe-area-inset-top, 0px)) !important; }
+            body.demo .dg.main { max-height: calc(100dvh - 56px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
+        }
+        @media (max-width: 420px) {
+            body.demo #bar { font-size: 10px; }
+            body.demo #bar a, body.demo #bar summary { padding: 5px 7px; }
         }
         body.bare :is(.hud-pill, #bar, #status, #back-link, #crosshair) { display: none !important; }
     </style>
@@ -196,7 +231,11 @@
     <div id="error-message" role="alert">
         <strong>Unable to start the scene</strong>
         <p id="error-reason"></p>
-        <a href="media/dambreak.mp4">Watch the Dam Break video</a>
+        <div id="error-actions">
+            <button type="button" id="error-reload" hidden>Reload</button>
+            <a id="error-small" href="./?scene=dambreak&amp;size=10" hidden>Try Dam Break 10M</a>
+            <a href="media/dambreak.mp4">Watch the Dam Break video</a>
+        </div>
     </div>
     <video id="film" loop muted playsinline controls hidden></video>
     <div id="film-reason" role="status" hidden></div>
@@ -206,7 +245,7 @@
     <div id="crosshair"></div>
     <nav id="bar">
         <a href="./" data-scene="river">Live</a>
-        <a href="./?scene=dambreak&amp;size=40#menu" id="demos">Pre-simulated demos</a>
+        <a href="./?scene=dambreak#menu" id="demos">Pre-simulated demos</a>
         <details hidden>
             <summary></summary>
             <div>
@@ -226,24 +265,49 @@
         const hud = params.get('hud') !== '0';
         if (!hud) document.body.classList.add('bare');
         if (name) document.title = name === 'waves' ? 'Wave Tank' : 'Dam Break';
-        const size = ['10', '82'].find(v => v === params.get('size')) ?? '40';
-        const link = document.querySelector(`[data-scene="${name === 'dambreak' ? name + size : name ?? 'river'}"]`);
-        link.setAttribute('aria-current', 'page');
+        const demos = {
+            dambreak10: { dir: './dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
+            dambreak40: { dir: './dam_40m/', max3d: 456, buf: 64, mb: 354, mb1: 313 },
+            dambreak82: { dir: './dam/', max3d: 584, buf: 64, mb: 487, mb1: 408 },
+            waves: { dir: './data/', max3d: 656, buf: 82, mb: 556, mb1: 455 },
+        };
+        const askSize = params.has('size');
+        const isPhone = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500;
+        let size = askSize ? (['10', '82'].find(v => v === params.get('size')) ?? '40') : (isPhone ? '10' : '40');
         const menu = document.querySelector('#bar details');
+        const setCurrent = s => {
+            size = s;
+            const id = name === 'dambreak' ? name + size : name ?? 'river';
+            for (const a of document.querySelectorAll('#bar [data-scene]')) {
+                if (a.dataset.scene === id) a.setAttribute('aria-current', 'page');
+                else a.removeAttribute('aria-current');
+            }
+            const link = document.querySelector(`[data-scene="${id}"]`);
+            if (name && link) menu.firstElementChild.textContent = link.textContent;
+            return id;
+        };
+        let activeId = setCurrent(size);
         document.body.classList.toggle('demo', !!name);
         if (name) {
-            const demos = document.getElementById('demos');
-            demos.setAttribute('aria-current', 'true');
+            const demosLink = document.getElementById('demos');
+            demosLink.setAttribute('aria-current', 'true');
             menu.hidden = false;
-            menu.firstElementChild.textContent = link.textContent;
             menu.open = location.hash === '#menu';
             history.replaceState(null, '', location.pathname + location.search);
-            demos.addEventListener('click', e => { e.preventDefault(); menu.open = !menu.open; });
+            demosLink.addEventListener('click', e => { e.preventDefault(); menu.open = !menu.open; });
         }
         document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
         document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
         const preload = list => list.forEach(href => document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href })));
         const loadDat = () => window.dat ? Promise.resolve() : new Promise(r => document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/dat.gui/dat.gui.min.js', onload: r, onerror: r })));
+        const smallAdapter = a => !a?.limits || a.limits.maxBufferSize < 536870912 || a.limits.maxStorageBufferBindingSize < 268435456;
+        const hardFits = (a, id) => {
+            const l = a?.limits, d = demos[id], b = (a?.features.has('texture-formats-tier1') ? 64 : d.buf) * 1048576;
+            return !!l && l.maxTextureDimension2D >= 8192 && l.maxTextureDimension3D >= d.max3d
+                && l.maxStorageBuffersPerShaderStage >= 6 && l.maxStorageTexturesPerShaderStage >= 2
+                && l.maxBufferSize >= b && l.maxStorageBufferBindingSize >= b;
+        };
+        const menuFits = (a, id) => hardFits(a, id) && (id === 'dambreak10' || (a.features.has('texture-formats-tier1') ? demos[id].mb1 : demos[id].mb) * 1048576 <= a.limits.maxBufferSize * 1.85);
         const fail = reason => {
             document.getElementById('error-message').style.display = 'block';
             document.getElementById('error-reason').textContent = reason;
@@ -253,20 +317,52 @@
             else {
                 let boot;
                 try {
-                    const dir = name === 'waves' ? './data/' : (size === '10' ? './dam_10m/' : size === '82' ? './dam/' : './dam_40m/');
-                    const base = new URL(params.get('data') || new URL(dir, new URL('./wave/', location.href)), location.href).href;
                     if (hud) window.__datReady = loadDat();
                     preload(['./wave/main.js?v=20261225a', './wave/gpu.js?v=20261225a', './wave/shaders.js?v=20261225a', './camera.js?v=20261225a', './common.js?v=20261225a']);
                     const worker = new Worker('./wave/decode.js?v=20261225a', { type: 'module' });
-                    boot = { worker, msgs: [], workerError: false, dead: false };
+                    boot = { worker, msgs: [], workerError: false, dead: false, size, activeId };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => boot.msgs.push(data);
-                    boot.adapterP = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).catch(() => null);
-                    const list = name => fetch(base + name, { cache: 'no-cache' });
-                    boot.metaP = list('frames.json').then(r => r.ok ? r : list('wave.json')).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                    const rawAdapterP = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).catch(() => null);
+                    const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
+                    const loadMeta = base => {
+                        const list = n => fetch(base + n, { cache: 'no-cache' });
+                        return list('frames.json').then(r => r.ok ? r : list('wave.json')).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                    };
+                    const loadChunk0 = base => {
+                        const stop = new AbortController();
+                        boot.chunk0Stop = stop;
+                        return fetch(base + 'first.wave', { signal: stop.signal, cache: 'no-cache' }).then(r => r.ok ? r.arrayBuffer() : null, () => null).then(b => { if (!boot.dead) worker.postMessage({ chunk: -1, data: b }, b ? [b] : []); });
+                    };
+                    const needT0 = !(Number(params.get('t')) > 0);
+                    boot.adapterP = rawAdapterP.then(a => {
+                        if (boot.dead) return a;
+                        if (name === 'dambreak' && !askSize && !isPhone) {
+                            const s = smallAdapter(a) ? '10' : '40';
+                            activeId = setCurrent(s);
+                            boot.size = s; boot.activeId = activeId;
+                        }
+                        if (a) {
+                            boot.small = smallAdapter(a);
+                            boot.hardFail = !hardFits(a, boot.activeId);
+                            boot.canSmall = boot.activeId !== 'dambreak10' && hardFits(a, 'dambreak10');
+                            for (const el of menu.querySelectorAll('a')) {
+                                if (el.dataset.scene !== boot.activeId) el.hidden = !menuFits(a, el.dataset.scene);
+                            }
+                        }
+                        return a;
+                    });
+                    if (name === 'waves' || askSize || isPhone) {
+                        const base = baseOf(size);
+                        boot.metaP = loadMeta(base);
+                        boot.chunk0P = needT0 ? loadChunk0(base) : null;
+                    } else {
+                        const chosenP = boot.adapterP.then(() => baseOf(boot.size));
+                        boot.metaP = chosenP.then(loadMeta);
+                        boot.chunk0P = needT0 ? chosenP.then(loadChunk0) : null;
+                    }
                     boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return r.blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
                     boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
-                    if (!(Number(params.get('t')) > 0)) { const stop = new AbortController(); boot.chunk0Stop = stop; boot.chunk0P = fetch(base + 'first.wave', { signal: stop.signal, cache: 'no-cache' }).then(r => r.ok ? r.arrayBuffer() : null, () => null).then(b => { if (!boot.dead) worker.postMessage({ chunk: -1, data: b }, b ? [b] : []); }); } else boot.chunk0P = null;
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) p?.catch(() => {});
                     window.__waveBoot = boot;
                     import('./wave/main.js?v=20261225a').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
