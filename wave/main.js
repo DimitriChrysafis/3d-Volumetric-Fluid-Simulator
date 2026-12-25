@@ -1,5 +1,5 @@
 import { Camera } from '../camera.js?v=20261222a';
-import { renderer } from './gpu.js';
+import { renderer } from './gpu.js?v=20261224a';
 
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
@@ -7,7 +7,9 @@ const scene={
   waves:{data:'./data/',far:17.2,target:[8.2,1.4,2.6]},
   dambreak:{data:{10:'./dam_10m/',82:'./dam/'}[query.get('size')]??'./dam_40m/',far:31,target:[13.6,3.2,3]},
 }[query.get('scene')];
-const worker=new Worker(new URL('./decode.js',import.meta.url),{type:'module'});
+const boot=window.__waveBoot;
+delete window.__waveBoot;
+const worker=boot?.worker??new Worker(new URL('./decode.js?v=20261224a',import.meta.url),{type:'module'});
 const profile=query.get('profile')==='1';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
@@ -16,28 +18,49 @@ const settings={
   camera:'orbit',fly:120,restart:()=>seek(0),view:home,
 };
 let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,slow=0,quick=0,hold=16,raised=false,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0;
-let gui={},moved=true,hint='',hintTimer;
+let gui={},moved=true,hint='',hintTimer,chunk0Gate,skyP,pausedBusy=false;
 
 function fail(e) {
+  if(failed) return;
   failed=true;
+  if(boot) boot.dead=true;
+  skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
+  worker.terminate(); note('');
   $('error-message').style.display='block';
-  $('error-reason').textContent=e.message??e;
+  $('error-reason').textContent=e?.message??e;
   console.error(e);
 }
 async function asset(name) {
-  const r=await fetch(new URL('./assets/'+name,import.meta.url),{cache:'no-cache'});
+  const r=await fetch(new URL('./assets/'+name,import.meta.url));
   if(!r.ok) throw Error('Could not load '+name);
   return r;
 }
-const ready=new Promise((resolve,reject)=>{
-  worker.onmessage=({data})=>data.error?reject(Error(data.error)):resolve(data.meta);
-  worker.onerror=()=>reject(Error('Could not load decode.js'));
-}).then(m=>{
-  meta=m;
+let onMeta,failMeta,onShapes,failShapes;
+const shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
+const onMsg=data=>{
+  if(data.meta) {const r=onMeta;onMeta=failMeta=null;r?.(data.meta);}
+  else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
+  else if('shapesError' in data) {const r=failShapes;onShapes=failShapes=null;r?.(Error(data.shapesError));}
+  else if(data.error) {if(failMeta) {const r=failMeta;onMeta=failMeta=null;r(Error(data.error));} else fail(Error(data.error));}
+  else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);}
+};
+worker.onmessage=({data})=>onMsg(data);
+worker.onerror=()=>{const e=Error('Could not load decode.js');if(failMeta||failShapes) {const fm=failMeta,fs=failShapes;onMeta=failMeta=onShapes=failShapes=null;fm?.(e);fs?.(e);} else fail(e);};
+if(boot) {for(const d of boot.msgs) onMsg(d); boot.msgs.length=0;}
+const ready=(boot?boot.metaP:new Promise((resolve,reject)=>{onMeta=resolve;failMeta=reject;})).then(m=>{
+  meta=m; meta.grain=128;
   seek(Number(query.get('t'))||0);
-  worker.postMessage({preload:warming.k});
+  if(warming.k===warming.to) want(warming.k,false,!settings.paused);
+  else if(!boot?.chunk0P) worker.postMessage({preload:warming.k});
+  return meta;
 });
-worker.postMessage({base:new URL(query.get('data')??new URL(scene.data,import.meta.url),location.href).href});
+if(boot) {
+  boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
+  chunk0Gate=boot.chunk0P?boot.chunk0P.catch(()=>null).finally(()=>{chunk0Gate=null;}):null;
+} else {
+  worker.postMessage({base:new URL(query.get('data')??new URL(scene.data,import.meta.url),location.href).href});
+  worker.postMessage({shapes:new URL('./assets/shapes.gz',import.meta.url).href});
+}
 
 const camera=new Camera(canvas),fov=.66;
 function home() {
@@ -83,10 +106,11 @@ camera.onLockError=()=>{
   hintTimer=setTimeout(()=>{hint='';hud();},3000);
 };
 
-function want(k,loaded=gpu.has(k)) {
+function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
   if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
   pending.add(k);
-  worker.postMessage({gen,frames:[k]});
+  if(chunk0Gate&&meta.table[k][0]===0) {const g=gen;chunk0Gate.then(()=>{if(!failed&&g===gen&&pending.has(k)) worker.postMessage({gen:g,frames:[k],prefetch});});}
+  else worker.postMessage({gen,frames:[k],prefetch});
 }
 function resize() {
   const fixed=Number(query.get('scale'))||scales[settings.scale],full=Math.min(devicePixelRatio,2);
@@ -109,6 +133,12 @@ function seek(v,lead=75) {
   cache.clear();
   pending.clear();
 }
+function drag(v) {scrub=true;goal=v;}
+function release(v) {
+  scrub=false;
+  seek(v);
+  camera.focusCanvas();
+}
 function setPaused(v) {
   settings.paused=v;
   gui.pause?.updateDisplay();
@@ -118,7 +148,7 @@ function note(text) {$('particle-counter').textContent=text;}
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
   for(let n=0;n<8&&warming.k<warming.to;n++) {
-    for(let i=0;i<16;i++) if(warming.k+i<=warming.to+1) want(warming.k+i,false);
+    for(let i=0;i<16;i++) if(warming.k+i<=warming.to+1) want(warming.k+i,false,true);
     const f=cache.get(warming.k);
     if(!f) return false;
     gpu.load(f);
@@ -145,25 +175,30 @@ function tick(now) {
   if(warming&&!warm()) {loading(true);return;}
   if(manual&&!waiting.length) return;
   const playing=!settings.paused&&!scrub;
+  if(!playing&&!waiting.length&&pausedBusy&&!camera.dirty) return;
   let step=0;
   if(playing) {
     step=dt*settings.speed;
     if(t+step>=duration()) {gpu.reset();t=shown=0;}
   }
-  const next=t+step,k=frame(next);
-  for(let i=0;i<14;i++) want((k+i)%meta.frames);
-  if(![k,k+1].every(i=>gpu.has(i)||cache.has(i))) {loading(true);return;}
+  const next=t+step,k=frame(next),needNext=playing||next*meta.fps-k>=1e-5;
+  want(k,undefined,playing);
+  if(needNext) want(k+1,undefined,playing);
+  if(playing) for(let i=2;i<14;i++) want((k+i)%meta.frames,undefined,true);
+  if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {loading(true);return;}
   loading(false);
   let spawn;
   for(let i=shown+1;i<=k;i++) if(cache.has(i)) spawn=cache.get(i);
-  for(const i of [k,k+1]) if(!gpu.has(i)) gpu.load(cache.get(i));
+  if(!gpu.has(k)) gpu.load(cache.get(k));
+  if(needNext&&!gpu.has(k+1)) gpu.load(cache.get(k+1));
   t=next;
   shown=k;
-  for(const i of cache.keys()) if((i<k-1||i>k+20)&&!(i<14&&k>meta.frames-20)) cache.delete(i);
+  for(const i of cache.keys()) if((i<=k||i>k+20)&&!(i<14&&k>meta.frames-20)) cache.delete(i);
   const eye=view(dt);
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
   const measure=profile||playing&&now-since>250&&(slow>0||quality<1&&quick>=hold-1);
   gpu.render({measure,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,shutter:step?1/120*settings.speed:0});
+  if(!playing&&!waiting.length) {pausedBusy=true;gpu.dev.queue.onSubmittedWorkDone().then(()=>{pausedBusy=false;},()=>{pausedBusy=false;});}
   frames++;
   if(playing) {settings.time=t;if(frames%6===0) gui.time?.updateDisplay();}
   for(const r of waiting.splice(0)) r();
@@ -190,7 +225,7 @@ function tick(now) {
 }
 function panel() {
   const g=new window.dat.GUI({width:235}),focus=()=>camera.focusCanvas();
-  gui.time=g.add(settings,'time',0,duration(),.01).name('Timeline (s)').onChange(v=>{scrub=true;goal=v;}).onFinishChange(v=>{scrub=false;seek(v);focus();});
+  gui.time=g.add(settings,'time',0,duration(),.01).name('Timeline (s)').onChange(drag).onFinishChange(release);
   g.add(settings,'speed',.05,2,.05).name('Speed (x)');
   g.add(settings,'scale',Object.keys(scales)).name('Render Scale').onChange(()=>{quality=1;slow=quick=0;resize();focus();});
   g.add(settings,'restart').name('Restart (R)');
@@ -201,41 +236,24 @@ function panel() {
   if(matchMedia('(max-width:768px),(max-height:500px),(pointer:coarse)').matches) g.close();
 }
 try {
+  skyP=boot?.skyP;
   if(!navigator.gpu) throw Error('This demo needs WebGPU. Open it in a current version of Chrome.');
+  if(boot?.workerError) throw Error('Could not load decode.js');
   note('Loading');
-  const [,sky,packed]=await Promise.all([ready,
-    asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'})),
-    asset('shapes.gz').then(r=>new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())]);
-  const bytes=new Uint8Array(packed),n=bytes.length/2,shapes=new Float16Array(n),row=128;
-  for(let i=0;i<n;i+=row) for(let j=i,v=0;j<i+row;j++) {
-    v=(v+(bytes[j]|bytes[n+j]<<8))<<16>>16;
-    shapes[j]=v/8192;
-  }
-  meta.grain=row;
-  meta.reach=Array.from({length:n/row**3},(_,s)=>{
-    const at=s*row**3;
-    let cx=0,cy=0,cz=0,many=0,far=0;
-    for(let pass=0;pass<2;pass++) for(let i=0;i<row**3;i+=7) if(shapes[at+i]<0) {
-      const x=i%row,y=Math.floor(i/row)%row,z=Math.floor(i/row/row);
-      if(pass) far=Math.max(far,(x-cx/many)**2+(y-cy/many)**2+(z-cz/many)**2);
-      else {cx+=x;cy+=y;cz+=z;many++;}
-    }
-    return Math.sqrt(far)/row*2*meta.half*1.12+.02;
-  });
-  gpu=await renderer(canvas,meta,sky,new Uint16Array(shapes.buffer));
+  const s=skyP??asset('sky.webp').then(r=>r.blob()).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
+  skyP=null;
+  const shapesReady=Promise.all([ready,shapesMsg]).then(([m,s])=>{m.reach=s.reachNorm.map(r=>r*2*m.half*1.12+.02);return s.shapes;});
+  gpu=await renderer(canvas,ready,s,shapesReady,boot?.adapterP);
+  if(failed) {gpu.dev.destroy();throw 0;}
   gpu.dev.lost.then(e=>fail(e.message||'The graphics device was lost. Reload the page.'));
-  worker.onmessage=({data})=>{
-    if(data.error) return fail(data.error);
-    if(data.gen!==gen) return;
-    pending.delete(data.k);
-    cache.set(data.k,data);
-  };
   resize();
   home();
   camera.setFlySpeed(settings.fly);
   addEventListener('resize',resize);
   if(query.get('hud')==='0') document.body.classList.add('bare');
-  else panel();
+  else {
+    Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
+  }
   addEventListener('keydown',e=>{
     if(e.repeat||e.metaKey||e.ctrlKey||e.altKey||e.target.matches?.('input[type=text],select')) return;
     if(e.code==='KeyP') setPaused(!settings.paused);

@@ -1,35 +1,36 @@
-import * as code from './shaders.js';
+import * as code from './shaders.js?v=20261224a';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
+const transient='TRANSIENT_ATTACHMENT' in GPUTextureUsage?GPUTextureUsage.TRANSIENT_ATTACHMENT:0;
 
-export async function renderer(canvas,meta,sky,shapes) {
-  let timing,half,dev,ctx,format,skyT;
+export async function renderer(canvas,meta,sky,shapes,adapter) {
+  let timing,half,dev,ctx,format,dead=false;
   const errors=[],levels=8;
+  const cleanup=()=>{if(dead) return; dead=true; Promise.resolve(sky).then(s=>s?.close?.(),()=>{}); Promise.resolve(meta).catch(()=>{}); Promise.resolve(shapes).catch(()=>{}); dev?.destroy();};
   try {
-    const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'});
+    adapter=await (adapter!==undefined?adapter:navigator.gpu?.requestAdapter({powerPreference:'high-performance'}));
     if(!adapter) throw Error('WebGPU adapter unavailable. Use a current browser and a recent GPU.');
     if(!adapter.features.has('float32-filterable')) throw Error('This demo needs WebGPU with filtered float textures. Use a current browser and a recent GPU.');
     if(navigator.gpu?.wgslLanguageFeatures&&!navigator.gpu.wgslLanguageFeatures.has('readonly_and_readwrite_storage_textures'))
       throw Error('This demo needs WebGPU read-write storage textures. Use a current browser.');
     timing=adapter.features.has('timestamp-query');
     half=adapter.features.has('texture-formats-tier1')?'r16float':'r32float';
-    dev=await adapter.requestDevice({
+    const devP=adapter.requestDevice({
       requiredFeatures:['float32-filterable','texture-formats-tier1','timestamp-query'].filter(f=>adapter.features.has(f)),
       requiredLimits:{
         maxStorageBufferBindingSize:adapter.limits.maxStorageBufferBindingSize,
         maxBufferSize:adapter.limits.maxBufferSize,
         maxTextureDimension2D:adapter.limits.maxTextureDimension2D,
       },
-    });
-    dev.onuncapturederror=e=>{if(errors.length<64) errors.push(e.error.message);console.error(e.error.message);};
+    }).then(d=>dead?(d.destroy(),null):d);
+    [dev,meta]=await Promise.all([devP,meta]);
+    dev.onuncapturederror=e=>{if(dead) {e.preventDefault();return;} if(errors.length<64) errors.push(e.error.message);console.error(e.error.message);};
     ctx=canvas.getContext('webgpu');
     if(!ctx) throw Error('WebGPU canvas context unavailable.');
     format=navigator.gpu.getPreferredCanvasFormat();
     ctx.configure({device:dev,format,alphaMode:'opaque'});
-    skyT=dev.createTexture({size:[sky.width,sky.height],format:'rgba8unorm-srgb',mipLevelCount:levels,usage:T|D|R});
-    dev.queue.copyExternalImageToTexture({source:sky},{texture:skyT},[sky.width,sky.height]);
-  } finally {sky?.close?.();}
+  } catch(e) {cleanup();throw e;}
 
   const field=meta.field,blocks=field.map(v=>v/8),fine=field.map(v=>v/2);
   const bricks=blocks[0]*blocks[1]*blocks[2];
@@ -37,22 +38,6 @@ export async function renderer(canvas,meta,sky,shapes) {
   const tex=(size,format,usage)=>dev.createTexture({size,format,usage,dimension:size.length>2?'3d':'2d'});
   const linear=dev.createSampler({minFilter:'linear',magFilter:'linear',mipmapFilter:'linear',addressModeU:'clamp-to-edge'});
   const wrap=dev.createSampler({minFilter:'linear',magFilter:'linear',mipmapFilter:'linear',addressModeU:'repeat'});
-  {
-    const module=dev.createShaderModule({code:code.shrink}),enc=dev.createCommandEncoder();
-    const pipeline=dev.createRenderPipeline({layout:'auto',vertex:{module},fragment:{module,targets:[{format:'rgba8unorm-srgb'}]}});
-    const view=baseMipLevel=>skyT.createView({baseMipLevel,mipLevelCount:1});
-    for(let i=1;i<levels;i++) {
-      const pass=enc.beginRenderPass({colorAttachments:[{view:view(i),loadOp:'clear',storeOp:'store'}]});
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0,dev.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:view(i-1)}]}));
-      pass.draw(3);
-      pass.end();
-    }
-    dev.queue.submit([enc.finish()]);
-  }
-  const bn=meta.grain;
-  const shapeT=tex([bn,bn,shapes.length/bn/bn],'r16float',T|D);
-  dev.queue.writeTexture({texture:shapeT},shapes,{bytesPerRow:bn*2,rowsPerImage:bn},[bn,bn,shapes.length/bn/bn]);
   const n3=meta.bend,bodies=meta.bodies.length;
 
   const slots=[0,1].map(()=>({
@@ -68,13 +53,13 @@ export async function renderer(canvas,meta,sky,shapes) {
   const foamT=tex(fine,half,T|W);
   const cells=buffer(fine[0]*fine[1]*fine[2]*4,STORAGE|COPY_DST);
   const capacity=1<<21;
-  const drops=buffer(capacity*32,STORAGE|COPY_DST);
+  const drops=buffer(capacity*32,STORAGE);
+  const aliveBits=buffer((capacity>>5)*4,STORAGE|COPY_DST);
   const seen=buffer(16+capacity*4,STORAGE|COPY_DST|GPUBufferUsage.INDIRECT);
   dev.queue.writeBuffer(seen,0,new Uint32Array([0,1,0,0]));
   const births=buffer(4096*32,STORAGE|COPY_DST);
 
   const count=1.6e6;
-  const dots=buffer(count*16,STORAGE|COPY_DST);
 
   const [L,H,B]=meta.tank;
   const sun=[.43208,.6811,-.5911],power=[6.314,5.974,5.481],ambient=[2.412,3.112,4.302];
@@ -94,23 +79,11 @@ export async function renderer(canvas,meta,sky,shapes) {
     {binding:3,visibility:V,texture:{viewDimension:'3d',sampleType:'uint'}},
   ]});
   const scene=new Float32Array(100+24*bodies),sceneB=buffer(scene.byteLength,UNIFORM|COPY_DST);
-  const farView=far.createView(),shapeView=shapeT.createView(),bendView=bendT.createView();
-  const group0Slot=[0,1].map(i=>dev.createBindGroup({layout:g0,entries:[
-    {binding:0,resource:{buffer:sceneB}},{binding:1,resource:linear},
-    {binding:2,resource:slots[i].phi.createView()},{binding:3,resource:farView},{binding:4,resource:slots[i].flow.createView()},
-    {binding:5,resource:shapeView},{binding:6,resource:bendView},
-  ]}));
-  const group0Mix=dev.createBindGroup({layout:g0,entries:[
-    {binding:0,resource:{buffer:sceneB}},{binding:1,resource:linear},
-    {binding:2,resource:phi.createView()},{binding:3,resource:farView},{binding:4,resource:flow.createView()},
-    {binding:5,resource:shapeView},{binding:6,resource:bendView},
-  ]});
-  let activeGroup0=group0Mix;
   const C=GPUShaderStage.COMPUTE,FV=GPUShaderStage.FRAGMENT|GPUShaderStage.VERTEX;
   const layout=(visibility,entries)=>dev.createBindGroupLayout({entries:entries.map((e,binding)=>({binding,visibility,...e}))});
   const rw={buffer:{type:'storage'}},ro={buffer:{type:'read-only-storage'}},un={buffer:{type:'uniform'}},t2={texture:{}},t2u={texture:{sampleType:'unfilterable-float'}},t3={texture:{viewDimension:'3d'}},sm={sampler:{}};
   const gBlend=layout(C,[un,sm,t3,t3,t3,t3,ro,ro,{storageTexture:{access:'write-only',format:half,viewDimension:'3d'}},{storageTexture:{access:'write-only',format:'rgba8snorm',viewDimension:'3d'}}]);
-  const gFoam=layout(C,[un,rw,ro,rw,rw]),gPhoton=layout(C,[rw,rw,un]);
+  const gFoam=layout(C,[un,rw,ro,rw,rw,rw]),gPhoton=layout(C,[rw,rw,un]);
   const gMain=layout(FV,[t2,sm,t3,t2,t3]),gSpray=layout(FV,[ro,ro]),gResolve=layout(FV,[t2,t2u,t2,sm]),gTracer=layout(C,[un,rw,ro]),gPoint=layout(FV,[ro,t2u,ro,ro,t3]);
   const shared=code.shared(meta);
   const module=(...s)=>dev.createShaderModule({code:s.join('\n')});
@@ -118,9 +91,33 @@ export async function renderer(canvas,meta,sky,shapes) {
   const compute=(module,entryPoint,l='auto',constants)=>dev.createComputePipelineAsync({layout:l==='auto'?l:pipe(l),compute:{module,entryPoint,constants}});
   const draw=(module,l,targets,entry='fs',extra={})=>dev.createRenderPipelineAsync({
     layout:l==='auto'?l:pipe(l),vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:entry,targets},primitive:{topology:'triangle-list'},...extra});
-  const mBlend=module(code.blend(half)),mMain=module(shared,code.main),mPoint=module(shared,code.points),mFoam=module(shared,code.foam),mSettle=module(code.settle),mBloom=module(code.bloom);
+  const mBlend=module(code.blend(half)),mMain=module(shared,code.main),mFoam=module(shared,code.foam),mSettle=module(code.settle),mBloom=module(code.bloom),mShrink=module(code.shrink);
   const hdr={format:'rgba16float'};
-  const [pDecode,pFlow,pFillPhi,pBlend,pSpawn,pAdvance,pGather,pPhoton,pGround,pVolume,pMain,pSpray,pResolve,pDown,pUp,pShow,pDry,pTracer,pPoint,pFly]=await Promise.all([
+  const pShrinkP=dev.createRenderPipelineAsync({layout:'auto',vertex:{module:mShrink},fragment:{module:mShrink,targets:[{format:'rgba8unorm-srgb'}]}});
+  const skyUp=Promise.resolve(sky).then(img=>{
+    if(dead) {img?.close?.();return;}
+    const skyT=dev.createTexture({size:[img.width,img.height],format:'rgba8unorm-srgb',mipLevelCount:levels,usage:T|D|R});
+    try {dev.queue.copyExternalImageToTexture({source:img},{texture:skyT},[img.width,img.height]);} finally {img?.close?.();}
+    return skyT;
+  });
+  const skyReady=Promise.all([pShrinkP,skyUp]).then(([pShrink,skyT])=>{
+    if(dead||!skyT) return;
+    const enc=dev.createCommandEncoder(),view=baseMipLevel=>skyT.createView({baseMipLevel,mipLevelCount:1});
+    for(let i=1;i<levels;i++) {
+      const pass=enc.beginRenderPass({colorAttachments:[{view:view(i),loadOp:'clear',storeOp:'store'}]});
+      pass.setPipeline(pShrink);
+      pass.setBindGroup(0,dev.createBindGroup({layout:pShrink.getBindGroupLayout(0),entries:[{binding:0,resource:view(i-1)}]}));
+      pass.draw(3); pass.end();
+    }
+    dev.queue.submit([enc.finish()]); return skyT;
+  });
+  const shapeReady=Promise.resolve(shapes).then(s=>{
+    if(dead) return;
+    const bn=meta.grain,shapeT=tex([bn,bn,s.length/bn/bn],'r16float',T|D);
+    dev.queue.writeTexture({texture:shapeT},s,{bytesPerRow:bn*2,rowsPerImage:bn},[bn,bn,s.length/bn/bn]);
+    return shapeT;
+  });
+  const [pDecode,pFlow,pFillPhi,pBlend,pSpawn,pAdvance,pGather,pPhoton,pGround,pVolume,pMain,pSpray,pResolve,pDown,pUp,pShow,skyT,shapeT]=await Promise.all([
     compute(module(code.decode(meta,half)),'main'),
     compute(mBlend,'flow',[gBlend]),compute(mBlend,'fill',[gBlend]),compute(mBlend,'main',[gBlend]),
     compute(mFoam,'spawn',[g0,gFoam]),compute(mFoam,'advance',[g0,gFoam]),compute(module(code.gather(half)),'main'),
@@ -133,13 +130,14 @@ export async function renderer(canvas,meta,sky,shapes) {
     draw(mBloom,'auto',[hdr],'down'),
     draw(mBloom,'auto',[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one'},alpha:{srcFactor:'zero',dstFactor:'one'}}}],'up'),
     draw(module(code.show),'auto',[{format}]),
-    dev.createRenderPipelineAsync({layout:pipe([g0,gMain]),vertex:{module:mMain,entryPoint:'vs'},fragment:{module:mMain,entryPoint:'fs',targets:[hdr,{format:'r32float'}],constants:{WATER:0}}}),
-    compute(module(shared,code.tracers),'main',[g0,gTracer]),
-    ...['vs','fly'].map(entryPoint=>dev.createRenderPipelineAsync({layout:pipe([g0,gPoint]),vertex:{module:mPoint,entryPoint},fragment:{module:mPoint,entryPoint:'fs',targets:[hdr]},
-      depthStencil:{format:'depth32float',depthCompare:'greater',depthWriteEnabled:true}})),
-  ]);
+    skyReady,shapeReady,
+  ]).catch(e=>{cleanup();throw e;});
   const group=(layout,...r)=>dev.createBindGroup({layout,entries:r.map((v,binding)=>({binding,resource:v}))});
   const buf=buffer=>({buffer});
+  const farView=far.createView(),shapeView=shapeT.createView(),bendView=bendT.createView();
+  const group0Slot=[0,1].map(i=>group(g0,buf(sceneB),linear,slots[i].phi.createView(),farView,slots[i].flow.createView(),shapeView,bendView));
+  const group0Mix=group(g0,buf(sceneB),linear,phi.createView(),farView,flow.createView(),shapeView,bendView);
+  let activeGroup0=group0Mix;
 
   const rank=buffer(2048,STORAGE|COPY_DST);
   {
@@ -159,14 +157,25 @@ export async function renderer(canvas,meta,sky,shapes) {
   const flowWG=blocks.map(v=>Math.ceil(v/4));
   const blendGroups=[0,1].map(i=>group(gBlend,buf(mixB),linear,slots[i].phi.createView(),slots[i^1].phi.createView(),
     slots[i].flow.createView(),slots[i^1].flow.createView(),buf(activeB),buf(fillB),phi.createView(),flow.createView()));
-  const foamG=group(gFoam,buf(stepB),buf(drops),buf(births),buf(cells),buf(seen));
-  const wet=buffer(4+bricks*4,STORAGE|COPY_DST),tracerG=group(gTracer,buf(stepB),buf(dots),buf(wet));
+  const foamG=group(gFoam,buf(stepB),buf(drops),buf(births),buf(cells),buf(seen),buf(aliveBits));
+  const wet=buffer(4+bricks*4,STORAGE|COPY_DST);
   const gatherG=group(pGather.getBindGroupLayout(0),buf(cells),foamT.createView());
   const photonG=group(gPhoton,buf(land),buf(glow),buf(settleB));
   const groundG=dev.createBindGroup({layout:pGround.getBindGroupLayout(0),entries:[{binding:0,resource:buf(land)},{binding:2,resource:landT.createView()},{binding:4,resource:buf(settleB)}]});
   const volumeG=dev.createBindGroup({layout:pVolume.getBindGroupLayout(0),entries:[{binding:1,resource:buf(glow)},{binding:3,resource:glowT.createView()},{binding:4,resource:buf(settleB)}]});
   const sprayG=group(gSpray,buf(drops),buf(seen));
   const mainG=group(gMain,skyT.createView(),wrap,foamT.createView(),landT.createView(),glowT.createView());
+  let dots,pDry,pTracer,pPoint,pFly,tracerG;
+  function ensureDry() {
+    if(dots) return;
+    dots=buffer(count*16,STORAGE|COPY_DST);
+    const mPoint=module(shared,code.points);
+    pDry=dev.createRenderPipeline({layout:pipe([g0,gMain]),vertex:{module:mMain,entryPoint:'vs'},fragment:{module:mMain,entryPoint:'fs',targets:[hdr,{format:'r32float'}],constants:{WATER:0}}});
+    pTracer=dev.createComputePipeline({layout:pipe([g0,gTracer]),compute:{module:module(shared,code.tracers),entryPoint:'main'}});
+    [pPoint,pFly]=['vs','fly'].map(entryPoint=>dev.createRenderPipeline({layout:pipe([g0,gPoint]),vertex:{module:mPoint,entryPoint},fragment:{module:mPoint,entryPoint:'fs',targets:[hdr]},depthStencil:{format:'depth32float',depthCompare:'greater',depthWriteEnabled:true}}));
+    tracerG=group(gTracer,buf(stepB),buf(dots),buf(wet));
+    if(targets) targets.points=group(gPoint,buf(dots),targets.dv,buf(drops),buf(seen),glowT.createView());
+  }
   const cellVolume=L*H*B/(G[0]*G[1]*G[2]);
   const photonArea=(x1-x0)*(z1-z0)/(LX*LZ*MULT*MULT)*sun[1];
 
@@ -183,13 +192,13 @@ export async function renderer(canvas,meta,sky,shapes) {
     const made=[],mk=(s,f,u)=>{const t=tex(s,f,u);made.push(t);return t;};
     let next;
     try {
-      const color=mk([w,h],'rgba16float',T|R),depth=mk([w,h],'r32float',T|R),near=mk([w,h],'depth32float',R);
+      const color=mk([w,h],'rgba16float',T|R),depth=mk([w,h],'r32float',T|R),near=mk([w,h],'depth32float',R|transient);
       const history=[0,1].map(()=>mk([ow,oh],'rgba16float',T|R));
       const glare=[];
       for(let i=1;i<=6;i++) glare.push(mk([Math.max(1,ow>>i),Math.max(1,oh>>i)],'rgba16float',T|R));
       const v=glare.map(t=>t.createView()),hv=history.map(t=>t.createView());
       next={color,depth,near,nv:near.createView(),history,glare,v,hv,cv:color.createView(),dv:depth.createView()};
-      next.points=group(gPoint,buf(dots),next.dv,buf(drops),buf(seen),glowT.createView());
+      if(dots) next.points=group(gPoint,buf(dots),next.dv,buf(drops),buf(seen),glowT.createView());
       next.resolve=[0,1].map(i=>group(gResolve,next.cv,next.dv,hv[1-i],linear));
       next.down=[...hv,...v.slice(0,-1)].map(s=>group(pDown.getBindGroupLayout(0),s,linear));
       next.up=v.slice(1).map(s=>group(pUp.getBindGroupLayout(0),s,linear));
@@ -414,8 +423,8 @@ export async function renderer(canvas,meta,sky,shapes) {
   let resetDrops=false,clearDots=false,slice=-1,water,clean=0;
   function reset() {
     const enc=dev.createCommandEncoder();
-    enc.clearBuffer(drops);
-    enc.clearBuffer(dots);
+    enc.clearBuffer(aliveBits);
+    if(dots) enc.clearBuffer(dots);
     resetDrops=true;
     clearDots=false;
     slice=-1;
@@ -545,7 +554,7 @@ export async function renderer(canvas,meta,sky,shapes) {
   function look(v) {
     const flipMode='fluid' in v&&v.fluid!==fluid;
     const nextRadius=v.radius??radius;
-    if(flipMode) {fluid=v.fluid;fresh=4;clearDots=true;}
+    if(flipMode) {fluid=v.fluid;fresh=4;if(!fluid) ensureDry();if(dots) clearDots=true;}
     if(flipMode||nextRadius!==radius) {radius=nextRadius;last=undefined;}
     brightness=v.brightness??brightness;
     still=0;

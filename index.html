@@ -197,10 +197,11 @@
     <div id="status"><span id="fps-badge"></span><span id="particle-counter"></span></div>
     <a id="back-link" href="https://dimitrichrysafis.github.io/">Back</a>
     <canvas id="fluidCanvas" tabindex="0"></canvas>
-    <script defer src="vendor/dat.gui/dat.gui.min.js"></script>
     <script type="module">
         const params = new URLSearchParams(location.search);
         const name = ['waves', 'dambreak'].find(v => v === params.get('scene'));
+        const hud = params.get('hud') !== '0';
+        if (!hud) document.body.classList.add('bare');
         if (name) document.title = name === 'waves' ? 'Wave Tank' : 'Dam Break';
         const size = ['10', '82'].find(v => v === params.get('size')) ?? '40';
         const link = document.querySelector(`[data-scene="${name === 'dambreak' ? name + size : name ?? 'river'}"]`);
@@ -218,28 +219,55 @@
         }
         document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
         document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
-        const river = !name && navigator.gpu && import('./main.js?v=20261223b');
-        const supported = name ? null : navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).then(adapter => {
-            const limits = adapter?.limits;
-            return limits?.maxStorageBuffersPerShaderStage >= 8 && limits.maxBufferSize >= 63058416 &&
-                limits.maxStorageBufferBindingSize >= 63058416 ? adapter : null;
-        }).catch(() => null);
-        const adapter = await supported;
-        const film = !name && !adapter;
-        if (params.get('hud') === '0' && !adapter) document.body.classList.add('bare');
+        const preload = list => list.forEach(href => document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href })));
+        const loadDat = () => window.dat ? Promise.resolve() : new Promise(r => document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/dat.gui/dat.gui.min.js', onload: r, onerror: r })));
         const fail = reason => {
             document.getElementById('error-message').style.display = 'block';
             document.getElementById('error-reason').textContent = reason;
         };
-        if (film) {
-            const video = document.getElementById('film');
-            video.hidden = false;
-            video.autoplay = true;
-            video.poster = 'media/dambreak.jpg';
-            video.src = 'media/dambreak.mp4';
-            document.getElementById('fluidCanvas').hidden = true;
-            document.getElementById('status').hidden = true;
-        } else (name ? import('./wave/main.js') : river.then(m => m.main(adapter))).catch(e => fail(e.message));
+        if (name) {
+            if (!navigator.gpu) fail('This demo needs WebGPU. Open it in a current version of Chrome.');
+            else {
+                let boot;
+                try {
+                    const dir = name === 'waves' ? './data/' : (size === '10' ? './dam_10m/' : size === '82' ? './dam/' : './dam_40m/');
+                    const base = new URL(params.get('data') || new URL(dir, new URL('./wave/', location.href)), location.href).href;
+                    if (hud) window.__datReady = loadDat();
+                    preload(['./wave/main.js?v=20261224a', './wave/gpu.js?v=20261224a', './wave/shaders.js?v=20261224a', './camera.js?v=20261222a', './common.js?v=20261222a']);
+                    const worker = new Worker('./wave/decode.js?v=20261224a', { type: 'module' });
+                    boot = { worker, msgs: [], workerError: false, dead: false };
+                    worker.onerror = () => { boot.workerError = true; };
+                    worker.onmessage = ({ data }) => boot.msgs.push(data);
+                    boot.adapterP = navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).catch(() => null);
+                    boot.metaP = fetch(base + 'wave.json', { cache: 'no-cache' }).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                    boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return r.blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
+                    boot.shapesGzP = fetch('./wave/assets/shapes.gz').then(r => { if (!r.ok) throw Error('Could not load shapes.gz'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
+                    boot.chunk0P = !(Number(params.get('t')) > 0) ? fetch(base + '000.wave', { cache: 'no-cache' }).then(r => { if (!r.ok) throw Error('Could not load wave chunk 000'); return r.arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ chunk: 0, data: b }, [b]); }) : null;
+                    for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) p?.catch(() => {});
+                    window.__waveBoot = boot;
+                    import('./wave/main.js?v=20261224a').catch(e => { boot.dead = true; boot.skyP.then(s => s?.close?.(), () => {}); worker.terminate(); fail(e?.message ?? e); });
+                } catch (e) {
+                    if (boot) { boot.dead = true; boot.skyP?.then(s => s?.close?.(), () => {}); boot.worker?.terminate(); }
+                    fail(e?.message ?? e);
+                }
+            }
+        } else {
+            if (navigator.gpu) preload(['./main.js?v=20261223b', './camera.js?v=20261222a', './mls-mpm/mls-mpm.js?v=20261222a', './render/fluidRender.js?v=20261222a', './profiler.js?v=20261216b', './common.js?v=20261222a', './scenes.js?v=20261216b']);
+            const river = navigator.gpu && import('./main.js?v=20261223b');
+            const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).then(a => a ?? navigator.gpu.requestAdapter()).then(a => {
+                const l = a?.limits;
+                return l?.maxStorageBuffersPerShaderStage >= 8 && l.maxBufferSize >= 63058416 && l.maxStorageBufferBindingSize >= 63058416 ? a : null;
+            }).catch(() => null);
+            if (!adapter) {
+                const video = document.getElementById('film');
+                video.hidden = false;
+                video.autoplay = true;
+                video.poster = 'media/dambreak.jpg';
+                video.src = 'media/dambreak.mp4';
+                document.getElementById('fluidCanvas').hidden = true;
+                document.getElementById('status').hidden = true;
+            } else Promise.all([river, hud ? loadDat() : null]).then(([m]) => m.main(adapter)).catch(e => fail(e?.message ?? e));
+        }
     </script>
 </body>
 </html>

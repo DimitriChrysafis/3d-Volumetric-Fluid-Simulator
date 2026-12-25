@@ -2,7 +2,7 @@ import { Camera } from './camera.js?v=20261222a';
 import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261222a';
 import { FluidRenderer } from './render/fluidRender.js?v=20261222a';
 import { GpuProfiler } from './profiler.js?v=20261216b';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax } from './common.js?v=20261222a';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, loadShader } from './common.js?v=20261222a';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -83,8 +83,22 @@ async function init(adapter) {
   const allowSubgroups = urlParams.get('subgroups') !== '0';
   const allowF16 = urlParams.get('f16') !== '0';
   const profileEnabled = urlParams.get('profile') === '1';
+  const sgMin = adapter.info?.subgroupMinSize ?? 0;
+  const sgMax = adapter.info?.subgroupMaxSize ?? 0;
+  const wgslLang = navigator.gpu.wgslLanguageFeatures;
+  const wantSubgroups = allowSubgroups && adapter.features.has('subgroups');
+  const wantSortSg = wantSubgroups && (wgslLang?.has('subgroup_id') ?? false) && sgMin >= 16 && sgMax >= sgMin && sgMax <= 128;
+  const wantSg32 = wantSubgroups && sgMin === 32 && sgMax === 32;
+  for (const name of [
+    'mls-mpm/sceneSdf', 'mls-mpm/particlePos', wantSortSg ? 'mls-mpm/sortB6_subgroups' : 'mls-mpm/sortB6',
+    'mls-mpm/clearGrid', 'mls-mpm/allocBricks', 'mls-mpm/p2g_1', 'mls-mpm/p2g_2', 'mls-mpm/updateGrid',
+    'mls-mpm/g2p', 'mls-mpm/ducks', 'render/common', 'render/submerge', 'render/scene', 'render/duck',
+    'render/sphere', 'render/spherePrepare', 'render/hiZBuild', 'render/ssfr', 'render/ssfrSmooth', 'render/binCull',
+    ...(wantSg32 ? ['render/spherePrepareFluid'] : []),
+  ]) loadShader(name).catch(() => {});
+
   const requiredFeatures = [];
-  if (allowSubgroups && adapter.features.has('subgroups')) requiredFeatures.push('subgroups');
+  if (wantSubgroups) requiredFeatures.push('subgroups');
   if (allowF16 && adapter.features.has('shader-f16')) requiredFeatures.push('shader-f16');
   if (adapter.features.has('indirect-first-instance')) requiredFeatures.push('indirect-first-instance');
   if (profileEnabled && adapter.features.has('timestamp-query')) requiredFeatures.push('timestamp-query');
@@ -94,7 +108,6 @@ async function init(adapter) {
     maxStorageBufferBindingSize: 134217728,
     maxStorageBuffersPerShaderStage: 8,
     maxStorageTexturesPerShaderStage: 4,
-    maxStorageTexturesPerBindGroup: 4,
     maxComputeWorkgroupStorageSize: 16384,
   };
   const requiredLimits = {};
@@ -104,10 +117,10 @@ async function init(adapter) {
       requiredLimits[key] = key === 'maxComputeWorkgroupStorageSize' ? Math.min(adapterVal, 32768) : adapterVal;
     }
   }
-  const device = await adapter.requestDevice({
-    requiredFeatures,
-    requiredLimits,
-  }).catch(() => null);
+  const device = await adapter.requestDevice({ requiredFeatures, requiredLimits })
+    .catch(() => adapter.requestDevice({ requiredLimits }))
+    .catch(() => adapter.requestDevice())
+    .catch(() => null);
   if (!device) throw new Error('Could not initialize the WebGPU device.');
   device.addEventListener('uncapturederror', (ev) => {
     const msg = ev.error?.message || String(ev.error);
@@ -116,14 +129,11 @@ async function init(adapter) {
     if (window.__wgpuErrors.length < 6) window.__wgpuErrors.push(msg);
   });
 
-  const sgMin = adapter.info?.subgroupMinSize ?? 0;
-  const sgMax = adapter.info?.subgroupMaxSize ?? 0;
   const hasSubgroups = device.features.has('subgroups');
-  const wgslLang = navigator.gpu.wgslLanguageFeatures;
   const hasSubgroupId = hasSubgroups && (wgslLang?.has('subgroup_id') ?? false);
   const gpuCaps = {
-    subgroups: hasSubgroups && sgMin >= 4 && sgMax <= 128,
-    subgroupsScan256: hasSubgroupId && sgMin >= 16 && sgMax <= 128,
+    subgroups: hasSubgroups && sgMin >= 4 && sgMax >= sgMin && sgMax <= 128,
+    subgroupsScan256: hasSubgroupId && sgMin >= 16 && sgMax >= sgMin && sgMax <= 128,
     f16: device.features.has('shader-f16'),
     timestampQuery: device.features.has('timestamp-query'),
     transientAttachment: 'TRANSIENT_ATTACHMENT' in GPUTextureUsage ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0,
@@ -316,13 +326,18 @@ export async function main(adapter) {
       }
       simulator.setDuckBuffer(duckBuffer);
       renderer.setDuckBuffer(duckBuffer);
-      device.queue.onSubmittedWorkDone().then(() => oldBuffer.destroy());
+      oldBuffer.destroy();
       return true;
     }
 
+    const startFluidMode = urlParams.get('mode') === 'fluid';
     const boxSize = [BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH];
     const simulator = new MLSMPMSimulator(device, blockBuffer, duckBuffer, boxSize, finalParticles, gpuCaps);
     const renderer = new FluidRenderer(device, canvas, presentationFormat, renderUniformBuffer, blockBuffer, duckBuffer, gpuCaps, simulator);
+    if (startFluidMode) {
+      renderer.renderMode = 'fluid';
+      renderUniformsViews.fluid_style[0] = 1;
+    }
     await Promise.all([simulator.initialize(), renderer.initialize()]);
     simulator.setVisBuffers(renderer.visBitsBufs);
 
@@ -993,7 +1008,6 @@ export async function main(adapter) {
       renderUniformsDirty = true;
     }
 
-    const startFluidMode = urlParams.get('mode') === 'fluid';
     const startFastSmooth = urlParams.get('fastSmooth') === '1';
     const settings = {
       fluidMode: startFluidMode,

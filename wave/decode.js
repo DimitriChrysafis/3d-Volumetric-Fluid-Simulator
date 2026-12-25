@@ -1,5 +1,28 @@
-let meta,gen=0,focus=0,busy=false;
+let meta,gen=0,focus=0,busy=false,prefetch=true;
 const chunks=new Map();
+
+function f16(v) {
+  if(!v) return 0;
+  const s=v<0?0x8000:0,a=v<0?-v:v,b=31-Math.clz32(a),d=b-10;
+  return b<=10?s|(((b+1)<<10)+(a<<(10-b))):s|(((b+1)<<10)+((a+(1<<(d-1))-1+((a>>>d)&1))>>>d));
+}
+async function decodeShapes(gz) {
+  const ds=new DecompressionStream('gzip'),w=ds.writable.getWriter();
+  w.write(gz).catch(()=>{}); w.close().catch(()=>{});
+  const bytes=new Uint8Array(await new Response(ds.readable).arrayBuffer()),n=bytes.length/2,row=128;
+  const hasF16=typeof Float16Array!=='undefined',shapes=hasF16?new Float16Array(n):new Uint16Array(n),u16=hasF16?new Uint16Array(shapes.buffer):shapes;
+  if(hasF16) for(let i=0;i<n;i+=row) for(let j=i,v=0;j<i+row;j++) {v=(v+(bytes[j]|bytes[n+j]<<8))<<16>>16;shapes[j]=v/8192;}
+  else for(let i=0;i<n;i+=row) for(let j=i,v=0;j<i+row;j++) {v=(v+(bytes[j]|bytes[n+j]<<8))<<16>>16;u16[j]=f16(v);}
+  const reachNorm=Array.from({length:n/row**3},(_,s)=>{
+    const at=s*row**3; let cx=0,cy=0,cz=0,many=0,far=0;
+    for(let pass=0;pass<2;pass++) for(let i=0;i<row**3;i+=7) if(u16[at+i]>0x8000) {
+      const x=i&127,y=(i>>7)&127,z=i>>14;
+      if(pass) far=Math.max(far,(x-cx/many)**2+(y-cy/many)**2+(z-cz/many)**2); else {cx+=x;cy+=y;cz+=z;many++;}
+    }
+    return Math.sqrt(far)/row;
+  });
+  postMessage({shapes:u16,reachNorm},[u16.buffer]);
+}
 
 async function inflate(data,size,out=new Uint8Array(size)) {
   const stream=new DecompressionStream('deflate'),writer=stream.writable.getWriter();
@@ -35,11 +58,11 @@ function drop(test) {
 async function ahead(c) {
   const n=meta.chunks.length;
   focus=c;
-  drop(i=>(i-c+n)%n>16&&(c-i+n)%n>2);
-  if(busy) return;
+  drop(i=>(i-c+n)%n>7&&(c-i+n)%n>2);
+  if(busy||!prefetch) return;
   busy=true;
   const next=()=>[0,1,2,3,4,5,6].map(i=>(focus+i)%n).find(i=>!chunks.get(i)?.done);
-  try {for(let i=next();i!==undefined;i=next()) await chunk(i);} catch {}
+  try {for(let i=next();prefetch&&i!==undefined;i=next()) await chunk(i);} catch {}
   busy=false;
 }
 function distances(table,[X,Y,Z]) {
@@ -157,7 +180,11 @@ async function frame(k,g) {
   postMessage({gen,k,births,total,pad,pose,bend,table,wet,coeff,flow,far,born},[pose.buffer,bend.buffer,table.buffer,wet.buffer,coeff.buffer,flow.buffer,far.buffer,born.buffer]);
 }
 onmessage=({data})=>{
-  if(data.base) {
+  if(data.meta) meta=data.meta;
+  else if(data.chunk!==undefined) {if(!chunks.has(data.chunk)) chunks.set(data.chunk,{data:Promise.resolve(data.data),stop:new AbortController(),done:true});}
+  else if(data.shapesGz) decodeShapes(data.shapesGz).catch(e=>postMessage({shapesError:e?.message??String(e)}));
+  else if(data.shapes) fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes.gz');return r.arrayBuffer();}).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message??String(e)}));
+  else if(data.base) {
     fetch(data.base+'wave.json',{cache:'no-cache'}).then(async r=>{
       if(!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.');
       meta={...await r.json(),base:data.base};
@@ -166,6 +193,7 @@ onmessage=({data})=>{
   } else if(data.preload!==undefined) {
     chunk(meta.table[data.preload][0]);
   } else {
+    if(data.prefetch!==undefined) prefetch=data.prefetch;
     if(data.gen!==gen) {
       const n=meta.chunks.length;
       gen=data.gen;

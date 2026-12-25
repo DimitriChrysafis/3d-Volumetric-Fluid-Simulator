@@ -361,6 +361,7 @@ export const foam=`
 @group(1) @binding(3) var<storage,read_write> cells:array<atomic<u32>>;
 struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>}
 @group(1) @binding(4) var<storage,read_write> seen:Visible;
+@group(1) @binding(5) var<storage,read_write> aliveBits:array<atomic<u32>>;
 @compute @workgroup_size(64) fn spawn(@builtin(global_invocation_id) g:vec3u) {
   let n=T.births*T.copies;
   let i=g.x+g.y*4096u;
@@ -378,31 +379,39 @@ struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>
   d.life=0.35+0.65*j.w;
   let k=0.001+0.999*q.w;
   d.kind=select(k,-k,b.kind>0.5);
-  drops[(T.head+i)%T.capacity]=d;
+  let dst=(T.head+i)%T.capacity;
+  drops[dst]=d;
+  atomicOr(&aliveBits[dst>>5u],1u<<(dst&31u));
 }
 @compute @workgroup_size(256) fn advance(@builtin(global_invocation_id) g:vec3u) {
   let i=g.x+g.y*65536u;
   if(i>=T.capacity) {return;}
+  if((atomicLoad(&aliveBits[i>>5u])&(1u<<(i&31u)))==0u) {return;}
   var d=drops[i];
-  if(d.life<=0.0) {return;}
+  if(d.life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
   let h=S.field.w;
   let s=sd(d.pos);
-  let u=flow(d.pos);
   let dt=T.dt;
   let r=abs(d.kind);
   var air=d.kind<0.0&&s>=-0.5*h&&(s>=0.0||d.vel.y>0.0);
   var fade=0.0;
   if(s<-1.8*h) {
+    let u=flow(d.pos);
     let rise=vec3f(0,0.08+0.26*r,0);
     d.vel=mix(u+rise,d.vel,exp(-14.0*dt));
     fade=0.32-0.08*r;
   } else if(!air) {
-    let n=normal(d.pos);
-    air=s>clamp(2.4*h,0.06,0.14)||(s>0.25*h&&dot(d.vel-u,n)>0.65&&length(d.vel)>2.2);
-    if(!air) {
-      d.vel=mix(u,d.vel,exp(-12.0*dt));
-      d.pos-=n*(s-0.002)*(1.0-exp(-50.0*dt));
-      fade=0.17+0.84*r*r;
+    if(s>clamp(2.4*h,0.06,0.14)) {
+      air=true;
+    } else {
+      let u=flow(d.pos);
+      let n=normal(d.pos);
+      air=s>0.25*h&&dot(d.vel-u,n)>0.65&&length(d.vel)>2.2;
+      if(!air) {
+        d.vel=mix(u,d.vel,exp(-12.0*dt));
+        d.pos-=n*(s-0.002)*(1.0-exp(-50.0*dt));
+        fade=0.17+0.84*r*r;
+      }
     }
   }
   if(air) {
@@ -425,8 +434,8 @@ struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>
   if(air&&(any(wall)||sunk>0.0||any(free!=d.pos))) {d.vel*=0.25;fade+=0.9;}
   d.pos=free;
   d.life-=dt*fade;
+  if(d.life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
   drops[i]=d;
-  if(d.life<=0.0) {return;}
   if(air||s>-2.2*h) {seen.ids[atomicAdd(&seen.vertices,3u)/3u]=i;}
   let n=vec3i(vec3u(S.field.xyz)/2u);
   let p=grid(d.pos)/2.0-0.25;
@@ -438,7 +447,8 @@ struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>
     let c=b+o;
     if(any(c<vec3i(0))||any(c>=n)) {continue;}
     let a=mix(1.0-f,f,vec3f(o));
-    atomicAdd(&cells[c.x+n.x*(c.y+n.y*c.z)],u32(a.x*a.y*a.z*w));
+    let val=u32(a.x*a.y*a.z*w);
+    if(val>0u) {atomicAdd(&cells[c.x+n.x*(c.y+n.y*c.z)],val);}
   }
 }`;
 export const gather=half=>`

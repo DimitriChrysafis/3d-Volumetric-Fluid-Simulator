@@ -519,7 +519,6 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             this.allocBricksSub0Pipeline,
             this.allocBricksSub1Pipeline,
             this.updateGridPipeline,
-            this.updateGridSlowPipeline,
             this.ducksPipeline,
         ] = await Promise.all([
             compileFirst(this.device, [
@@ -548,7 +547,6 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             createPipeline('alloc bricks sub0 pipeline', allocBricksModule, 'alloc_bricks_sub0', allocBricksConstants),
             createPipeline('alloc bricks sub1 pipeline', allocBricksModule, 'alloc_bricks_sub1', allocBricksConstants),
             createPipeline('update grid pipeline', updateGridModule, 'updateGrid', updateBaseConstants),
-            createPipeline('update grid slow pipeline', updateGridModule, 'updateGrid', { ...updateBaseConstants, dt: 2 * TIMESTEP }),
             createPipeline('ducks buoyancy pipeline', ducksModule, 'updateDucks', {
                 wet_mass_threshold_f16: f32ToF16Bits(0.3),
                 box_x: this.boxWidth,
@@ -558,6 +556,20 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
                 blocks_z: this.blocksZ,
             }),
         ]);
+        this.updateGridSlowPipeline = null;
+        this.updateGridSlowBindGroup = null;
+        this._ensureUpdateGridSlow = () => {
+            if (this.updateGridSlowPipeline) return;
+            this.updateGridSlowPipeline = this.device.createComputePipeline({
+                label: 'update grid slow pipeline',
+                layout: 'auto',
+                compute: { module: updateGridModule, entryPoint: 'updateGrid', constants: { ...updateBaseConstants, dt: 2 * TIMESTEP } },
+            });
+            this.updateGridSlowBindGroup = this._bindGroup(this.updateGridSlowPipeline, {
+                0: this.cellVelBuffer, 1: this.cellMassBuffer, 2: this.cellVelF16Buffer,
+                3: this.obstacleBuffer, 4: this.duckBuffer, 5: this.duckParamsBuffer,
+            });
+        };
         this.usingG2PHist = !!(this.g2pSub1HistPipeline && this.recycleFixupPipeline);
 
         this._rebuildAllBindGroups();
@@ -634,7 +646,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             3: this.obstacleBuffer, 4: this.duckBuffer, 5: this.duckParamsBuffer,
         });
         this.updateGridBindGroup = makeUpdateGridBG(this.updateGridPipeline);
-        this.updateGridSlowBindGroup = makeUpdateGridBG(this.updateGridSlowPipeline);
+        if (this.updateGridSlowPipeline) this.updateGridSlowBindGroup = makeUpdateGridBG(this.updateGridSlowPipeline);
 
         const g2pBindings = (idx) => ({
             0: this.posBufs[idx], 1: this.velCmatBuffer, 2: this.cellVelF16Buffer,
@@ -1073,6 +1085,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
             if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, i === 0 ? 'updateGrid_0' : 'updateGrid_1');
             if (singleSubstep) {
+                if (!this.updateGridSlowPipeline) this._ensureUpdateGridSlow();
                 computePass.setPipeline(this.updateGridSlowPipeline);
                 computePass.setBindGroup(0, this.updateGridSlowBindGroup);
             } else {
