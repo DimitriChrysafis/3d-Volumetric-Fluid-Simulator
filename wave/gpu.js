@@ -84,7 +84,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const sun=[.43208,.6811,-.5911],power=[8.30,7.70,6.80],ambient=[1.38,1.88,2.74];
   const shift=[-sun[0]/sun[1]*H,-sun[2]/sun[1]*H],m=.7;
   const x0=Math.min(0,shift[0])-m,x1=L+Math.max(0,shift[0])+m,z0=Math.min(0,shift[1])-m,z1=B+Math.max(0,shift[1])+m;
-  const LX=1280,LZ=Math.round(LX*(z1-z0)/(x1-x0)/8)*8,MULT=2;
+  const LX=1280,LZ=Math.round(LX*(z1-z0)/(x1-x0)/8)*8;
   const G=meta.tank.map(v=>Math.round(v*Math.cbrt(12960/(L*H*B)))*4);
   const landSize=LX*LZ*4,glowSize=G[0]*G[1]*G[2]*4;
   const land=buffer(landSize*2,STORAGE|COPY_DST),glow=buffer(glowSize*2,STORAGE|COPY_DST);
@@ -159,7 +159,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     compute(module(code.decode(meta,halfStore?half:null,phiBpr>>2)),'main'),
     compute(mBlend,'flow',[gBlend]),compute(mBlend,'fill',[gBlend]),compute(mBlend,'main',[gBlend]),
     compute(mFoam,'spawn',[g0,gFoam]),compute(mFoam,'emit',[g0,gFoam]),compute(mFoam,'advance',[g0,gFoam]),compute(module(code.gather(halfStore?half:null,fine,foamBpr>>2)),'main'),
-    compute(module(shared,code.photons),'main',[g0,gPhoton],{LX,LZ,MULT,GX:G[0],GY:G[1],GZ:G[2]}),
+    compute(module(shared,code.photons),'main',[g0,gPhoton],{LX,LZ,GX:G[0],GY:G[1],GZ:G[2]}),
     compute(mSettle,'ground'),compute(mSettle,'volume'),
     draw(mMain,[g0,gMain],[hdr,{format:'r16float'}],'wet',{depthStencil:{format:'depth32float',depthCompare:'always',depthWriteEnabled:true}}),
     draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one'}}},{format:'r16float',writeMask:0}],
@@ -234,7 +234,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     if(targets) targets.points=group(gPoint,buf(dots),targets.dv,buf(drops),buf(seen),glowT.createView());
   }
   const cellVolume=L*H*B/(G[0]*G[1]*G[2]);
-  const photonArea=(x1-x0)*(z1-z0)/(LX*LZ*MULT*MULT)*sun[1];
+  const photonArea=(x1-x0)*(z1-z0)/(LX*LZ*2)*sun[1];
 
   let size=[0,0],targets,flip=0,head=0,last,counter=0,still=0,fluid=true,fresh=4,radius=.024,brightness=1;
   function resize(w,h,ow,oh) {
@@ -624,11 +624,11 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     dev.queue.writeBuffer(sceneB,0,scene);
     clean=slice>=0&&water===k+f?clean+1:0;
     water=k+f;
-    const photons=clean<=20;
+    const photons=clean<=40;
     if(photons) {
       const slot=Math.max(0,slice),layers=slice<0?2:1;
-      const keep=slice<0?0:clean?1-1/clean:1/3;
-      settleF32[0]=1/1024/(MULT*MULT); settleF32[1]=photonArea/8192/cellVolume/sun[1]; settleF32[2]=keep; settleF32[3]=slot;
+      const keep=slice<0?0:clean?1-1/clean:-1/3;
+      settleF32[0]=1/1024/2; settleF32[1]=photonArea/8192/cellVolume/sun[1]; settleF32[2]=keep; settleF32[3]=slot;
       dev.queue.writeBuffer(settleB,0,settleF32);
       enc.clearBuffer(land,slot*landSize,layers*landSize);
       enc.clearBuffer(glow,slot*glowSize,layers*glowSize);
@@ -636,7 +636,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       const pass=enc.beginComputePass(photonPassDesc);
       pass.setPipeline(pPhoton);
       pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,photonG);
-      pass.dispatchWorkgroups(LX*MULT/16,LZ*MULT/8,layers);
+      pass.dispatchWorkgroups(LX/8,LZ/8,layers);
       slice=1-slot;
       pass.setPipeline(pGround); pass.setBindGroup(0,groundG);
       pass.dispatchWorkgroups(directSettle?LX/8:Math.ceil((LX>>1)/8),LZ/8);

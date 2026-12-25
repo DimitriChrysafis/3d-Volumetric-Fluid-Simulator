@@ -716,7 +716,7 @@ export const photons=`
 @group(1) @binding(0) var<storage,read_write> land:array<atomic<u32>>;
 @group(1) @binding(1) var<storage,read_write> glow:array<atomic<u32>>;
 @group(1) @binding(2) var<uniform> slice:vec4f;
-override LX:u32; override LZ:u32; override MULT:u32; override GX:u32; override GY:u32; override GZ:u32;
+override LX:u32; override LZ:u32; override GX:u32; override GY:u32; override GZ:u32;
 fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
   let n=vec3f(f32(GX),f32(GY),f32(GZ));
   let w=u32(power*len*4096.0);
@@ -729,11 +729,11 @@ fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) g:vec3u) {
   let size=vec2f(f32(LX),f32(LZ));
   let slot=u32(slice.w)+g.z;
-  let q=vec2u(g.x*2u+((g.y+slot)&1u),g.y);
+  let sub=select(vec2f(0.25),vec2f(0.75),((g.x+g.y+slot)&1u)!=0u);
   let j=vec2f((u32(S.frame)*vec2u(3242174889u,2447445414u))>>vec2u(8u))/16777216.0;
-  let uv=(vec2f(q)+select(vec2f(0.5),j,S.size.w==0.0))/(size*f32(MULT));
+  let uv=(vec2f(g.xy)+select(sub,j,S.size.w==0.0))/size;
   let start=S.region.xy+uv*S.region.zw;
-  let r=hash4(vec4u(q,u32(S.frame),17u));
+  let r=hash4(vec4u(g.xy,u32(S.frame),17u));
   var o=vec3f(start.x,0,start.y)+S.sun.xyz*((S.tank.y+0.05)/S.sun.y);
   var d=-S.sun.xyz;
   var power=1.0;
@@ -813,21 +813,19 @@ fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
     atomicAdd(&land[slot*LX*LZ+u32(c.x)+LX*u32(c.y)],u32(w.x*w.y*power*1024.0));
   }
 }`;
-export const settle=p=>!p?`
+export const settle=p=>`
 @group(0) @binding(0) var<storage,read_write> land:array<u32>;
 @group(0) @binding(1) var<storage,read_write> glow:array<u32>;
-@group(0) @binding(2) var landOut:texture_storage_2d<r32float,read_write>;
-@group(0) @binding(3) var glowOut:texture_storage_3d<r32float,read_write>;
+@group(0) @binding(2) ${p?'var<storage,read_write> landOut:array<u32>':'var landOut:texture_storage_2d<r32float,read_write>'};
+@group(0) @binding(3) ${p?'var<storage,read_write> glowOut:array<u32>':'var glowOut:texture_storage_3d<r32float,read_write>'};
 struct Settle {land:f32,glow:f32,keep:f32,pad:f32}
 @group(0) @binding(4) var<uniform> U:Settle;
-@compute @workgroup_size(8,8) fn ground(@builtin(global_invocation_id) g:vec3u) {
-  let n=textureDimensions(landOut);
-  if(any(g.xy>=n)) {return;}
+fn landAt(p:vec2u,n:vec2u)->f32 {
   let stride=n.x*n.y;
   var s=0.0; var sharp=0.0; var total=0.0; var sTot=0.0;
   var hi=0.0;
   for(var y=-1;y<=1;y++) {for(var x=-1;x<=1;x++) {
-    let c=vec2i(g.xy)+vec2i(x,y);
+    let c=vec2i(p)+vec2i(x,y);
     if(any(c<vec2i(1))||any(c>=vec2i(n)-1)) {continue;}
     let i=u32(c.x)+n.x*u32(c.y);
     let val=f32(land[i]+land[i+stride])*U.land;
@@ -837,62 +835,64 @@ struct Settle {land:f32,glow:f32,keep:f32,pad:f32}
     sharp+=ws*val; sTot+=ws;
     hi=max(hi,val);
   }}
-  var v=select(1.0,s/total,total>0.0);
-  if(total>0.0) {
-    let vs=sharp/sTot;
-    let caust=smoothstep(1.04,1.24,hi);
-    v=mix(v,vs+max(0.0,vs-v)*0.22,caust);
+  if(total<=0.0) {return 1.0;}
+  let v=s/total; let vs=sharp/sTot;
+  return mix(v,vs+max(0.0,vs-v)*0.22,smoothstep(1.04,1.24,hi));
+}
+fn glowAt(g:vec3u,n:vec3u)->f32 {
+  let stride=n.x*n.y*n.z;
+  let i=g.x+n.x*(g.y+n.y*g.z);
+  let raw=glow[i]+glow[i+stride];
+  var v=f32(raw)*U.glow;
+  if(U.keep<0.0) {
+    var s=f32(raw);
+    var tw=0.0;
+    let nx=n.x; let nxy=n.x*n.y;
+    if(g.x>0u) {let u=glow[i-1u]+glow[i-1u+stride]; if(u>0u) {s+=0.16*f32(u); tw+=0.16;}}
+    if(g.x+1u<n.x) {let u=glow[i+1u]+glow[i+1u+stride]; if(u>0u) {s+=0.16*f32(u); tw+=0.16;}}
+    if(g.y>0u) {let u=glow[i-nx]+glow[i-nx+stride]; if(u>0u) {s+=0.16*f32(u); tw+=0.16;}}
+    if(g.y+1u<n.y) {let u=glow[i+nx]+glow[i+nx+stride]; if(u>0u) {s+=0.16*f32(u); tw+=0.16;}}
+    if(g.z>0u) {let u=glow[i-nxy]+glow[i-nxy+stride]; if(u>0u) {s+=0.16*f32(u); tw+=0.16;}}
+    if(g.z+1u<n.z) {let u=glow[i+nxy]+glow[i+nxy+stride]; if(u>0u) {s+=0.16*f32(u); tw+=0.16;}}
+    if(raw>0u||tw>=0.55) {v=s/(1.0+tw)*U.glow;}
   }
-  textureStore(landOut,g.xy,vec4f(mix(v,textureLoad(landOut,g.xy).r,U.keep),0,0,0));
+  return v;
+}
+${!p?`
+@compute @workgroup_size(8,8) fn ground(@builtin(global_invocation_id) g:vec3u) {
+  let n=textureDimensions(landOut);
+  if(any(g.xy>=n)) {return;}
+  let v=landAt(g.xy,n);
+  let old=textureLoad(landOut,g.xy).r;
+  let k=select(U.keep,(-U.keep)*(1.0-0.85*smoothstep(0.10,0.45,abs(v-old)/(0.45+max(v,old)))),U.keep<0.0);
+  textureStore(landOut,g.xy,vec4f(mix(v,old,k),0,0,0));
 }
 @compute @workgroup_size(4,4,4) fn volume(@builtin(global_invocation_id) g:vec3u) {
   let n=textureDimensions(glowOut);
   if(any(g>=n)) {return;}
-  let i=g.x+n.x*(g.y+n.y*g.z);
-  let v=f32(glow[i]+glow[i+n.x*n.y*n.z])*U.glow;
-  textureStore(glowOut,g,vec4f(mix(v,textureLoad(glowOut,g).r,U.keep),0,0,0));
+  let v=glowAt(g,n);
+  let old=textureLoad(glowOut,g).r;
+  let k=select(U.keep,(-U.keep)*(1.0-0.55*smoothstep(0.15,0.55,abs(v-old)/(0.35+max(v,old)))),U.keep<0.0);
+  textureStore(glowOut,g,vec4f(mix(v,old,k),0,0,0));
 }`:`
-@group(0) @binding(0) var<storage,read_write> land:array<u32>;
-@group(0) @binding(1) var<storage,read_write> glow:array<u32>;
-@group(0) @binding(2) var<storage,read_write> landOut:array<u32>;
-@group(0) @binding(3) var<storage,read_write> glowOut:array<u32>;
-struct Settle {land:f32,glow:f32,keep:f32,pad:f32}
-@group(0) @binding(4) var<uniform> U:Settle;
-fn landAt(p:vec2u)->f32 {
-  let n=vec2u(${p.LX}u,${p.LZ}u);
-  let stride=n.x*n.y;
-  var s=0.0; var sharp=0.0; var total=0.0; var sTot=0.0; var hi=0.0;
-  for(var y=-1;y<=1;y++) {for(var x=-1;x<=1;x++) {
-    let c=vec2i(p)+vec2i(x,y);
-    if(any(c<vec2i(1))||any(c>=vec2i(n)-1)) {continue;}
-    let i=u32(c.x)+n.x*u32(c.y);
-    let val=f32(land[i]+land[i+stride])*U.land;
-    let w=f32((2-abs(x))*(2-abs(y)));
-    let ws=select(select(0.0,0.75,abs(x)+abs(y)==1),10.5,x==0&&y==0);
-    s+=w*val; total+=w; sharp+=ws*val; sTot+=ws; hi=max(hi,val);
-  }}
-  if(total<=0.0) {return 1.0;}
-  let v=s/total; let vs=sharp/sTot;
-  let caust=smoothstep(1.04,1.24,hi);
-  return mix(v,vs+max(0.0,vs-v)*0.22,caust);
-}
 @compute @workgroup_size(8,8) fn ground(@builtin(global_invocation_id) g:vec3u) {
-  if(g.x>=${p.LX>>1}u||g.y>=${p.LZ}u) {return;}
-  let v=vec2f(landAt(vec2u(g.x*2u,g.y)),landAt(vec2u(g.x*2u+1u,g.y)));
+  let n=vec2u(${p.LX}u,${p.LZ}u);
+  if(g.x>=${p.LX>>1}u||g.y>=n.y) {return;}
+  let v=vec2f(landAt(vec2u(g.x*2u,g.y),n),landAt(vec2u(g.x*2u+1u,g.y),n));
   let dst=g.x+g.y*${p.landStride}u;
-  let prev=select(vec2f(0.0),unpack2x16float(landOut[dst]),U.keep>0.0);
-  landOut[dst]=pack2x16float(min(mix(v,prev,U.keep),vec2f(65504.0)));
+  let prev=select(vec2f(0.0),unpack2x16float(landOut[dst]),U.keep!=0.0);
+  let k=select(vec2f(U.keep),(-U.keep)*(1.0-0.85*smoothstep(vec2f(0.10),vec2f(0.45),abs(v-prev)/(0.45+max(v,prev)))),U.keep<0.0);
+  landOut[dst]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
 }
 @compute @workgroup_size(4,4,4) fn volume(@builtin(global_invocation_id) g:vec3u) {
   let n=vec3u(${p.G[0]}u,${p.G[1]}u,${p.G[2]}u);
   if(g.x>=${p.G[0]>>1}u||g.y>=n.y||g.z>=n.z) {return;}
-  let i=g.x*2u+n.x*(g.y+n.y*g.z);
-  let off=n.x*n.y*n.z;
-  let v=vec2f(f32(glow[i]+glow[i+off]),f32(glow[i+1u]+glow[i+1u+off]))*U.glow;
+  let v=vec2f(glowAt(vec3u(g.x*2u,g.y,g.z),n),glowAt(vec3u(g.x*2u+1u,g.y,g.z),n));
   let dst=g.x+(g.y+n.y*g.z)*${p.glowStride}u;
-  let prev=select(vec2f(0.0),unpack2x16float(glowOut[dst]),U.keep>0.0);
-  glowOut[dst]=pack2x16float(min(mix(v,prev,U.keep),vec2f(65504.0)));
-}`;
+  let prev=select(vec2f(0.0),unpack2x16float(glowOut[dst]),U.keep!=0.0);
+  let k=select(vec2f(U.keep),(-U.keep)*(1.0-0.55*smoothstep(vec2f(0.15),vec2f(0.55),abs(v-prev)/(0.35+max(v,prev)))),U.keep<0.0);
+  glowOut[dst]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
+}`}`;
 
 const shading=`
 @group(1) @binding(0) var sky:texture_2d<f32>;
