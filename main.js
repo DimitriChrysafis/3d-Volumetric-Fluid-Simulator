@@ -35,17 +35,23 @@ function canvasLimits(device, gpuCaps) {
   const vramTier = (maxSingleBuf >= 1073741824 && gpuCaps.subgroups && gpuCaps.f16 && isDesktopReal)
     ? 'High'
     : (maxSingleBuf >= 268435456 && (gpuCaps.subgroups || gpuCaps.f16) && isDesktopReal ? 'Mid' : 'Compact');
-  return { maxSingleBuf, maxDim, vramTier };
+  return { maxSingleBuf, maxDim, vramTier, isMobile: gpuCaps.isMobile, isPhone: gpuCaps.isPhone };
 }
 
 function computeCanvasBackingSize(canvas, limits, scaleMode, autoScale = 1.0) {
-  const { maxSingleBuf, maxDim } = limits;
-  const effDpr = Math.min(window.devicePixelRatio || 2.0, 3.0);
+  const { maxSingleBuf, maxDim, isMobile, isPhone } = limits;
+  const effDpr = Math.min(window.devicePixelRatio || 2.0, isPhone ? 1.5 : isMobile ? 2.0 : 3.0);
   const cssW = Math.max(1, canvas.clientWidth || window.innerWidth || 1);
   const cssH = Math.max(1, canvas.clientHeight || window.innerHeight || 1);
   const scale = scaleMode === '0.75x' ? 0.75 : (scaleMode === '0.5x' ? 0.5 : 1.0);
   let width = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssW)));
   let height = Math.max(1, Math.min(maxDim, Math.round(effDpr * scale * cssH)));
+  const maxPixels = isPhone ? 800000 : (isMobile ? 1800000 : 0);
+  if (maxPixels > 0 && width * height > maxPixels) {
+    const s = Math.sqrt(maxPixels / (width * height));
+    width = Math.max(1, Math.floor(width * s));
+    height = Math.max(1, Math.floor(height * s));
+  }
   if (scaleMode === 'Auto' && autoScale < 1.0) {
     width = Math.max(Math.min(width, 256), Math.round(width * autoScale));
     height = Math.max(Math.min(height, 256), Math.round(height * autoScale));
@@ -121,6 +127,9 @@ async function init(adapter) {
 
   const hasSubgroups = device.features.has('subgroups');
   const hasSubgroupId = hasSubgroups && (wgslLang?.has('subgroup_id') ?? false);
+  const shortSide = Math.min(window.screen.width || window.innerWidth, window.screen.height || window.innerHeight);
+  const isMobile = matchMedia('(pointer: coarse)').matches && shortSide <= 1100;
+  const isPhone = isMobile && shortSide <= 540;
   const gpuCaps = {
     subgroups: hasSubgroups && sgMin >= 4 && sgMax >= sgMin && sgMax <= 128,
     subgroupsScan256: hasSubgroupId && sgMin >= 16 && sgMax >= sgMin && sgMax <= 128,
@@ -128,7 +137,8 @@ async function init(adapter) {
     timestampQuery: device.features.has('timestamp-query'),
     transientAttachment: 'TRANSIENT_ATTACHMENT' in GPUTextureUsage ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0,
     isFallback: !!(adapter.info?.isFallbackAdapter || adapter.isFallbackAdapter),
-    isMobile: (navigator.maxTouchPoints > 1) && Math.min(window.screen.width, window.screen.height) <= 900,
+    isMobile,
+    isPhone,
     sgMin,
     sgMax,
   };
@@ -155,8 +165,8 @@ const _planeOut = { x: 0, s: 0 };
 const _pickOut = { idx: -1, hitMother: false };
 
 function computeSimRayInto(rect, clientX, clientY, outRo, outRd) {
-  const u = (clientX - rect.left) / rect.width;
-  const v = (clientY - rect.top) / rect.height;
+  const u = (clientX - rect.left) / Math.max(1, rect.width);
+  const v = (clientY - rect.top) / Math.max(1, rect.height);
   const ndcX = u * 2.0 - 1.0;
   const ndcY = 1.0 - v * 2.0;
 
@@ -241,7 +251,8 @@ export async function main(adapter) {
     const gpuMaxCap = Math.min(numParticlesMax, Math.floor(maxSingleBuf / 16) & ~3);
     const minCap = Math.min(50000, gpuMaxCap) & ~3;
     const paramParticles = parseInt(urlParams.get('particles') || '', 10);
-    const requestedParticles = Number.isFinite(paramParticles) ? paramParticles : RIVER_CONFIG.particles;
+    const defaultParticles = gpuCaps.isPhone ? 500000 : (gpuCaps.isMobile ? 1000000 : RIVER_CONFIG.particles);
+    const requestedParticles = Number.isFinite(paramParticles) ? paramParticles : defaultParticles;
     const finalParticles = Math.max(minCap, Math.min(gpuMaxCap, requestedParticles)) & ~3;
     if (finalParticles !== requestedParticles) {
       console.warn(`Particle count ${requestedParticles.toLocaleString()} clamped to ${finalParticles.toLocaleString()} (GPU limit ${gpuMaxCap.toLocaleString()}).`);
@@ -257,6 +268,8 @@ export async function main(adapter) {
     let vramSafeCap = maxSingleBuf >= 1073741824
       ? Math.min(gpuMaxCap, 16000000)
       : (maxSingleBuf >= 268435456 ? Math.min(gpuMaxCap, 8000000) : Math.min(gpuMaxCap, 4000000));
+    if (gpuCaps.isPhone) vramSafeCap = Math.min(vramSafeCap, 1000000);
+    else if (gpuCaps.isMobile) vramSafeCap = Math.min(vramSafeCap, 2000000);
     vramSafeCap = Math.max(vramSafeCap, finalParticles) & ~3;
 
     // 500K-16M parity: radius ~ density^(-1/3) on the 0.01 slider grid (1.24 @ 500K, 0.98 @ 1M, 0.78 @ 2M,
@@ -447,8 +460,17 @@ export async function main(adapter) {
 
     function resetCameraView() {
       const cam = RIVER_CONFIG.camera;
-      const target = [cam.target[0], cam.target[1], cam.target[2] + renderUniformsViews.render_z_offset[0]];
-      camera.reset(canvas, cam.distance, target, fov, cam.xTheta, cam.yTheta);
+      const w = canvas.clientWidth || canvas.width || 1;
+      const h = canvas.clientHeight || canvas.height || 1;
+      const aspect = Math.max(0.1, w / Math.max(1, h));
+      const portrait = aspect < 1.0;
+      const dist = portrait ? cam.distance * Math.min(1.9, 0.88 / aspect) : cam.distance;
+      const target = [
+        portrait ? FLUME_CENTER_X : cam.target[0],
+        cam.target[1],
+        cam.target[2] + renderUniformsViews.render_z_offset[0],
+      ];
+      camera.reset(canvas, dist, target, fov, cam.xTheta, cam.yTheta);
       scheduleFrame();
     }
 
@@ -511,17 +533,19 @@ export async function main(adapter) {
       scheduleFrame();
     }
 
+    const addParticlesStep = gpuCaps.isPhone ? 500000 : 1000000;
+    const addParticlesText = gpuCaps.isPhone ? 'Add 500K Particles (A)' : 'Add 1M Particles (A)';
     let addParticlesCtrl = null;
     function updateAddParticlesLabel() {
       if (!addParticlesCtrl) return;
       if (simulator.targetParticles >= vramSafeCap) {
         addParticlesCtrl.name(`Max Particles (${(vramSafeCap / 1e6).toFixed(0)}M)`);
       } else {
-        addParticlesCtrl.name('Add 1M Particles (A)');
+        addParticlesCtrl.name(addParticlesText);
       }
     }
 
-    function triggerAddParticles(delta = 1000000) {
+    function triggerAddParticles(delta = addParticlesStep) {
       const add = Math.min(delta, vramSafeCap - simulator.targetParticles) & ~3;
       if (add <= 0) {
         updateAddParticlesLabel();
@@ -1041,7 +1065,7 @@ export async function main(adapter) {
     const startFastSmooth = urlParams.get('fastSmooth') === '1';
     const settings = {
       fluidMode: startFluidMode,
-      addParticles: () => triggerAddParticles(1000000),
+      addParticles: () => triggerAddParticles(addParticlesStep),
       renderScale: initialRenderScale,
       fastSmooth: startFastSmooth,
       movableBlocks: false,

@@ -80,6 +80,7 @@ export class Camera {
         };
 
         canvasElement.style.touchAction = 'none';
+        canvasElement.addEventListener('gesturestart', (event) => { event.preventDefault(); }, { passive: false });
 
         canvasElement.addEventListener('mousedown', (event) => {
             this.focusCanvas();

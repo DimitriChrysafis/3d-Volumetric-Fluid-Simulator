@@ -105,6 +105,7 @@ export class MLSMPMSimulator {
         const maxSingleBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
         if (capacity >= 8000000 && maxSingleBuf >= 24576 * 512 * 12) return 24576;
         if (capacity > 3000000 && maxSingleBuf >= 16384 * 512 * 12) return 16384;
+        if (capacity <= 500000) return 8192;
         return 10240;
     }
 
