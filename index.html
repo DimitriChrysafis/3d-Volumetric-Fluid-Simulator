@@ -417,7 +417,7 @@
         const mode = document.querySelector('#bar button');
         const setMode = v => mode.setAttribute('aria-checked', v);
         setMode(!!name);
-        mode.addEventListener('click', () => { setMode(!name); location.href = name ? './' : './?scene=dambreak#menu'; });
+        mode.addEventListener('click', () => { setMode(!name); location.href = name ? './' : './?scene=dambreak'; });
         addEventListener('pageshow', e => { if (e.persisted) setMode(!!name); });
         const preload = list => list.forEach(href => document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href })));
         const loadDat = () => window.dat ? Promise.resolve() : new Promise(r => document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/dat.gui/dat.gui.min.js', onload: r, onerror: r })));
@@ -457,8 +457,6 @@
             document.body.classList.add('demo');
             document.body.classList.toggle('dam', name === 'dambreak');
             menu.hidden = false;
-            menu.open = location.hash === '#menu';
-            history.replaceState(null, '', location.pathname + location.search);
             document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
             document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
             const smallAdapter = a => !a?.limits || a.limits.maxBufferSize < 536870912 || a.limits.maxStorageBufferBindingSize < 268435456;
