@@ -267,43 +267,41 @@ fn updateDucks(
         var h_right = 0.0; var w_right = 0.0;
         var h_left = 0.0;  var w_left = 0.0;
 
-        for (var ox = -2; ox <= 2; ox++) {
-            let cx = clamp(cx0 + ox * step_h, 0, max_x_i);
-            let dx_w = f32(cx - cx0);
-            let ox2 = f32(ox * ox);
-            let row_base = u32((ox + 2) * 5);
-            for (var oz = -2; oz <= 2; oz++) {
-                let col = row_base + u32(oz + 2);
-                let top1 = s_col_top[col];
-                if (top1 > 0u) {
-                    let mv = s_mv[col];
-                    vel_sum += mv.xyz;
-                    mass_sum += mv.w;
-                    curl_sum += s_curl[col];
+        let n_cols = select(25u, 0u, dparams.dt < 0.0);
+        for (var col = 0u; col < n_cols; col++) {
+            let top1 = s_col_top[col];
+            if (top1 > 0u) {
+                let ox = i32(col / 5u) - 2;
+                let oz = i32(col % 5u) - 2;
+                let cx = clamp(cx0 + ox * step_h, 0, max_x_i);
+                let dx_w = f32(cx - cx0);
+                let mv = s_mv[col];
+                vel_sum += mv.xyz;
+                mass_sum += mv.w;
+                curl_sum += s_curl[col];
 
-                    let cz = clamp(cz0 + oz * step_h, 0, max_z_i);
-                    let dz_w = f32(cz - cz0);
-                    let w_col = 1.0 / (1.0 + 0.12 * (ox2 + f32(oz * oz)));
-                    let col_top = f32(top1 - 1u) + 0.65;
-                    h_sum += col_top * w_col;
-                    h_w_sum += w_col;
+                let cz = clamp(cz0 + oz * step_h, 0, max_z_i);
+                let dz_w = f32(cz - cz0);
+                let w_col = 1.0 / (1.0 + 0.12 * f32(ox * ox + oz * oz));
+                let col_top = f32(top1 - 1u) + 0.65;
+                h_sum += col_top * w_col;
+                h_w_sum += w_col;
 
-                    let along = dx_w * fwd_x + dz_w * fwd_z;
-                    let across = dx_w * right_x + dz_w * right_z;
-                    if (along > 0.4) {
-                        h_bow += col_top * w_col;
-                        w_bow += w_col;
-                    } else if (along < -0.4) {
-                        h_stern += col_top * w_col;
-                        w_stern += w_col;
-                    }
-                    if (across > 0.4) {
-                        h_right += col_top * w_col;
-                        w_right += w_col;
-                    } else if (across < -0.4) {
-                        h_left += col_top * w_col;
-                        w_left += w_col;
-                    }
+                let along = dx_w * fwd_x + dz_w * fwd_z;
+                let across = dx_w * right_x + dz_w * right_z;
+                if (along > 0.4) {
+                    h_bow += col_top * w_col;
+                    w_bow += w_col;
+                } else if (along < -0.4) {
+                    h_stern += col_top * w_col;
+                    w_stern += w_col;
+                }
+                if (across > 0.4) {
+                    h_right += col_top * w_col;
+                    w_right += w_col;
+                } else if (across < -0.4) {
+                    h_left += col_top * w_col;
+                    w_left += w_col;
                 }
             }
         }
@@ -358,16 +356,14 @@ fn updateDucks(
         d.pos += d.vel * dt;
         d = resolveDuckBounds(d);
 
-        if (dcount > 2u) {
-            if (dcount <= 17u) {
-                d = applyDuckImpulse(d, accumDuckPairs(idx, d.pos, d.vel, d.scale, 1u, 1u, dcount));
-            } else {
-                s_cur_pos = vec4f(d.pos, d.scale);
-                s_cur_vel = d.vel;
-            }
+        if (dcount > 17u) {
+            s_cur_pos = vec4f(d.pos, d.scale);
+            s_cur_vel = d.vel;
         }
     }
 
+    var pair_imp = DuckImpulse(vec3f(0.0), vec3f(0.0), 0.0);
+    var have_imp = false;
     if (dcount > 17u) {
         workgroupBarrier();
         if (is_alive) {
@@ -379,13 +375,22 @@ fn updateDucks(
         if (lid != 0u || !is_alive) { return; }
         var mp_tot = s_mv[0];
         var mv_tot = s_dv[0];
-        for (var k = 1u; k < 32u; k++) {
+        let n_red = select(32u, 1u, dparams.dt < 0.0);
+        for (var k = 1u; k < n_red; k++) {
             mp_tot += s_mv[k];
             mv_tot += s_dv[k];
         }
-        d = applyDuckImpulse(d, DuckImpulse(mp_tot.xyz, mv_tot, mp_tot.w));
-    } else if (lid != 0u || !is_alive) {
-        return;
+        pair_imp = DuckImpulse(mp_tot.xyz, mv_tot, mp_tot.w);
+        have_imp = true;
+    } else {
+        if (lid != 0u || !is_alive) { return; }
+        if (dcount > 2u) {
+            pair_imp = accumDuckPairs(idx, d.pos, d.vel, d.scale, 1u, 1u, dcount);
+            have_imp = true;
+        }
+    }
+    if (have_imp) {
+        d = applyDuckImpulse(d, pair_imp);
     }
 
     let dt = dparams.dt;

@@ -2,6 +2,7 @@ export const shared=meta=>{
 const f=v=>{const s=String(v);return /[eE.]/.test(s)?s:s+'.0';};
 return `
 const BODIES=${meta.bodies.length}u;
+const HAS_BALL=${meta.bodies.some(b=>b.shape===3)};
 const GATES=${meta.gates.length}u;
 const PADDLE=${meta.plate.toFixed(3)};
 const GLASS=${(meta.glass??meta.tank[1]).toFixed(3)};
@@ -105,7 +106,7 @@ fn bowling(p:vec3f)->f32 {
 fn bodySD(i:u32,x:vec3f)->f32 {
   let b=S.bodies[i];
   let p=bodyRest(i,x);
-  if(b.color.w==3.0) {return bowling(p)*b.center.w;}
+  if(HAS_BALL&&b.color.w==3.0) {return bowling(p)*b.center.w;}
   let u=clamp(p*INV_2HALF+0.5,vec3f(0),vec3f(1))*(BEND_N-1.0)+0.5;
   let r=p+textureSampleLevel(bendT,smooth3,vec3f(u.xy*INV_BEND,(u.z+f32(i)*BEND_N)*INV_BEND_Z),0.0).xyz;
   let n=vec3f(textureDimensions(shapeT));
@@ -1096,36 +1097,26 @@ fn paint(i:u32,x:vec3f)->h3 {
     if(length(vec3f(abs(q.x),q.yz)-vec3f(0.26,0.84,0.84))<0.12) {return dark;}
     if(q.z>0.90&&q.y<0.80&&q.y>0.42) {return h3(0.90,0.20,0.025);}
   }
-  if(b.color.w==3.0) {return marble(r);}
+  if(HAS_BALL&&b.color.w==3.0) {return marble(r);}
   return h3(b.color.rgb);
 }
-fn bodyShade(i:u32,x:vec3f,d:vec3f,wet:bool)->h3 {
-  let n=bodyNormal(i,x);
+fn bodyShade(i:u32,x:vec3f,n:vec3f,ao:f32,shVal:f32,wet:bool)->h3 {
   let base=paint(i,x);
-  let h=S.bodies[i].center.w;
-  let ao=clamp(0.35+0.65*bodySD(i,x+n*0.07*h)/(0.07*h),0.0,1.0)*clamp(0.4+0.6*bodySD(i,x+n*0.18*h)/(0.18*h),0.0,1.0);
-  var sun=0.0;
+  var sun=shVal;
   if(wet) {sun=light(x+n*0.05)*0.9;}
-  else {sun=shadow(x+n*0.02);}
   let ndl=dot(n,S.sun.xyz);
   let wrap=max(0.0,(ndl+0.25)/1.25);
   let sss=base*base*hf(0.25*max(0.0,0.5-0.5*ndl));
   let alb=base/hf(PI);
   var c=alb*(h3(S.power.rgb)*hf(sun)*(hf(wrap)+sss)+h3(S.ambient.rgb)*hf((0.55+0.45*n.y)*ao)+h3(S.power.rgb)*hf(0.30*S.sun.y*(0.5-0.5*n.y)*ao));
   if(wet) {c+=alb*(h3(S.power.rgb)*hf(0.32)+h3(S.ambient.rgb)*hf(0.35))*hf(ao);}
-  if(!wet) {
-    let r=reflect(d,n);
-    let f=0.04+0.96*pow(clamp(1.0+dot(d,n),0.0,1.0),5.0);
-    let gloss=S.bodies[i].color.w==3.0;
-    c+=world(x,r,select(1.5,0.0,gloss),select(90.0,900.0,gloss))*hf(mix(0.35,1.0,ao)*f);
-  }
   return c;
 }
-fn panel(x:vec3f,n:vec3f,isStone:bool,wet:bool)->h3 {
+fn panel(x:vec3f,n:vec3f,isStone:bool,wet:bool,shVal:f32)->h3 {
   let ndl=max(0.0,dot(n,S.sun.xyz));
   var sun=ndl;
   if(wet) {sun=light(x+n*0.06)*(0.18+0.82*ndl);}
-  else if(GATES>0u&&sun>0.0) {sun*=shadow(x+n*0.02);}
+  else if(GATES>0u&&sun>0.0) {sun*=shVal;}
   let p=select(x.xy,x.zy,abs(n.x)>0.5);
   let n0=noise2(p*0.45)-0.5;
   let n1=noise2(p*2.4)-0.5;
@@ -1295,6 +1286,9 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
   var alive=true;
   for(var i=0;i<13;i++) {
     alive=true;
+    var ev=0u;
+    var wn=vec3f(0,1,0);
+    var wMul=h3(0);
     let place=st&3u;
     let first=(st&4u)!=0u;
     if(place==0u) {
@@ -1303,15 +1297,15 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
       var tb=-1.0;
       if(S.ambient.w>0.0) {tb=bodyMarch(o,d,select(60.0,e.w,e.w>=0.0));}
       if(tb>=0.0) {
-        color+=thr*bodyShade(hit,o+d*tb,d,false);
+        ev=8u|(hit<<9u); o+=d*tb;
         if(first) {depth=select(0.0,depth,depth<1e4)+tb;}
         alive=false;
       } else if(w.w>0.0&&(e.w<0.0||w.w<=e.w+1e-4)) {
-        color+=thr*panel(o+d*w.w,w.xyz,false,false);
+        ev=16u; o+=d*w.w; wn=w.xyz;
         if(first) {depth=w.w;}
         alive=false;
       } else if(e.w<0.0) {
-        color+=thr*world(o,d,0.0,300.0);
+        ev=1u; wMul=thr;
         if(first) {if(d.y<0.0) {depth=select(0.0,depth,depth<1e4)-o.y/d.y;} else {depth=1e4;}}
         alive=false;
       } else {
@@ -1323,8 +1317,8 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         if(e.y==0.0&&o.y<GLASS) {
           let fMul=select(mix(1.70,0.72,c*c),1.70,underSlope||inGate);
           let w=min(fresnel(c,1.5)*fMul,1.0);
-          let r=reflect(d,e.xyz);
-          color+=thr*hf(w)*world(o,r,0.0,300.0);
+          ev=3u; wn=select(reflect(d,e.xyz),e.xyz,underSlope||inGate); wMul=thr*hf(w);
+          if(underSlope||inGate) {ev|=256u;}
           thr*=hf(1.0-w)*h3(0.985,0.996,0.992);
           let a=rim(o);
           let width=0.008+0.90*S.front.w*depth;
@@ -1336,10 +1330,10 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
           }
         }
         if(underSlope) {
-          color+=thr*panel(o,e.xyz,true,false);
+          ev|=16u|64u; wn=e.xyz;
           alive=false;
         } else if(inGate) {
-          color+=thr*panel(o,e.xyz,false,false);
+          ev|=16u; wn=e.xyz;
           alive=false;
         } else if(max(thr.x,max(thr.y,thr.z))<hf(0.015)) {
           alive=false;
@@ -1347,8 +1341,11 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
           let r=refract(d,e.xyz,0.75);
           d=normalize(r);
           st=(st&~7u)|2u;
-        } else {st=(st&~3u)|1u;}
-        o+=d*0.0015;
+          o+=d*0.0015;
+        } else {
+          st=(st&~3u)|1u;
+          o+=d*0.0015;
+        }
       }
     } else {
       let inside=place==2u;
@@ -1415,13 +1412,10 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
       }
       if(!alive) {
       } else if(tb>=0.0) {
-        if(hit<BODIES) {color+=thr*bodyShade(hit,o+d*tb,d,inside);}
-        else {
-          let pHit=o+d*tb;
-          let gn=gateFace(o,d,S.gates[hit-BODIES]);
-          var pc=panel(pHit,gn,false,inside);
-          if(!inside) {pc=wetMark(pHit,d,gn,pc);}
-          color+=thr*pc;
+        if(hit<BODIES) {
+          ev=8u|select(0u,32u,inside)|(hit<<9u); o+=d*tb;
+        } else {
+          ev=16u|select(128u,32u,inside); wn=gateFace(o,d,S.gates[hit-BODIES]); o+=d*tb;
         }
         alive=false;
       } else if(t<0.0) {
@@ -1432,9 +1426,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
           color+=thr*gc;
           alive=false;
         } else if(out.x<0.0&&o.y<PADDLE) {
-          var pc=panel(o,-out.xyz,false,inside);
-          if(!inside) {pc=wetMark(o,d,-out.xyz,pc);}
-          color+=thr*pc;
+          ev=16u|select(128u,32u,inside); wn=-out.xyz;
           alive=false;
         } else if((out.y>0.0||o.y>GLASS)&&!inside&&(S.ambient.w>0.0||(PADDLE>0.0&&out.x<0.0))) {
           st&=~3u;
@@ -1457,19 +1449,22 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
               thr*=hf(0.97);
             } else {
               let f=fresnel(dot(d,out.xyz),0.75);
-              color+=thr*hf((1.0-f)*0.95)*world(o,normalize(e),0.35,240.0);
+              ev=2u; d=normalize(e); wMul=thr*hf((1.0-f)*0.95);
               alive=false;
             }
           } else {
             let cb=dot(d,out.xyz);
             let f=select(min(1.0,fresnel(cb,1.5)*mix(1.65,0.72,cb*cb)),0.0,open);
-            if(f<1.0) {color+=thr*hf(1.0-f)*world(o,d,0.0,300.0);}
             if(open&&first) {if(d.y<0.0) {depth=select(0.0,depth,depth<1e4)-o.y/d.y;} else {depth=1e4;}}
             if(!open&&f32(max(thr.x,max(thr.y,thr.z)))*f>0.08) {
+              if(f<1.0) {ev=3u; wn=d; wMul=thr*hf(1.0-f);}
               thr*=hf(f);
               d=reflect(d,out.xyz);
               o+=d*0.003;
-            } else {alive=false;}
+            } else {
+              if(f<1.0) {ev=1u; wMul=thr*hf(1.0-f);}
+              alive=false;
+            }
           }
         }
       } else {
@@ -1554,7 +1549,8 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
             if(inside&&(thin>0.14||len<0.26*PACE||(st>>6u)>=3u)) {
               let esc=clamp(thin*0.80+select(0.0,0.55,len<0.24*PACE)+select(0.0,0.75,(st>>6u)>=3u),0.0,1.0);
               let ed=normalize(mix(d,r,0.28));
-              color+=thr*hf(esc)*(world(o,ed,0.25,320.0)*hf(0.95)+h3(S.ambient.rgb)*hf(0.03));
+              ev=4u; wn=ed; wMul=thr*hf(esc*0.95);
+              color+=thr*hf(esc*0.03)*h3(S.ambient.rgb);
               thr*=hf(1.0-esc);
             }
             d=r;
@@ -1582,13 +1578,55 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
               s0=packRay(select(o+geoFace*h,o-geoFace*h,!main),select(en,r,main),vec3f(thr)*(w*2.0),select(!inside,inside,main));
               st+=8u;
             } else if(!inside&&main&&panels(o+geoFace*h,r,12.0,-1.0)<0.0) {
-              color+=thr*hf(w)*world(o,r,0.0,300.0);
+              ev=3u; wn=r; wMul=thr*hf(w);
             }
             thr*=hf(1.0-w);
             if(main) {d=en;o-=geoFace*h;st=(st&~3u)|(3u-place);}
             else {d=r;o+=geoFace*h;}`}
           }
         }
+      }
+    }
+    if(i==12&&alive&&ev==0u&&max(thr.x,max(thr.y,thr.z))>=hf(0.015)) {
+      ev=5u; wMul=thr;
+    }
+    if(ev!=0u) {
+      let surfKind=(ev>>3u)&3u;
+      var wm=ev&7u;
+      if(surfKind!=0u) {
+        let surfWet=(ev&32u)!=0u;
+        let arg=(ev>>9u)&15u;
+        var sn=wn;
+        var bodyAo=1.0;
+        if(surfKind==1u) {
+          sn=bodyNormal(arg,o);
+          let bh=S.bodies[arg].center.w;
+          bodyAo=clamp(0.35+0.65*bodySD(arg,o+sn*0.07*bh)/(0.07*bh),0.0,1.0)*clamp(0.4+0.6*bodySD(arg,o+sn*0.18*bh)/(0.18*bh),0.0,1.0);
+        }
+        var shVal=1.0;
+        if(!surfWet&&(surfKind==1u||(GATES>0u&&dot(sn,S.sun.xyz)>0.0))) {
+          shVal=shadow(o+sn*0.02);
+        }
+        var sc=h3(0);
+        if(surfKind==1u) {
+          sc=bodyShade(arg,o,sn,bodyAo,shVal,surfWet);
+          if(!surfWet) {
+            let f=0.04+0.96*pow(clamp(1.0+dot(d,sn),0.0,1.0),5.0);
+            let gloss=S.bodies[arg].color.w==3.0;
+            d=reflect(d,sn); wMul=thr*hf(mix(0.35,1.0,bodyAo)*f);
+            wm=select(7u,6u,gloss);
+          }
+        } else {
+          sc=panel(o,sn,(ev&64u)!=0u,surfWet,shVal);
+        }
+        if((ev&128u)!=0u) {sc=wetMark(o,d,sn,sc);}
+        color+=thr*sc;
+      }
+      if(wm!=0u) {
+        let wd=select(select(d,wn,wm==3u||wm==4u),reflect(d,wn),(ev&256u)!=0u);
+        let wLod=select(select(select(select(0.0,0.35,wm==2u),0.25,wm==4u),0.4,wm==5u),1.5,wm==7u);
+        let wSharp=select(select(select(select(300.0,240.0,wm==2u||wm==5u),320.0,wm==4u),900.0,wm==6u),90.0,wm==7u);
+        color+=wMul*world(o,wd,wLod,wSharp);
       }
     }
     if(!alive||max(thr.x,max(thr.y,thr.z))<hf(0.015)) {
@@ -1601,9 +1639,6 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
       o=r.o; d=r.d; thr=r.thr; st|=r.place;
       s0=s1; s1=s2; s2=s3;`}
     }
-  }
-  if(alive&&max(thr.x,max(thr.y,thr.z))>=hf(0.015)) {
-    color+=thr*world(o,d,0.4,240.0);
   }
   return Hit(color,depth);
 }
