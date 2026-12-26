@@ -1,4 +1,4 @@
-import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261225e';
+import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261226a';
 
 // brick_mass cells are scaled by fp * particleMass in p2g_1, so rest-density water is REST_DENSITY * fp per cell
 // at every particle count (mirrors mls-mpm.js restDensity)

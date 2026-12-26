@@ -849,8 +849,8 @@ fn skyColor(d:vec3f,lod:f32)->h3 {
   let c=textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,select(-d.z,1.0,d.x==0.0&&d.z==0.0))/(2.0*PI)+0.5,v),lod*1.6).rgb;
   return h3(4.0*c/(1.004-c));
 }
-const GLINT_CORE=1.35;
-const GLINT_TAIL=0.26;
+const GLINT_CORE=0.40;
+const GLINT_TAIL=0.03;
 const GLINT_TIGHT=1.45;
 fn sunSpot(d:vec3f,sharp:f32)->h3 {
   let c=dot(d,S.sun.xyz);
@@ -923,7 +923,7 @@ fn yard(x:vec3f,far:f32)->h3 {
     let baseCol=mix(h3(0.488,0.470,0.438),h3(0.465,0.458,0.442),hf(smoothstep(-0.25,0.25,g1*0.7+(th.y-0.5)*0.5)));
     albedo=baseCol*hf(grain*(0.965+0.07*th.x)*(1.0-0.06*exp(-edge*2.0))*(1.0-0.68*line+bevel));
   }
-  let cSun=sun+max(0.0,sun-0.96)*0.45;
+  let cSun=sun-max(0.0,sun-1.0)*0.55;
   return albedo/hf(PI)*(h3(S.power.rgb)*hf(S.sun.y*cSun*contact)+h3(S.ambient.rgb)*hf(ao*contact));
 }
 fn ground(x:vec3f)->h3 {
@@ -960,9 +960,9 @@ fn ground(x:vec3f)->h3 {
   }
   let g1=noise2(x.xz*0.45)-0.5;
   let grain=1.0+0.12*g1+0.09*(noise2(x.xz*2.1)-0.5);
-  let albedo=mix(h3(0.67,0.66,0.635),h3(0.63,0.63,0.615),hf(smoothstep(-0.3,0.3,g1)))*hf(grain);
+  let albedo=mix(h3(0.536,0.528,0.508),h3(0.504,0.504,0.492),hf(smoothstep(-0.3,0.3,g1)))*hf(grain);
   if(x.y>0.01) {sun*=inverseSqrt(1.0+S.wall.z*S.wall.z);}
-  let cSun=sun+max(0.0,sun-0.96)*0.45;
+  let cSun=sun-max(0.0,sun-1.0)*0.55;
   return albedo/hf(PI)*(h3(S.power.rgb)*hf(S.sun.y*cSun*contact)+h3(S.ambient.rgb)*hf(ao*contact));
 }
 fn world(o:vec3f,d:vec3f,lod:f32,sharp:f32)->h3 {
@@ -1013,7 +1013,7 @@ fn whiteness(n:vec3f,direct:f32,grain:f32)->h3 {
   let sss=0.16*(1.0-wrap)*direct;
   let tint=mix(h3(0.85,0.95,0.98),h3(1.0,1.0,0.99),hf(clamp(0.48+0.52*wrap,0.0,1.0)));
   let lit=h3(S.power.rgb)*hf(direct*(0.18+0.82*wrap)+sss)+h3(S.ambient.rgb)*hf(0.40+0.60*up);
-  return tint*lit*hf((0.95/PI)*(0.86+0.20*grain));
+  return tint*lit*hf((0.80/PI)*(0.86+0.20*grain));
 }
 fn wetMark(o:vec3f,d:vec3f,n:vec3f,col:h3)->h3 {
   let sv=sd(o)/S.field.w;
@@ -1192,8 +1192,8 @@ fn rim(x:vec3f)->f32 {
 }
 const RIPPLE_AMP=0.22;
 const REFL_IOR=1.44;
-const GLITTER_CORE=0.62;
-const GLITTER_SHEEN=0.26;
+const GLITTER_CORE=0.3;
+const GLITTER_SHEEN=0.09;
 const MEN_STR=0.11;
 const SHEET_BACK=0.045;
 fn waveGrad(p:vec3f,f0:f32,f1:f32,f2:f32)->vec3f {
@@ -1371,7 +1371,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         let ph=0.52+0.48*0.8064/(pt*sqrt(pt));
         for(var k=0;k<steps;k++) {
           let x=o+d*dl*(f32(k)+seed);
-          var b=density(x)*4.0e-6;
+          var b=density(x)*2.2e-6;
           if(primary&&b>0.012) {
             let bp=x*bFreq;
             let bg1=dot(sin(bp),cos(bp.yzx));
@@ -1478,7 +1478,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         let n0=nw.xyz;
         let gn=nw.w;
         var fa=0.0;
-        let q=density(o)*1.65e-4*sqrt(S.field.w*0.036);
+        let q=max(0.0,density(o)*5.9e-5*sqrt(S.field.w*0.036)-0.10);
         if(q>0.010) {
           var a=0.0;
           var grain=0.55;

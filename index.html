@@ -478,8 +478,8 @@
                 };
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261225e', './wave/gpu.js?v=20261225e', './wave/shaders.js?v=20261225e', './wave/timeline.js?v=20261225e', './camera.js?v=20261225e', './common.js?v=20261225e']);
-                    const worker = new Worker('./wave/decode.js?v=20261225e', { type: 'module' });
+                    preload(['./wave/main.js?v=20261226a', './wave/gpu.js?v=20261226a', './wave/shaders.js?v=20261226a', './wave/timeline.js?v=20261226a', './camera.js?v=20261226a', './common.js?v=20261226a']);
+                    const worker = new Worker('./wave/decode.js?v=20261226a', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, activeId };
                     worker.onerror = () => { boot.workerError = true; };
                     worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
@@ -525,19 +525,19 @@
                     boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261225e').catch(abort);
+                    import('./wave/main.js?v=20261226a').catch(abort);
                 } catch (e) {
                     abort(e);
                 }
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261225e`).then(r => r.ok ? r.text() : null, () => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261226a`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261225e', './camera.js?v=20261225e', './mls-mpm/mls-mpm.js?v=20261225e',
-                    './render/fluidRender.js?v=20261225e', './common.js?v=20261225e', './scenes.js?v=20261225e',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261225e'] : []),
+                    './main.js?v=20261226a', './camera.js?v=20261226a', './mls-mpm/mls-mpm.js?v=20261226a',
+                    './render/fluidRender.js?v=20261226a', './common.js?v=20261226a', './scenes.js?v=20261226a',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261226a'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -546,7 +546,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && import('./main.js?v=20261225e');
+            const river = navigator.gpu && import('./main.js?v=20261226a');
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1

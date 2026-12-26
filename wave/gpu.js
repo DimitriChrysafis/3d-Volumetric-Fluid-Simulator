@@ -1,4 +1,4 @@
-import * as code from './shaders.js?v=20261225e';
+import * as code from './shaders.js?v=20261226a';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
@@ -81,7 +81,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const count=1.6e6;
 
   const [L,H,B]=meta.tank;
-  const sun=[.43208,.6811,-.5911],power=[8.30,7.70,6.80],ambient=[1.38,1.88,2.74];
+  const sun=[.43208,.6811,-.5911],power=[6.64,6.16,5.44],ambient=[1.38,1.88,2.74];
   const shift=[-sun[0]/sun[1]*H,-sun[2]/sun[1]*H],m=.7;
   const x0=Math.min(0,shift[0])-m,x1=L+Math.max(0,shift[0])+m,z0=Math.min(0,shift[1])-m,z1=B+Math.max(0,shift[1])+m;
   const LX=1280,LZ=Math.round(LX*(z1-z0)/(x1-x0)/8)*8;
