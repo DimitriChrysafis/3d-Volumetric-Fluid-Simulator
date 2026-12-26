@@ -319,8 +319,7 @@ onmessage=({data})=>{
   else if(data.shapesGz) decodeShapes(data.shapesGz).catch(e=>postMessage({shapesError:e?.message||'The shape file is damaged'}));
   else if(data.shapes) fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes3.gz');return r.arrayBuffer();}).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message||'Could not load shapes3.gz'}));
   else if(data.base) {
-    const list=name=>fetch(data.base+name,{cache:'no-cache'});
-    list('frames.json').then(r=>r.ok?r:list('wave.json')).then(async r=>{
+    fetch(data.base+'frames.json',{cache:'no-cache'}).then(async r=>{
       if(!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.');
       initMeta({...await r.json(),base:data.base});
       postMessage({meta});

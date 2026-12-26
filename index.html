@@ -485,8 +485,7 @@
                     const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
                     const needT0 = !(Number(params.get('t')) > 0);
                     const loadMeta = base => {
-                        const list = n => fetch(base + n, { cache: 'no-cache' });
-                        return list('frames.json').then(r => r.ok ? r : list('wave.json')).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                        return fetch(base + 'frames.json', { cache: 'no-cache' }).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
                     };
                     const loadChunk0 = base => {
                         const stop = new AbortController();
