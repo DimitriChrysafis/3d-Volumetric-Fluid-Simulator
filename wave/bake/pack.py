@@ -6,9 +6,9 @@ from scipy.fft import dctn, idctn
 from scipy.ndimage import convolve, map_coordinates
 
 source, target = Path(sys.argv[1]), Path(sys.argv[2])
-step = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
-born = int(sys.argv[4]) if len(sys.argv) > 4 else 1500
-wide, total, bend, brisk, tilt, calm = 10, 140, 8, 5, 0, .15
+step = float(sys.argv[3]) if len(sys.argv) > 3 else 1.06
+born = int(sys.argv[4]) if len(sys.argv) > 4 else 1000
+wide, total, bend, brisk, tilt, calm = 10, 100, 8, 5, .07, .19
 meta = json.loads((source/'meta.json').read_text())
 index = [tuple(map(int, l.split())) for l in (source/'frames.txt').read_text().splitlines()]
 coarse = np.array(meta['field'])//8
@@ -20,10 +20,11 @@ factor = 12
 scales = [step*np.where(level < 3, calm*f, 1+tilt*level) for f in (1, factor)]
 ramp = dctn(np.arange(8.)-3.5, norm='ortho')
 ramp /= ramp[1]
-slope = np.eye(total, dtype='f')
+slope = np.eye(120, dtype='f')
 for a in (1, 8, 64):
     for k in (3, 5, 7):
         slope[order.index(k*a), order.index(a)] = ramp[k]
+full, slope = slope[:, :total], slope[:total, :total]
 harmonics, axes = np.nonzero(slope[4:, 1:4])
 harmonics += 4
 axes += 1
@@ -31,17 +32,21 @@ weights = slope[harmonics, axes, None]
 nodes = np.stack(np.meshgrid(*[np.linspace(0, 11, bend)]*3, indexing='ij'))
 
 
+def even(v):
+    return np.clip(np.rint(v/2)*2, -126, 126)
+
+
 def spread(v):
     v = v.reshape(*coarse[::-1], 3).astype('f')
     known = (v != 0).any(-1)
-    for _ in range(3):
+    for _ in range(2):
         n = convolve(known.astype('f'), star, mode='constant')
         fill = ~known & (n > 0)
         for a in range(3):
             sums = convolve(v[..., a]*known, star, mode='constant')
             v[..., a][fill] = (sums/np.maximum(n, 1))[fill]
         known |= fill
-    v = np.clip(np.rint(v/1000*brisk), -127, 127).astype('i2').transpose(1, 0, 2, 3)
+    v = even(np.clip(np.rint(v/1000*brisk), -127, 127)).astype('i2').transpose(1, 0, 2, 3)
     x = np.zeros_like(v); x[:, :, 1:] = v[:, :, :-1]
     z = np.zeros_like(v); z[:, 1:] = v[:, :-1]
     xz = np.zeros_like(v); xz[:, 1:] = x[:, :-1]
@@ -61,7 +66,7 @@ def setup(lib):
     global refine, basis
     refine = ctypes.CDLL(lib).refine
     refine.restype = None
-    basis = [inverse(slope*s.T) for s in scales]
+    basis = [inverse(full*s.T) for s in scales]
 
 
 def quantize(c, i):
@@ -74,7 +79,7 @@ def quantize(c, i):
     q[4:] = np.sign(r[4:])*np.floor(np.abs(r[4:])+.26)
     q[wide:, np.min(np.abs(phi), axis=1)>.45] = 0
     q = q.T.copy()
-    penalty = (.12 if i else .1125)*step**2
+    penalty = (.12 if i else .1125)*1.12*step**2
     refine(len(q), total, 4 if i else 2, ctypes.c_float(penalty), *[ctypes.c_void_p(x.ctypes.data) for x in (basis[i], phi, q)])
     if np.abs(q[:, wide:]).max(initial=0) > 127 or np.abs(q[:, :wide]).max(initial=0) > (32767//factor if i else 32767):
         raise ValueError('Coefficient overflow, use a larger step')
@@ -116,7 +121,7 @@ def compress(data):
 def roughness(c):
     residual = c[:total].copy()
     residual[harmonics] -= weights*c[axes]
-    return np.sum(residual[4:]**2, axis=0) > 4**2
+    return np.sum(residual[4:]**2, axis=0) > 2.8**2
 
 
 def pack(k):
@@ -133,7 +138,7 @@ def pack(k):
         pose += raw[at:at+60]; at += 60
         e = np.frombuffer(raw, '<i2', lattice**3*3, at).reshape(lattice, lattice, lattice, 3); at += lattice**3*6
         soft.append(np.stack([map_coordinates(e[..., a].astype('f'), nodes, order=1) for a in range(3)]))
-    soft = zigzag(np.rint(np.array(soft)/40).astype('i4').ravel())
+    soft = zigzag((np.rint(np.rint(np.array(soft)/40)/2)*2).astype('i4').ravel())
     ids = np.frombuffer(raw, '<u4', nb, at); at += nb*4
     if not np.array_equal(ids, np.flatnonzero(np.frombuffer(sign, 'i1') == 0)):
         raise ValueError('Inconsistent brick order')
@@ -147,10 +152,10 @@ def pack(k):
             q[:, mask] = quantize(c[:, mask], i)
     runs, high = sparse(q[wide:])
     birth = birth[np.random.default_rng(k).choice(births, min(births, born), replace=False)]
-    x = np.clip(birth[:, :3]/span*1024, 0, 1023).astype('u4')
+    x = np.clip(birth[:, :3]/span*1024, 0, 1023).astype('u4') & 1022
     code = interleave(x[:, 0]) | interleave(x[:, 1]) << 1 | interleave(x[:, 2]) << 2
     o = np.argsort(code)
-    speed = np.clip(np.rint(birth[o, 4:7]*4), -127, 127).astype('i1').T
+    speed = even(np.clip(np.rint(birth[o, 4:7]*4), -127, 127)).astype('i1').T
     speed = np.diff(speed, axis=1, prepend=0).astype('i1')
     parts = [
         struct.pack('<3I', nb, len(birth), births)+raw[20:24]+pose,
@@ -169,7 +174,7 @@ def build(lib):
     target.mkdir(parents=True, exist_ok=True)
     for old in target.glob('*.wave'):
         old.unlink()
-    group = 30
+    group = 10
     table, blob, names, share, many = [], b'', [], np.zeros(8), 0
     with ProcessPoolExecutor(6, initializer=setup, initargs=(lib,)) as pool:
         for k, (data, nb) in enumerate(pool.map(pack, range(len(index)), chunksize=4)):

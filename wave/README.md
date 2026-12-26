@@ -43,17 +43,17 @@ $out/build/bake scene=dam dir=$out/dam_10m shapes=$out/shapes.sdf dx=.0758 every
 python3 bake/pack.py $out/dam_10m dam_10m
 ```
 
-The wave tank is 67.7 million water and 2.7 million jelly particles over 1,681 frames. It took 7 hours 46 minutes on an M3 Max shared with other work and packs to 170 MB in 57 files, none over 5 MB. Playing it back without pauses needs about 24 Mbps.
+The wave tank is 67.7 million water and 2.7 million jelly particles over 1,681 frames. It took 7 hours 46 minutes on an M3 Max shared with other work and packs to 135 MB in 169 files, none over 2 MB. Playing it back without pauses needs about 20 Mbps.
 
 The dam break comes in three sizes over the same 1,801 frames, picked with `?size=10`, `40` or `82`:
 
 | Size | Particles | Download | Steady playback |
 | --- | --- | --- | --- |
-| 10M | 10.2 million | 37 MB | 5 Mbps |
-| 40M | 38.9 million | 73 MB | 10 Mbps |
-| 82M | 81.9 million | 113 MB | 15 Mbps |
+| 10M | 10.2 million | 28 MB | 4 Mbps |
+| 40M | 38.9 million | 56 MB | 8 Mbps |
+| 82M | 81.9 million | 88 MB | 12 Mbps |
 
-The 82M one took 7 hours 10 minutes on the M3 Max. The 40M one took 35 minutes on a rented RTX PRO 6000. No file is over 3 MB.
+The 82M one took 7 hours 10 minutes on the M3 Max. The 40M one took 35 minutes on a rented RTX PRO 6000. No file is over 1 MB.
 
 On an M3 Max the 82M dam break runs at 60 FPS at 3024x1720, also at double speed.
 
