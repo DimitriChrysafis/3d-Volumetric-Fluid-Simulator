@@ -1,4 +1,4 @@
-import { renderUniformsViews } from './common.js?v=20261226a'
+import { renderUniformsViews } from './common.js?v=20261226b'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
 const DEFAULT_FLY_SPEED = 140.0;

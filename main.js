@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261226a';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261226a';
-import { FluidRenderer } from './render/fluidRender.js?v=20261226a';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261226a';
+import { Camera } from './camera.js?v=20261226b';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261226b';
+import { FluidRenderer } from './render/fluidRender.js?v=20261226b';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261226b';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -9,7 +9,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
   RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261226a';
+} from './scenes.js?v=20261226b';
 
 const AUTO_LEVELS = [
   { scale: 1.0, fastSmooth: false },
@@ -812,7 +812,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new (await import('./profiler.js?v=20261226a')).GpuProfiler(device, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261226b')).GpuProfiler(device, passTimingEnabled)
       : null;
 
     const profileState = {
