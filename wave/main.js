@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261226b';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261226b';
-import { renderer } from './gpu.js?v=20261226b';
-import { timeline } from './timeline.js?v=20261226b';
+import { Camera } from '../camera.js?v=20261226c';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261226c';
+import { renderer } from './gpu.js?v=20261226c';
+import { timeline } from './timeline.js?v=20261226c';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -42,7 +42,7 @@ function stopRaf() {
   cancelAnimationFrame(raf);
   raf=0;
 }
-function fail(e,{reload=false,trySmall=false}={}) {
+function fail(e,{reload=true,trySmall=false}={}) {
   if(failed) return;
   failed=true; closing=true; stopRaf(); cancelBoot();
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
@@ -52,7 +52,7 @@ function fail(e,{reload=false,trySmall=false}={}) {
   $('error-message').style.display='block';
   $('error-reason').textContent=e?.message??e;
   const rb=$('error-reload'),sm=$('error-small');
-  if(rb) {rb.hidden=!reload;if(reload) rb.onclick=()=>location.reload();}
+  if(rb) rb.hidden=!reload;
   if(sm) sm.hidden=!trySmall;
   console.error(e);
 }
@@ -68,7 +68,7 @@ const onMsg=data=>{
   else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);wake();}
 };
 worker.onmessage=({data})=>onMsg(data);
-worker.onerror=()=>{const e=Error('Could not load decode.js');if(failShapes) {const fs=failShapes;onShapes=failShapes=null;fs(e);} else fail(e);};
+worker.onerror=ev=>{if(!started&&!ev.message&&boot.reloadOnce()) return;const e=Error('Could not load decode.js');if(failShapes) {const fs=failShapes;onShapes=failShapes=null;fs(e);} else fail(e);};
 for(const d of boot.msgs) onMsg(d);
 boot.msgs.length=0;
 const ready=boot.metaP.then(m=>{
@@ -338,7 +338,7 @@ function attachGpu(g) {
   const rawLook=gpu.look;
   gpu.look=v=>{rawLook(v);idle=0;wake();};
   gpu.dev.lost.then(()=>{if(!failed&&!closing&&gpu===g) onLost();});
-  gpu.dev.addEventListener('uncapturederror',e=>{if(!failed&&!closing&&gpu===g&&typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.',{reload:true,trySmall:sceneId!=='dambreak10'});});
+  gpu.dev.addEventListener('uncapturederror',e=>{if(!failed&&!closing&&gpu===g&&typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.',{trySmall:sceneId!=='dambreak10'});});
 }
 function onLost() {
   stopRaf();
@@ -351,7 +351,7 @@ function onLost() {
 async function recover() {
   if(failed||!lost||recovering||document.hidden) return;
   const now=performance.now();
-  if(restarts>=2||(restarts>0&&now-lastRestart<3000)) return fail('The graphics device was lost. Reload to try again.',{reload:true,trySmall:sceneId!=='dambreak10'});
+  if(restarts>=2||(restarts>0&&now-lastRestart<3000)) return fail('The graphics device was lost. Reload to try again.',{trySmall:sceneId!=='dambreak10'});
   recovering=true; restarts++; lastRestart=now; loader.show();
   let s;
   try {
@@ -365,7 +365,7 @@ async function recover() {
     if(!document.hidden) wake();
   } catch {
     s?.then(img=>img?.close?.(),()=>{}); lost=false;
-    fail('The graphics device was lost. Reload to try again.',{reload:true,trySmall:sceneId!=='dambreak10'});
+    fail('The graphics device was lost. Reload to try again.',{trySmall:sceneId!=='dambreak10'});
   } finally {recovering=false;}
 }
 try {
@@ -384,7 +384,7 @@ try {
   const adapter=await boot.adapterP;
   sceneId=boot.activeId;
   lowLimits=!!boot.small;
-  if(boot.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{trySmall:boot.canSmall});throw 0;}
+  if(boot.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{reload:false,trySmall:boot.canSmall});throw 0;}
   const g=await renderer(canvas,ready,s,shapesReady,Promise.resolve(adapter));
   s=shapesReady=shapesMsg=null;
   boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;

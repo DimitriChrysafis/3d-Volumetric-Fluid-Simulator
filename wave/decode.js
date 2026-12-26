@@ -87,17 +87,22 @@ function initMeta(m) {
   const vScale=25.4/m.fps/m.voxel;
   vRaw=vScale/127; vLoSq=(7*127/vScale)**2; vHiSq=(16*127/vScale)**2;
 }
+const retry=(get,stop,n=0)=>get().catch(e=>{
+  if(stop?.aborted||n>2) throw e instanceof TypeError?Error('Could not load a file. Check your connection and reload.'):e;
+  return new Promise(r=>setTimeout(r,100*4**n)).then(()=>retry(get,stop,n+1));
+});
 function chunk(i) {
   if(!chunks.has(i)) {
     const name=i<0?'first':String(i).padStart(3,'0'),stop=new AbortController();
-    const data=fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'}).then(r=>{
+    const data=retry(()=>fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'}).then(r=>{
       if(!r.ok) throw Error('Could not load wave chunk '+name);
+      e.got=0;
       return new Response(r.body.pipeThrough(new TransformStream({transform(b,out) {
         e.got+=b.length;
         if(chunks.get(i)===e) postMessage({part:i,got:e.got});
         out.enqueue(b);
       }}))).arrayBuffer();
-    }).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
+    }),stop.signal).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
     const e={data,stop,done:false,got:0};
     data.then(()=>{e.done=true;},()=>{if(chunks.get(i)===e) {chunks.delete(i);postMessage({part:i,got:0});}});
     chunks.set(i,e);
@@ -317,7 +322,7 @@ onmessage=({data})=>{
   if(data.meta) initMeta(data.meta);
   else if(data.chunk!==undefined) {if(!chunks.has(data.chunk)) chunks.set(data.chunk,data.data?{data:Promise.resolve(data.data),stop:new AbortController(),done:true}:null);}
   else if(data.shapesGz) decodeShapes(data.shapesGz).catch(e=>postMessage({shapesError:e?.message||'The shape file is damaged'}));
-  else if(data.shapes) fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes3.gz');return r.arrayBuffer();}).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message||'Could not load shapes3.gz'}));
+  else if(data.shapes) retry(()=>fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes3.gz');return r.arrayBuffer();})).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message||'Could not load shapes3.gz'}));
   else if(data.base) {
     fetch(data.base+'frames.json',{cache:'no-cache'}).then(async r=>{
       if(!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.');

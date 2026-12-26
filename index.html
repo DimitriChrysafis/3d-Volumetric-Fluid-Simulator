@@ -285,7 +285,7 @@
         <strong>Unable to start the scene</strong>
         <p id="error-reason"></p>
         <div id="error-actions">
-            <button type="button" id="error-reload" hidden>Reload</button>
+            <button type="button" id="error-reload" onclick="location.reload()" hidden>Reload</button>
             <a id="error-small" href="./?scene=dambreak&amp;size=10" hidden>Try Dam Break 10M</a>
             <a href="media/dambreak.mp4">Watch the Dam Break video</a>
         </div>
@@ -420,12 +420,27 @@
         mode.addEventListener('click', () => { setMode(!name); location.href = name ? './' : './?scene=dambreak'; });
         addEventListener('pageshow', e => { if (e.persisted) setMode(!!name); });
         const preload = list => list.forEach(href => document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href })));
-        const loadDat = () => window.dat ? Promise.resolve() : new Promise(r => document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/dat.gui/dat.gui.min.js', onload: r, onerror: r })));
+        const lost = 'Could not load a file. Check your connection and reload.';
+        const retry = (get, n = 0) => get().catch(e => {
+            if (n > 2) throw e instanceof TypeError ? Error(lost) : e;
+            return new Promise(r => setTimeout(r, 100 * 4 ** n)).then(() => retry(get, n + 1));
+        });
+        const reloadOnce = () => {
+            try {
+                if (Date.now() - sessionStorage.getItem('reloaded') < 15000) return false;
+                sessionStorage.setItem('reloaded', Date.now());
+            } catch { return false; }
+            location.reload();
+            return true;
+        };
+        const load = file => import(file).catch(() => { if (reloadOnce()) return new Promise(() => {}); throw Error(lost); });
+        const loadDat = () => window.dat ? Promise.resolve() : retry(() => new Promise((r, no) => document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/dat.gui/dat.gui.min.js', onload: r, onerror: no })))).catch(() => {});
         const requestAdapter = () => navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
             .then(a => a ?? navigator.gpu.requestAdapter())
             .catch(() => null);
-        const fail = reason => {
+        const fail = (reason, reload = true) => {
             loader.hide();
+            document.getElementById('error-reload').hidden = !reload;
             document.getElementById('error-message').style.display = 'block';
             document.getElementById('error-reason').textContent = reason;
         };
@@ -467,7 +482,7 @@
                     && l.maxBufferSize >= b && l.maxStorageBufferBindingSize >= b;
             };
             const menuFits = (a, id) => hardFits(a, id) && (id === 'dambreak10' || (a.features.has('texture-formats-tier1') ? demos[id].mb1 : demos[id].mb) * 1048576 <= a.limits.maxBufferSize * 1.85);
-            if (!navigator.gpu) fail('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.');
+            if (!navigator.gpu) fail('This demo needs WebGPU. Open it in a current version of Safari, Chrome, or Edge.', false);
             else {
                 let boot;
                 const abort = e => {
@@ -476,16 +491,16 @@
                 };
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261226b', './wave/gpu.js?v=20261226b', './wave/shaders.js?v=20261226b', './wave/timeline.js?v=20261226b', './camera.js?v=20261226b', './common.js?v=20261226b']);
-                    const worker = new Worker('./wave/decode.js?v=20261226b', { type: 'module' });
-                    boot = { worker, msgs: [], workerError: false, dead: false, activeId };
-                    worker.onerror = () => { boot.workerError = true; };
+                    preload(['./wave/main.js?v=20261226c', './wave/gpu.js?v=20261226c', './wave/shaders.js?v=20261226c', './wave/timeline.js?v=20261226c', './camera.js?v=20261226c', './common.js?v=20261226c']);
+                    const worker = new Worker('./wave/decode.js?v=20261226c', { type: 'module' });
+                    boot = { worker, msgs: [], workerError: false, dead: false, activeId, reloadOnce };
+                    worker.onerror = e => { boot.workerError = true; if (!e.message) reloadOnce(); };
                     worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
                     const rawAdapterP = requestAdapter();
                     const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
                     const needT0 = !(Number(params.get('t')) > 0);
                     const loadMeta = base => {
-                        return fetch(base + 'frames.json', { cache: 'no-cache' }).then(async r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); const m = { ...await r.json(), base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                        return retry(() => fetch(base + 'frames.json', { cache: 'no-cache' }).then(r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); return r.json(); })).then(json => { const m = { ...json, base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
                     };
                     const loadChunk0 = base => {
                         const stop = new AbortController();
@@ -518,23 +533,23 @@
                     }
                     loader.need('sky', 624500);
                     loader.need('shapes', 541057);
-                    boot.skyP = fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return loader.read('sky', r).blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
-                    boot.shapesGzP = fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); }).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
+                    boot.skyP = retry(() => fetch('./wave/assets/sky.webp').then(r => { if (!r.ok) throw Error('Could not load sky.webp'); return loader.read('sky', r).blob(); })).then(b => createImageBitmap(b, { colorSpaceConversion: 'none' }));
+                    boot.shapesGzP = retry(() => fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); })).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    import('./wave/main.js?v=20261226b').catch(abort);
+                    load('./wave/main.js?v=20261226c').catch(abort);
                 } catch (e) {
                     abort(e);
                 }
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261226b`).then(r => r.ok ? r.text() : null, () => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261226c`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261226b', './camera.js?v=20261226b', './mls-mpm/mls-mpm.js?v=20261226b',
-                    './render/fluidRender.js?v=20261226b', './common.js?v=20261226b', './scenes.js?v=20261226b',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261226b'] : []),
+                    './main.js?v=20261226c', './camera.js?v=20261226c', './mls-mpm/mls-mpm.js?v=20261226c',
+                    './render/fluidRender.js?v=20261226c', './common.js?v=20261226c', './scenes.js?v=20261226c',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261226c'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -543,7 +558,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && import('./main.js?v=20261226b');
+            const river = navigator.gpu && load('./main.js?v=20261226c');
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1
@@ -596,7 +611,7 @@
                 river.then(m => m.main(adapter)).catch(e => fail(e?.message ?? e));
                 if (!navigator.connection?.saveData) setTimeout(async () => {
                     const data = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 ? 'dam_10m' : 'dam_40m';
-                    for (const file of ['main.js?v=20261226b', 'gpu.js?v=20261226b', 'shaders.js?v=20261226b', 'timeline.js?v=20261226b', 'decode.js?v=20261226b', 'assets/sky.webp', 'assets/shapes3.gz', `${data}/frames.json`, `${data}/first.wave`, `${data}/000.wave`, `${data}/001.wave`, `${data}/002.wave`])
+                    for (const file of ['main.js?v=20261226c', 'gpu.js?v=20261226c', 'shaders.js?v=20261226c', 'timeline.js?v=20261226c', 'decode.js?v=20261226c', 'assets/sky.webp', 'assets/shapes3.gz', `${data}/frames.json`, `${data}/first.wave`, `${data}/000.wave`, `${data}/001.wave`, `${data}/002.wave`])
                         await fetch('./wave/' + file, { priority: 'low' }).then(r => r.blob()).catch(() => {});
                 }, 3000);
             }
