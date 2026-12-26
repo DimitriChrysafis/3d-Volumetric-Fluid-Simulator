@@ -339,7 +339,7 @@
                 for (const [name, n] of need) { got += Math.min(n, have.get(name) ?? 0); all += n; }
                 return { got, all };
             };
-            const speed = () => busy > 150 ? bytes / busy : 0;
+            const speed = () => busy > 150 || bytes > 4e6 ? bytes / Math.max(busy, 150) : 0;
             const share = kind => {
                 const { got, all } = size(), gone = performance.now() - began;
                 return kind === 'files' && all ? got / all * gone / (gone + loader.wait()) : jobs[kind].all && jobs[kind].done / jobs[kind].all;
