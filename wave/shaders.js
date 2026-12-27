@@ -273,8 +273,20 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
   for(var u=0u;u<8u;u++) {s=fma(v[u],basis[x*8u+u],s);}
   return s;
 }
-@compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) l:vec3u) {
-  let i=table[g.x+${meta.field[0]/8}u*(g.y+${meta.field[1]/8}u*g.z)];
+@compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) w:vec3u,@builtin(local_invocation_id) l:vec3u) {
+  ${half?`let task=w.x+w.y*256u;
+  let n=wet[0];
+  var i=-3;
+  var b=0u;
+  if(task<n) {b=wet[task+1u];i=i32(task);}
+  else if(task-n<u32(table[0])) {
+    let f=u32(table[1u+task-n]);
+    b=f>>1u;
+    i=-1-i32(f&1u);
+  }
+  let q=b/${meta.field[0]/8}u;
+  let g=vec3u(b%${meta.field[0]/8}u,q%${meta.field[1]/8}u,q/${meta.field[1]/8}u);`:`let g=w;
+  let i=table[g.x+${meta.field[0]/8}u*(g.y+${meta.field[1]/8}u*g.z)];`}
   var v:array<f32,8>;
   if(i>=0) {
     for(var z=0u;z<8u;z++) {
@@ -294,7 +306,7 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
   ${half?`if(i>=0) {
     for(var x=0u;x<8u;x++) {v[x]=a[x+l.x*8u+l.y*64u];}
     for(var x=0u;x<8u;x++) {textureStore(out,g*8u+vec3u(x,l.xy),vec4f(idct(v,x),0,0,0));}
-  } else {
+  } else if(i!=-3) {
     let fill=vec4f(select(8.0,-8.0,i==-1),0,0,0);
     for(var z=0u;z<8u;z++) {textureStore(out,g*8u+vec3u(l.xy,z),fill);}
   }`:`if(i>=0) {
@@ -404,7 +416,7 @@ fn col(g:vec3u,lx:u32,ly:u32,invN:vec3f)${half?'':'->array<f32,8>'} {
   for(var z=0u;z<8u;z++) {out[base+z*fy*${stride}u]=pack2x16float(vec2f(r0[z],r1[z]));}`}
 }`;
 
-export const foam=`
+export const foam=halfStore=>`
 @group(1) @binding(0) var<uniform> T:Step;
 @group(1) @binding(1) var<storage,read_write> drops:array<Drop>;
 @group(1) @binding(2) var<storage,read> births:array<Drop>;
@@ -627,7 +639,33 @@ fn fastNormal(x:vec3f)->vec3f {
     let age=min(1.0,d.life*2.8);
     let roleW=select(select(1.0,0.85,bub),select(0.55,1.25,r<0.22),air);
     let val=u32(age*wt*roleW*256.0);
-    if(val>0u) {atomicAdd(&cells[c.x+n.x*(c.y+n.y*c.z)],val);}
+    if(val>0u) {
+      atomicAdd(&cells[c.x+n.x*(c.y+n.y*c.z)],val);
+      ${halfStore?`let b=c/4;
+      atomicStore(&cells[n.x*n.y*n.z+b.x+(n.x/4)*(b.y+(n.y/4)*b.z)],1u);`:''}
+    }
+  }
+}`;
+export const mark=([x,y,z])=>`
+@group(0) @binding(0) var<storage,read> cells:array<u32>;
+@group(0) @binding(1) var<storage,read_write> tiles:array<atomic<u32>>;
+@group(0) @binding(2) var<storage,read_write> args:array<atomic<u32>>;
+@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) g:vec3u) {
+  let n=${x*y*z}u;
+  let i=g.x;
+  if(i>=n) {return;}
+  let start=n*64u;
+  let end=start+n-1u;
+  let j=start+i;
+  let xy=${x*y}u;
+  let cur=cells[j]|cells[max(j,start+1u)-1u]|cells[min(j+1u,end)]
+    |cells[max(j,start+${x}u)-${x}u]|cells[min(j+${x}u,end)]
+    |cells[max(j,start+xy)-xy]|cells[min(j+xy,end)];
+  let prev=atomicExchange(&tiles[1u+n+i],cur);
+  if((prev|cur)!=0u) {
+    let k=atomicAdd(&tiles[0],1u);
+    atomicStore(&tiles[k+1u],i);
+    if((k&31u)==0u) {atomicAdd(&args[0],1u);}
   }
 }`;
 export const gather=(half,fine,stride)=>`
@@ -647,9 +685,15 @@ fn smoothCell(g:vec3u,n:vec3u)->f32 {
 }
 `+(half?`
 @group(0) @binding(1) var out:texture_storage_3d<${half},write>;
-@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) g:vec3u) {
+@group(0) @binding(2) var<storage,read> tiles:array<u32>;
+@compute @workgroup_size(4,4,4) fn main(@builtin(local_invocation_id) l:vec3u,@builtin(workgroup_id) w:vec3u) {
+  let k=w.x*32u+w.y;
+  if(k>=tiles[0]) {return;}
   let n=textureDimensions(out);
-  if(any(g>=n)) {return;}
+  let d=n/4u;
+  let i=tiles[k+1u];
+  let q=i/d.x;
+  let g=vec3u(i%d.x,q%d.y,q/d.y)*4u+l;
   textureStore(out,g,vec4f(smoothCell(g,n),0,0,0));
 }`:`
 @group(0) @binding(1) var<storage,read_write> out:array<u32>;

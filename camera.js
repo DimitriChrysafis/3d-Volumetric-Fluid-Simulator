@@ -1,4 +1,4 @@
-import { renderUniformsViews } from './common.js?v=20261227d'
+import { renderUniformsViews } from './common.js?v=20261227e'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
 const clampPitch = v => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, v));
