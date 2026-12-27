@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261227e';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227e';
-import { renderer } from './gpu.js?v=20261227e';
-import { timeline } from './timeline.js?v=20261227e';
+import { Camera } from '../camera.js?v=20261227g';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227g';
+import { renderer } from './gpu.js?v=20261227g';
+import { timeline } from './timeline.js?v=20261227g';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -23,7 +23,7 @@ const LEVELS=[1,.88,.75,.65,.55,.45];
 const qsRaw=Number(query.get('scale'));
 let useQs=query.has('scale')&&Number.isFinite(qsRaw)&&qsRaw>0;
 const settings={
-  scale:'Auto',time:0,speed:1,paused:query.get('play')==='0',
+  scale:'Auto',ultra:query.get('ultra')==='1',time:0,speed:1,paused:query.get('play')==='0',
   camera:'orbit',fly:120,restart:()=>seek(0),view:home,
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
@@ -313,11 +313,34 @@ function stepFrame(now) {
   if(needLoop()) wake();
   else wakeSkip=true;
 }
+function syncUltraLinks() {
+  const update=href=>{
+    const url=new URL(href);
+    if(settings.ultra) url.searchParams.set('ultra','1');
+    else url.searchParams.delete('ultra');
+    return url.href;
+  };
+  for(const a of document.querySelectorAll('#bar a[data-scene]')) a.href=update(a.href);
+  const href=update(location.href);
+  if(href!==location.href) history.replaceState(history.state,'',href);
+}
+if(settings.ultra) syncUltraLinks();
+function setUltra(on) {
+  settings.ultra=!!on;
+  gpu?.setUltra(settings.ultra);
+  gui.ultra?.updateDisplay();
+  syncUltraLinks();
+  idle=0;
+  gov.reset(true);
+  wake();
+}
 function panel() {
   const g=new window.dat.GUI({width:235}),focus=()=>camera.focusCanvas();
   gui.time=g.add(settings,'time',0,duration(),.01).name('Timeline (s)').onChange(drag).onFinishChange(release);
   g.add(settings,'speed',.05,2,.05).name('Speed (x)');
   g.add(settings,'scale',Object.keys(scales)).name('Render Scale').onChange(()=>{useQs=false;gov.setLevel(0);quality=1;needResize=true;idle=0;wake();focus();});
+  gui.ultra=g.add(settings,'ultra').name('Ultra Real').onChange(v=>{setUltra(v);focus();});
+  gui.ultra.domElement.querySelector('input').setAttribute('aria-label','Ultra Real');
   g.add(settings,'restart').name('Restart (R)');
   gui.pause=g.add(settings,'paused').name('Pause (P)').onChange(v=>{setPaused(v);focus();});
   gui.camera=g.add(settings,'camera',{'Orbit':'orbit','Free Fly':'fly'}).name('Camera (V)').onChange(setCamera);
@@ -327,6 +350,7 @@ function panel() {
 }
 function attachGpu(g) {
   gpu=g;
+  gpu.setUltra(settings.ultra);
   gpu.dev.lost.then(()=>{if(!failed&&!closing&&gpu===g) onLost();});
   gpu.dev.addEventListener('uncapturederror',e=>{if(!failed&&!closing&&gpu===g&&typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.',{trySmall:sceneId!=='dambreak10'});});
 }
@@ -417,7 +441,7 @@ try {
       camera.reset(canvas,r*units,target.map(v=>v*units),fov,Math.atan2(d[0],d[2]),-Math.asin(d[1]/r));
       idle=0; wake();
     },
-    setPaused,
+    setPaused,setUltra,
     get fps() {return fps;},get time() {return t;},get size() {return [canvas.width,canvas.height,quality];},
   };
   const onWake=()=>{

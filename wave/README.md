@@ -12,6 +12,8 @@ npm run serve
 
 Open `http://localhost:8000/?scene=dambreak` or `http://localhost:8000/?scene=waves`, or use the **Live / Calculated** switch at the top of the page, which starts with the 40M dam break. The camera and controls are the river's: **P** pauses, **V** switches between orbit and fly, **R** restarts. Pause and hold still, and the picture keeps refining for about a second.
 
+**Ultra Real** is optional in Dam Break and Wave Tank. It adds finer ripples, whitewater and wet marks that fade from the glass and floor. The player keeps full reflections and refraction during motion, which uses more GPU time. Add `&ultra=1` to either demo URL to start with it on. The setting carries between calculated demos. Live River keeps its standard controls and rendering.
+
 Needs WebGPU. Phones start with the 10M dam break at a lower resolution.
 
 ## How it works

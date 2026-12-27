@@ -1,4 +1,4 @@
-export const shared=meta=>{
+export const shared=(meta,fast=false)=>{
 const f=v=>{const s=String(v);return /[eE.]/.test(s)?s:s+'.0';};
 return `
 const BODIES=${meta.bodies.length}u;
@@ -29,7 +29,7 @@ struct Scene {
   ambient:vec4f,
   wall:vec4f,
   region:vec4f,
-  pad0:f32,frame:f32,pad:f32,dx:f32,
+  ultraMode:f32,frame:f32,pad:f32,dx:f32,
   gates:array<vec4f,3>,
   bodies:array<Body,BODIES>,
 }
@@ -42,6 +42,8 @@ struct Scene {
 @group(0) @binding(6) var bendT:texture_3d<f32>;
 const PI=3.14159265;
 const FLOW=25.4;
+fn ultra()->bool {return ${fast?"false":"S.ultraMode>0.5"};}
+const WET_SIZE=vec3u(${Math.ceil(meta.tank[0]*16)},${Math.ceil((meta.glass??meta.tank[1])*16)},${Math.ceil(meta.tank[2]*16)});
 fn hash4(p:vec4u)->vec4f {
   var v=p*1664525u+1013904223u;
   v.x+=v.y*v.w; v.y+=v.z*v.x; v.z+=v.x*v.y; v.w+=v.y*v.z;
@@ -705,6 +707,24 @@ fn smoothCell(g:vec3u,n:vec3u)->f32 {
   out[g.x+(g.y+n.y*g.z)*${stride}u]=pack2x16float(min(vec2f(a,b),vec2f(65504.0)));
 }`);
 
+export const damp=`
+@group(1) @binding(0) var<storage,read_write> lastWet:array<f32>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) g:vec3u) {
+  let n=WET_SIZE;
+  if(g.x>=n.x||g.y>=n.z+2u*n.y) {return;}
+  let x=(f32(g.x)+0.5)/16.0;
+  let h=S.field.w;
+  var p:vec3f;
+  if(g.y<n.z) {
+    p=vec3f(x,S.wall.z*max(0.0,x-S.wall.y)+h,(f32(g.y)+0.5)/16.0);
+  } else {
+    let j=g.y-n.z;
+    p=vec3f(x,(f32(j%n.y)+0.5)/16.0,select(h,S.tank.z-h,j>=n.y));
+  }
+  if(p.x>S.wall.x&&slope(p)>0.0&&!gateIn(p)&&sd(p)<0.35*h) {
+    lastWet[g.y*n.x+g.x]=S.sun.w+1.0;
+  }
+}`;
 export const photons=`
 @group(1) @binding(0) var<storage,read_write> land:array<atomic<u32>>;
 @group(1) @binding(1) var<storage,read_write> glow:array<atomic<u32>>;
@@ -729,6 +749,12 @@ fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
   let r=hash4(vec4u(g.xy,u32(S.frame),17u));
   var o=vec3f(start.x,0,start.y)+S.sun.xyz*((S.tank.y+0.05)/S.sun.y);
   var d=-S.sun.xyz;
+  if(ultra()) {
+    let a=r.x*2.0*PI;
+    let u=normalize(cross(d,vec3f(1,0,0)));
+    d=normalize(d+0.00465*sqrt(r.y)*(cos(a)*u+sin(a)*cross(d,u)));
+    o=vec3f(start.x,0,start.y)+d*((S.tank.y+0.05)/d.y);
+  }
   var power=1.0;
   var hit=vec3f(start.x,0,start.y);
   let entry=boxIn(o,d);
@@ -893,12 +919,27 @@ const makeShading=fast=>`
 @group(1) @binding(2) var foamT:texture_3d<f32>;
 @group(1) @binding(3) var landT:texture_2d<f32>;
 @group(1) @binding(4) var glowT:texture_3d<f32>;
+@group(1) @binding(5) var<storage,read> lastWet:array<f32>;
+fn moisture(p:vec2f,row:u32,h:u32)->f32 {
+  let n=WET_SIZE.x;
+  let q=clamp(p*16.0-0.5,vec2f(0),vec2f(f32(n-1u),f32(h-1u))-0.001);
+  let i=u32(q.x)+(row+u32(q.y))*n;
+  let t=vec4f(lastWet[i],lastWet[i+1u],lastWet[i+n],lastWet[i+n+1u]);
+  let v=select(vec4f(0),1.0-smoothstep(vec4f(0.15),vec4f(2.4),S.sun.w+1.0-t),t>vec4f(0));
+  let f=fract(q);
+  return mix(mix(v.x,v.y,f.x),mix(v.z,v.w,f.x),f.y);
+}
 fn skyColor(d:vec3f,lod:f32)->h3 {
   let e=asin(clamp(d.y,-1.0,1.0))/(0.5*PI);
   let up=(sqrt(0.617796+0.856*max(e,0.0))-0.786)/0.428;
   let v=select(1888.0*(1.0-up),1888.0-2400.0*e,e<0.0)/2048.0;
-  let c=textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,select(-d.z,1.0,d.x==0.0&&d.z==0.0))/(2.0*PI)+0.5,v),lod*1.6).rgb;
-  return h3(4.0*c/(1.004-c));
+  let c=textureSampleLevel(sky,skySamp,vec2f(atan2(d.x,select(-d.z,1.0,d.x==0.0&&d.z==0.0))/(2.0*PI)+0.5,v),lod*1.6+select(0.0,0.65,ultra())).rgb;
+  let skyLight=4.0*c/(1.004-c);
+  if(ultra()) {
+    let horizon=1.0-smoothstep(0.0,0.35,abs(d.y));
+    return h3(mix(skyLight,vec3f(1.25,1.48,1.80),0.065*horizon));
+  }
+  return h3(skyLight);
 }
 const GLINT_CORE=0.40;
 const GLINT_TAIL=0.03;
@@ -945,6 +986,14 @@ fn meadow(p:vec2f,far:f32)->h3 {
   let flw=step(0.68,h.z)*smoothstep(0.44,0.62,nB)*(1.0-smoothstep(0.025,0.07,r))*weight.w*0.78;
   return mix(c,select(select(h3(0.76,0.74,0.64),h3(0.78,0.56,0.08),h.w>0.42),h3(0.36,0.24,0.60),h.w>0.74),hf(flw));
 }
+fn concrete(p:vec2f,dist:f32)->h3 {
+  let m=noise2(p*1.35)-0.5;
+  let grain=noise2(p*18.0+1.6*m)-0.5;
+  let flecks=noise2(p*62.0);
+  let pore=smoothstep(0.73,0.96,flecks)*(1.0-smoothstep(0.004,0.025,S.front.w*dist));
+  let v=0.91+0.11*m+0.108*grain*exp(-0.035*dist)-0.19*pore;
+  return h3(1.035,1.0,0.949)*hf(v);
+}
 fn yard(x:vec3f,far:f32)->h3 {
   let uv=(x.xz-S.region.xy)/S.region.zw;
   let inUv=all(uv>vec2f(0))&&all(uv<vec2f(1));
@@ -958,6 +1007,7 @@ fn yard(x:vec3f,far:f32)->h3 {
   var albedo:h3;
   if(edge<0.0) {
     albedo=meadow(x.xz,far)*hf(1.0-0.48*exp(edge*3.8));
+    if(ultra()) {albedo=mix(albedo,h3(0.135,0.148,0.112),hf(0.28));}
   } else {
     if(away>0.25&&inUv) {
       let sr=min(away*0.015,0.085)/S.region.zw;
@@ -981,6 +1031,7 @@ fn yard(x:vec3f,far:f32)->h3 {
     let bevel=smoothstep(w,w*3.5,jd)*(1.0-smoothstep(w*3.5,w*8.0,jd))*0.032;
     let baseCol=mix(h3(0.488,0.470,0.438),h3(0.465,0.458,0.442),hf(smoothstep(-0.25,0.25,g1*0.7+(th.y-0.5)*0.5)));
     albedo=baseCol*hf(grain*(0.965+0.07*th.x)*(1.0-0.06*exp(-edge*2.0))*(1.0-0.68*line+bevel));
+    if(ultra()) {albedo*=concrete(x.xz,far)*hf(1.0-0.28*exp(-away*7.0));}
   }
   let cSun=sun-max(0.0,sun-1.0)*0.55;
   return albedo/hf(PI)*(h3(S.power.rgb)*hf(S.sun.y*cSun*contact)+h3(S.ambient.rgb)*hf(ao*contact));
@@ -1019,7 +1070,8 @@ fn ground(x:vec3f)->h3 {
   }
   let g1=noise2(x.xz*0.45)-0.5;
   let grain=1.0+0.12*g1+0.09*(noise2(x.xz*2.1)-0.5);
-  let albedo=mix(h3(0.536,0.528,0.508),h3(0.504,0.504,0.492),hf(smoothstep(-0.3,0.3,g1)))*hf(grain);
+  var albedo=mix(h3(0.536,0.528,0.508),h3(0.504,0.504,0.492),hf(smoothstep(-0.3,0.3,g1)))*hf(grain);
+  if(ultra()) {albedo*=concrete(x.xz,distance(x,S.eye.xyz));}
   if(x.y>0.01) {sun*=inverseSqrt(1.0+S.wall.z*S.wall.z);}
   let cSun=sun-max(0.0,sun-1.0)*0.55;
   return albedo/hf(PI)*(h3(S.power.rgb)*hf(S.sun.y*cSun*contact)+h3(S.ambient.rgb)*hf(ao*contact));
@@ -1065,6 +1117,22 @@ fn foamLace(o:vec3f,u:vec3f,scale:f32)->vec2f {
   let s2=laceSample((p0-adv*(ph2-0.5)*per)*scale);
   return mix(s1,s2,w);
 }
+fn turbulence(p:vec3f)->vec3f {
+  let a=dot(sin(p),cos(p.yzx));
+  let q=2.13*p.zxy+vec3f(a,-0.75*a,1.3*a);
+  let b=dot(sin(q),cos(q.yzx));
+  let t=q*2.4+b;
+  return vec3f(a,b,dot(sin(t),cos(t.yzx)));
+}
+fn advect(p:vec3f,u:vec3f,freq:f32)->vec3f {
+  let per=0.96/PACE;
+  let f=fract(S.sun.w/per);
+  let v=u*(per*min(1.0,3.2*PACE/max(length(u),0.001)));
+  let a=turbulence((p-v*(f-0.5))*freq);
+  let b=turbulence((p-v*(fract(f+0.5)-0.5))*freq+vec3f(31,13,27));
+  let w=sin(PI*f);
+  return mix(b,a,w*w);
+}
 fn density(x:vec3f)->f32 {return textureSampleLevel(foamT,smooth3,uvw(x),0.0).r*FOAM_SCALE;}
 fn light(x:vec3f)->f32 {return textureSampleLevel(glowT,smooth3,x/S.tank.xyz,0.0).r;}
 fn whiteness(n:vec3f,direct:f32,grain:f32)->h3 {
@@ -1079,7 +1147,8 @@ fn wetMark(o:vec3f,d:vec3f,n:vec3f,col:h3)->h3 {
   let sv=sd(o)/S.field.w;
   let edge=4.6+1.4*sin(o.x*2.7+o.z*1.9)*cos(o.x*1.1-o.z*3.3);
   let near=1.0-smoothstep(0.4,edge,sv);
-  let damp=clamp(max(near*0.78,1.0-exp(-density(o)*5.5e-5*S.field.w)),0.0,1.0);
+  var damp=clamp(max(near*0.78,1.0-exp(-density(o)*5.5e-5*S.field.w)),0.0,1.0);
+  if(ultra()&&n.y>0.5) {damp=max(damp,0.86*moisture(o.xz,0u,WET_SIZE.z));}
   if(damp<=0.01) {return col;}
   let f=fresnel(max(0.0,-dot(d,n)),1.333);
   let r=reflect(d,n);
@@ -1089,7 +1158,13 @@ fn wetMark(o:vec3f,d:vec3f,n:vec3f,col:h3)->h3 {
 fn shadow(x:vec3f)->f32 {
   let end=boxOut(x,S.sun.xyz).w;
   if(solid(x,S.sun.xyz,end)>=0.0) {return 0.0;}
-  return select(1.0,0.52,crossing(x,S.sun.xyz,end,1.0).x>=0.0);
+  let t=crossing(x,S.sun.xyz,end,1.0).x;
+  if(t<0.0) {return 1.0;}
+  if(!ultra()) {return 0.52;}
+  let p=x+t*S.sun.xyz;
+  let h=S.field.w;
+  let water=1.0-smoothstep(-h,h,sd(p+S.sun.xyz*min(0.45,(end-t)*0.5)));
+  return (0.85-0.43*water)*(0.6+0.4*exp(-density(p)*3e-5*h));
 }
 fn noise3(p:vec3f)->f32 {
   let i=vec3u(vec3i(floor(p))+1000);
@@ -1160,7 +1235,11 @@ fn paint(i:u32,x:vec3f)->h3 {
   return h3(b.color.rgb);
 }
 fn bodyShade(i:u32,x:vec3f,n:vec3f,d:vec3f,ao:f32,shVal:f32,wet:bool)->h3 {
-  let base=paint(i,x);
+  var base=paint(i,x);
+  if(ultra()) {
+    let contact=exp(-max(slope(x),0.0)*5.0)*(0.5-0.5*n.y);
+    base*=mix(h3(1),h3(0.68,0.60,0.54),hf(contact));
+  }
   let b=S.bodies[i];
   if(b.color.w<2.0) {
     let l=select(S.sun.xyz,-refract(-S.sun.xyz,vec3f(0,1,0),0.75),wet);
@@ -1178,7 +1257,11 @@ fn bodyShade(i:u32,x:vec3f,n:vec3f,d:vec3f,ao:f32,shVal:f32,wet:bool)->h3 {
     let diffuse=base/hf(PI)*((fill+sun)*hf(ao)+h3(S.power.rgb)*sqrt(base)*hf(scatter*ao));
     let r=reflect(d,n);
     let spec=pow(max(0.0,dot(r,l)),14.0)*direct*smoothstep(0.0,0.25,nl);
-    let sheen=h3(S.ambient.rgb)*hf(0.04*pow(max(0.0,r.y),3.0))+h3(S.power.rgb)*hf(0.075*spec);
+    var sheen=h3(S.ambient.rgb)*hf(0.04*pow(max(0.0,r.y),3.0))+h3(S.power.rgb)*hf(0.075*spec);
+    if(ultra()) {
+      let film=select(1.0-smoothstep(0.0,0.14,sd(x)),0.0,wet);
+      sheen+=h3(S.power.rgb)*hf(film*direct*pow(max(0.0,dot(r,l)),85.0)*0.24);
+    }
     return diffuse+sheen*hf(ao*select(1.0,0.42,wet));
   }
   var sun=shVal;
@@ -1203,6 +1286,7 @@ fn panel(x:vec3f,n:vec3f,isStone:bool,wet:bool,shVal:f32)->h3 {
   if(isStone) {
     let seam=(1.0-smoothstep(0.008,0.022,abs(fract(p.y/1.5+0.5)-0.5)*1.5))*0.09+(1.0-smoothstep(0.008,0.022,abs(fract(p.x/3.0+0.5)-0.5)*3.0))*0.07;
     col=mix(h3(0.84,0.84,0.835),h3(0.77,0.775,0.775),hf(smoothstep(-0.3,0.3,n0)))*hf((1.0+0.12*n0+0.11*n1)*(1.0-seam));
+    if(ultra()) {col*=concrete(p,distance(x,S.eye.xyz))*hf(0.85+0.15*smoothstep(0.0,0.5,x.y));}
   } else {
     col=h3(0.17,0.22,0.27)*hf(1.0+0.10*n0+0.08*n1);
   }
@@ -1214,6 +1298,15 @@ fn panel(x:vec3f,n:vec3f,isStone:bool,wet:bool,shVal:f32)->h3 {
 const sigma=vec3f(0.30,0.094,0.052);
 const murk=vec3f(0.0032,0.0170,0.0215);
 const milk=vec3f(0.84,0.96,1.0);
+fn waterSigma()->vec3f {return select(sigma,vec3f(0.30,0.105,0.063),ultra());}
+fn waterMurk()->vec3f {return select(murk,vec3f(0.0047,0.0096,0.0118),ultra());}
+fn waterFresnel(c:f32,inside:bool,act:f32)->f32 {
+  if(inside) {return fresnel(c,0.75);}
+  if(!ultra()) {return fresnel(c,REFL_IOR);}
+  let s=0.065*act;
+  let s2=s*s;
+  return fresnel(sqrt(s2+(1.0-s2)*c*c),1.333);
+}
 struct Hit {color:h3,depth:f32}
 fn octEnc(d:vec3f)->vec2f {
   let p=d.xy/(abs(d.x)+abs(d.y)+abs(d.z));
@@ -1255,6 +1348,11 @@ fn unpackRay(s:vec3u)->Ray {
   let tb=f32((s.z>>20u)&0x3ffu);
   let thr=h3(vec3f(tr,tg,tb)*(0.5/1023.0));
   return Ray(o,octDec(vec2f(ox,oy)),thr,select(1u,2u,(s.y>>31u)!=0u));
+}
+fn pane(c:f32,dry:f32,end:bool)->f32 {
+  let f=fresnel(c,1.50);
+  let slab=mix(f,2.0*f/(1.0+f),dry);
+  return slab*select(0.79,0.53,end)/(1.0+slab*2.45);
 }
 fn rim(x:vec3f)->f32 {
   let e=min(x-vec3f(S.wall.x,0,0),vec3f(S.tank.x,GLASS,S.tank.z)-x);
@@ -1298,6 +1396,16 @@ fn ripple(o:vec3f,n0:vec3f,u:vec3f,d:vec3f,dist:f32,act:f32)->vec3f {
   var g=vec3f(0.0);
   if(w0>0.015) {g+=w0*waveGrad(o-u*((ph0-0.5)*T),f0,f1,f2);}
   if(w1>0.015) {g+=w1*waveGrad(o-u*((ph1-0.5)*T)+vec3f(37.1,17.3,53.7),f0,f1,f2);}
+  if(ultra()) {
+    let tangent=u-n0*dot(n0,u);
+    let speed=length(tangent);
+    let dir=tangent/max(speed,1e-4);
+    g-=dir*(0.38*smoothstep(0.1,0.9,speed)*dot(g,dir));
+    let detail=1.0-smoothstep(0.007,0.025,fp);
+    if(detail>0.01) {
+      g+=detail*0.28*waveGrad(o*3.9-vec3f(0,0,S.sun.w*1.55*PACE),f0,f1,f2);
+    }
+  }
   let tg=g-n0*dot(g,n0);
   let amp=RIPPLE_AMP*act*smoothstep(0.04,0.24,c);
   return normalize(n0-tg*amp);
@@ -1338,6 +1446,13 @@ fn waterGlitter(o:vec3f,n:vec3f,n0:vec3f,d:vec3f,act:f32,fp:f32,f:f32)->h3 {
   let d2=nh*nh*(a2*a2-1.0)+1.0;
   let g1=(a1*a1)/(PI*d1*d1);
   let g2=(a2*a2)/(PI*d2*d2);
+  if(ultra()) {
+    let nv=max(0.02,-dot(d,n));
+    let vis=0.5/max(nl*sqrt(a1*a1+(1.0-a1*a1)*nv*nv)+nv*sqrt(a1*a1+(1.0-a1*a1)*nl*nl),1e-5);
+    let gain=0.08+0.92*smoothstep(0.02,0.45,act);
+    let raw=S.power.rgb*((g1*0.30+g2*0.09)*vis*nl*max(f,0.025)*gain);
+    return h3(raw/(1.0+max(raw.r,max(raw.g,raw.b))/16.0));
+  }
   let glint=(g1*GLITTER_CORE+g2*GLITTER_SHEEN)*nl*max(f,0.05)*(0.25+0.75*act);
   return h3(min(S.power.rgb*glint,vec3f(36.0)));
 }
@@ -1395,15 +1510,44 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         let inGate=!underSlope&&gateIn(o);
         if(e.y==0.0&&o.y<GLASS) {
           let fMul=select(mix(1.70,0.72,c*c),1.70,underSlope||inGate);
-          let w=min(fresnel(c,1.5)*fMul,select(0.12,0.04,e.x!=0.0));
+          var w=min(fresnel(c,1.5)*fMul,select(0.12,0.04,e.x!=0.0));
+          if(ultra()) {
+            let dry=select(smoothstep(-0.015,0.015,sd(o+d*0.003)),1.0,underSlope||inGate);
+            w=pane(c,dry,e.x!=0.0);
+          }
           ev=3u; wn=select(reflect(d,e.xyz),e.xyz,underSlope||inGate); wMul=thr*hf(w);
           if(underSlope||inGate) {ev|=256u;}
           thr*=hf(1.0-w)*h3(0.985,0.996,0.992);
+          if(ultra()&&first&&e.z!=0.0&&!underSlope&&!inGate&&sd(o)>0.25*H) {
+            let film=moisture(o.xy,WET_SIZE.z+select(0u,WET_SIZE.y,e.z>0.0),WET_SIZE.y);
+            if(film>0.01) {
+              let fall=1.0-film;
+              let p=o.xy+vec2f(0,fall*0.46);
+              let streak=smoothstep(0.60,0.90,noise2(p*vec2f(36,2.5)));
+              let q=p*vec2f(14,9)+vec2f(1.7*sin(5.1*p.y+1.8*p.x),sin(4.7*p.x));
+              let id=hash4(vec4u(vec2u(q),13u,79u));
+              let v=fract(q)-0.24-0.52*id.xy;
+              let r=length(v);
+              let size=0.04+0.10*id.w;
+              let mask=(1.0-smoothstep(size*0.52,size,r))*smoothstep(0.52,0.98,id.z);
+              let wet=film*(0.04+0.21*streak+mask);
+              let spec=smoothstep(0.0,size,-v.y)*mask;
+              color+=thr*hf(film*spec*0.24)*h3(S.power.rgb);
+              thr*=hf(1.0-0.15*wet);
+              d=normalize(d+vec3f(v*mask*film*0.24,0));
+            }
+          }
           let a=rim(o);
           let width=0.008+0.90*S.front.w*depth;
           let k=1.0-smoothstep(width*0.45,width,a);
           if(k>0.0) {
-            let glass=h3(0.24,0.44,0.40)*(hf(0.26)+hf(0.32)*skyColor(normalize(vec3f(d.x,0.45,d.z)),3.0));
+            var glass=h3(0.24,0.44,0.40)*(hf(0.26)+hf(0.32)*skyColor(normalize(vec3f(d.x,0.45,d.z)),3.0));
+            if(ultra()) {
+              let bevel=normalize(e.xyz+vec3f(0,1,0));
+              let glint=pow(max(0.0,dot(reflect(d,bevel),S.sun.xyz)),48.0);
+              let top=1.0-smoothstep(width,2.0*width,GLASS-o.y);
+              glass=mix(glass,h3(0.68,0.79,0.76)+h3(S.power.rgb)*hf(glint),hf(top))*hf(0.28+0.72*smoothstep(0.0,0.25,o.y));
+            }
             color+=thr*hf(k*0.42)*glass;
             thr*=hf(1.0-0.42*k);
           }
@@ -1445,10 +1589,21 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         let mu=dot(d,vec3f(S.sun.x*0.75,sqrt(max(0.0,1.0-0.5625*(1.0-S.sun.y*S.sun.y))),S.sun.z*0.75));
         let pt=1.1936-0.88*mu;
         let ph=0.52+0.48*0.8064/(pt*sqrt(pt));
+        let sig=waterSigma();
+        let mrk=waterMurk();
         for(var k=0;k<steps;k++) {
           let x=o+d*dl*(f32(k)+seed);
           var b=density(x)*2.2e-6;
-          if(primary&&b>0.012) {
+          if(ultra()) {
+            b=min(80.0,b);
+            if(primary&&b>0.006) {
+              let drift=flow(x)+vec3f(0,0.22*PACE,0);
+              let g=advect(x,drift,bFreq*0.65);
+              let bandLimit=1.0-smoothstep(0.4,2.4,dl*bFreq);
+              let cloud=clamp(0.76+0.36*g.x+bandLimit*(0.22*g.y+0.16*g.z),0.15,1.5);
+              b*=mix(1.0,cloud*cloud,smoothstep(0.006,0.055,b));
+            }
+          } else if(primary&&b>0.012) {
             let bp=x*bFreq;
             let bg1=dot(sin(bp),cos(bp.yzx));
             let bp2=bp*2.5+vec3f(bg1*1.2);
@@ -1458,13 +1613,17 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
           }
           let l=light(x);
           let sub=max(0.0,top-x.y);
-          let att=exp(-(sigma*0.75+0.08)*sub);
+          let att=exp(-(sig*0.75+0.08)*sub);
           let aAtt=att/(1.0+sub*0.20);
           let rim=1.0+1.20/(1.0+sub*1.3);
           let lMod=l*(0.85+0.15*min(l,2.2));
-          let ext=sigma+murk+b*vec3f(1.05,0.98,0.95);
-          let source=S.power.rgb*(murk*(0.29*ph*rim*lMod)*att+b*(0.22+0.78*l)*milk*0.215*mix(vec3f(1.0),att,0.5))
-            +S.ambient.rgb*(murk*0.075*aAtt+b*milk*0.185*mix(vec3f(1.0),aAtt,0.45));
+          let ext=sig+mrk+b*select(vec3f(1.05,0.98,0.95),vec3f(0.993),ultra());
+          var source=S.power.rgb*(mrk*(0.29*ph*rim*lMod)*att+b*(0.22+0.78*l)*milk*0.215*mix(vec3f(1.0),att,0.5))
+            +S.ambient.rgb*(mrk*0.075*aAtt+b*milk*0.185*mix(vec3f(1.0),aAtt,0.45));
+          if(ultra()&&b>0.006) {
+            let scatter=b*(1.0-exp(-b*0.6));
+            source+=scatter*att*milk*(S.ambient.rgb*0.075+S.power.rgb*0.045);
+          }
           let a=exp(-ext*dl);
           color+=thr*h3(source*(1.0-a)/ext);
           thr*=h3(a);
@@ -1533,9 +1692,13 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
             }
           } else {
             let cb=dot(d,out.xyz);
-            let f=select(min(select(0.12,0.04,out.x!=0.0),fresnel(cb,1.5)*mix(1.65,0.72,cb*cb)),0.0,open);
+            var f=select(min(select(0.12,0.04,out.x!=0.0),fresnel(cb,1.5)*mix(1.65,0.72,cb*cb)),0.0,open);
+            if(ultra()&&!open) {
+              let r=pane(cb,1.0,out.x!=0.0);
+              f=r*smoothstep(0.08,0.15,r*f32(max(thr.x,max(thr.y,thr.z))));
+            }
             if(open&&first) {if(d.y<0.0) {depth=select(0.0,depth,depth<1e4)-o.y/d.y;} else {depth=1e4;}}
-            if(!open&&f32(max(thr.x,max(thr.y,thr.z)))*f>0.08) {
+            if(!open&&select(f32(max(thr.x,max(thr.y,thr.z)))*f>0.08,f>0.0,ultra())) {
               ev=3u; wn=d; wMul=thr*hf(1.0-f);
               thr*=hf(f);
               d=reflect(d,out.xyz);
@@ -1552,11 +1715,25 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         let n0=nw.xyz;
         let gn=nw.w;
         var fa=0.0;
-        let q=max(0.0,density(o)*5.9e-5*sqrt(S.field.w*0.036)-0.10);
+        var q=max(0.0,density(o)*5.9e-5*sqrt(S.field.w*0.036)-0.10);
+        if(ultra()) {q=min(40.0,q*1.25+0.08*smoothstep(0.0,0.2,q));}
         if(q>0.010) {
           var a=0.0;
           var grain=0.55;
-          if((st>>6u)<2u) {
+          if(ultra()&&(st>>6u)<2u) {
+            let u=flow(o);
+            let crest=smoothstep(0.8,3.0,length(u)/PACE)*(1.0-smoothstep(0.1,0.95,n0.y));
+            let scale=9.6*pow(0.036/S.field.w,0.22);
+            let g=advect(o,u,scale);
+            let fp=S.front.w*depth*scale/max(abs(dot(d,n0)),0.22);
+            let fine=1.0-smoothstep(0.16,0.72,fp);
+            let clump=smoothstep(-0.7,0.9,g.x+0.5*g.y+0.35*crest);
+            let web=1.0-smoothstep(0.02,0.45+0.24*clump,abs(g.y+0.25*g.z*fine));
+            let fill=1.0-exp(-q*0.65);
+            grain=mix(0.5,clump,0.8)+fine*(web-0.35)*0.27;
+            let pat=clamp(clump*(0.6+0.42*fill)+mix(0.32,web,fine)*0.52,0.0,1.0);
+            a=min(0.96,(1.0-exp(-q*(0.38+1.72*pat)))*smoothstep(0.0,0.58,pat+0.3*fill));
+          } else if((st>>6u)<2u) {
             let lc=foamLace(o,flow(o),0.25/S.field.w);
             let fill=clamp(log(1.0+q)*0.52,0.0,0.95);
             grain=lc.x*0.55+lc.y*0.45;
@@ -1598,14 +1775,27 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
               }
             }
             act=smoothstep(0.32*PACE,1.8*PACE,spd)*smoothstep(0.015*PACE,0.10*PACE,cd)*(1.0-0.75*fa);
+            if(ultra()) {
+              act=max(act,0.18*smoothstep(0.14*PACE,0.54*PACE,spd)*smoothstep(0.01,0.1,cd)*(1.0-fa));
+            }
             nSurf=ripple(o,n0,u,d,depth,act);
             thin=(1.0-smoothstep(1.10,1.90,gn))*smoothstep(0.30*PACE,1.5*PACE,spd);
             if(thin>0.01) {
               let bs=max(0.0,dot(d,S.sun.xyz));
-              let sa=thin*bs*bs*SHEET_BACK;
-              if(sa>0.003) {
-                color+=thr*hf(sa)*(h3(S.power.rgb)*hf(0.45)+h3(S.ambient.rgb)*hf(0.25));
-                thr*=hf(1.0-sa);
+              if(ultra()) {
+                let bs2=bs*bs;
+                let sa=thin*(bs2*(0.35+0.65*bs2))*0.068;
+                if(sa>0.003) {
+                  let sheetT=exp(-waterSigma()*(0.28-0.16*thin));
+                  color+=thr*h3(sheetT*(S.power.rgb*0.58+S.ambient.rgb*0.22)*sa);
+                  thr*=hf(1.0-sa);
+                }
+              } else {
+                let sa=thin*bs*bs*SHEET_BACK;
+                if(sa>0.003) {
+                  color+=thr*hf(sa)*(h3(S.power.rgb)*hf(0.45)+h3(S.ambient.rgb)*hf(0.25));
+                  thr*=hf(1.0-sa);
+                }
               }
             }
           } else if(inside) {
@@ -1615,7 +1805,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
           var n=select(nSurf,-nSurf,inside);
           if(dot(n,d)>-0.02) {n=normalize(n-d*(dot(n,d)+0.02));}
           let eta=select(1.0/1.333,1.333,inside);
-          let f=fresnel(-dot(d,n),select(REFL_IOR,0.75,inside));
+          let f=waterFresnel(-dot(d,n),inside,act);
           if(!inside&&primary) {
             let fp=S.front.w*depth/max(abs(dot(d,n0)),0.22);
             color+=thr*waterGlitter(o,n,n0,d,act,fp,f);
@@ -1625,12 +1815,22 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
           if(dot(r,geoFace)<0.02) {r=normalize(r+geoFace*(0.02-dot(r,geoFace)));}
           let h=S.field.w*mix(0.6,0.30,thin);
           if(f>0.995||dot(e,e)<0.1) {
-            if(inside&&(thin>0.14||len<0.26*PACE||(st>>6u)>=3u)) {
-              let esc=clamp(thin*0.80+select(0.0,0.55,len<0.24*PACE)+select(0.0,0.75,(st>>6u)>=3u),0.0,1.0);
-              let ed=normalize(mix(d,r,0.28));
-              ev=4u; wn=ed; wMul=thr*hf(esc*0.95);
-              color+=thr*hf(esc*0.03)*h3(S.ambient.rgb);
-              thr*=hf(1.0-esc);
+            if(inside) {
+              if(ultra()) {
+                let thinLen=1.0-smoothstep(min(3.5*S.field.w,0.18),min(9.0*S.field.w,0.45),len);
+                if(thin>0.14||thinLen>0.01||(st>>6u)>=3u) {
+                  let esc=clamp(thin*0.85+thinLen*0.65+select(0.0,0.75,(st>>6u)>=3u),0.0,1.0);
+                  let ed=normalize(mix(d,r,0.14));
+                  ev=4u; wn=ed; wMul=thr*hf(esc*0.98);
+                  thr*=hf(1.0-esc);
+                }
+              } else if(thin>0.14||len<0.26*PACE||(st>>6u)>=3u) {
+                let esc=clamp(thin*0.80+select(0.0,0.55,len<0.24*PACE)+select(0.0,0.75,(st>>6u)>=3u),0.0,1.0);
+                let ed=normalize(mix(d,r,0.28));
+                ev=4u; wn=ed; wMul=thr*hf(esc*0.95);
+                color+=thr*hf(esc*0.03)*h3(S.ambient.rgb);
+                thr*=hf(1.0-esc);
+              }
             }
             d=r;
             o+=geoFace*h;
@@ -1769,7 +1969,17 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   let w=select(max(px,0.68),select(max(px,1.35),max(px*1.7,2.5),mist),air);
   let corner=vec2f(f32(j&1u),f32(j>>1u))*4.0-1.0;
   let at=c.xy/c.w;
-  let off=corner*w+vec2f(-S.right.w,S.up.w);
+  var delta=corner*w;
+  var stretch=1.0;
+  if(ultra()&&air) {
+    let cv=S.proj*vec4f(d.vel,0.0);
+    let vPx=(cv.xy-at*cv.w)*S.size.xy*(0.0028/(c.w*PACE));
+    let speed=length(vPx);
+    let dir=vPx/max(speed,1e-5);
+    stretch+=min(speed/w,select(1.8,0.55,mist));
+    delta+=dir*(dot(dir,delta)*(stretch-1.0));
+  }
+  let off=delta+vec2f(-S.right.w,S.up.w);
   let dp=d.pos-S.eye.xyz;
   let z=length(dp);
   v.p=vec4f(at+off/S.size.xy*2.0,z/16384.0,1);
@@ -1780,6 +1990,10 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   if(air) {
     let gap=min(d.pos.xz-vec2f(S.wall.x,0),S.tank.xz-d.pos.xz);
     v.a*=smoothstep(0.003,S.dx,min(gap.x,gap.y));
+    if(ultra()) {
+      let sizeFade=1.0-smoothstep(0.018,0.06,px/S.size.y);
+      v.a*=sizeFade*smoothstep(0.15,1.2,z)*select(1.25,1.65,mist)/stretch;
+    }
   }
   let vd=dp/z;
   let bs=max(0.0,dot(vd,S.sun.xyz));
@@ -1787,6 +2001,7 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   v.lit=(0.82+0.30*fract(k*37.3))*(0.82+0.44*back);
   let gleam=select(0.0,smoothstep(1.5,3.5,px),air);
   if(air&&!mist) {v.lit*=0.88+1.25*smoothstep(0.82,1.0,fract(k*83.7));}
+  if(ultra()&&mist) {v.lit*=0.85+0.52*back/(1.15-bs);}
   v.info=vec4f(select(0.0,1.0,air),back,gleam,select(0.0,1.0,mist));
   v.halfV=normalize(S.sun.xyz-vd);
   return v;
@@ -1905,9 +2120,12 @@ export const show=`
 @group(0) @binding(0) var src:texture_2d<f32>;
 @group(0) @binding(1) var samp:sampler;
 @group(0) @binding(2) var glare:texture_2d<f32>;
-struct Show {size:vec2f,exposure:f32,fade:f32}
+struct Show {size:vec2f,exposure:f32,fade:f32,ultra:f32}
 @group(0) @binding(3) var<uniform> U:Show;
 ${fullscreen}
+fn toSrgb(c:vec3f)->vec3f {
+  return select(1.055*pow(c,vec3f(1.0/2.4))-0.055,12.92*c,c<vec3f(0.0031308));
+}
 fn film(x:vec3f)->vec3f {
   let l0=dot(x,vec3f(0.2126,0.7152,0.0722));
   var c=max(vec3f(0),x)*(l0/(l0+0.011));
@@ -1922,19 +2140,56 @@ fn film(x:vec3f)->vec3f {
     c*=next/peak;
     c=mix(c,vec3f(next),1.0-1.0/(0.20*(peak-next)+1.0));
   }
-  return select(1.055*pow(c,vec3f(1.0/2.4))-0.055,12.92*c,c<vec3f(0.0031308));
+  return toSrgb(c);
+}
+fn filmUltra(x:vec3f)->vec3f {
+  let w=vec3f(0.2126,0.7152,0.0722);
+  let raw=max(vec3f(0),x);
+  let l0=dot(raw,w);
+  if(l0<=1e-6) {return vec3f(0);}
+  let l1=l0*(l0/(l0+0.008));
+  let l2=0.18*pow(l1/0.18,1.12);
+  var c=max(vec3f(0),l2+1.06*(raw*(l2/l0)-l2));
+  let peak=max(c.r,max(c.g,c.b));
+  let start=0.48;
+  if(peak>start) {
+    let d=1.0-start;
+    let next=1.0-d*d/(peak+d-start);
+    c*=next/peak;
+    c=mix(c,vec3f(next),1.0-1.0/(0.24*(peak-next)+1.0));
+  }
+  return toSrgb(clamp(c,vec3f(0),vec3f(1)));
 }
 @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
   let uv=p.xy/U.size;
   let n=vec2f(textureDimensions(src));
   let e=0.75/n;
   let c=max(textureSampleLevel(src,samp,uv,0.0).rgb,vec3f(0));
-  let s=(textureSampleLevel(src,samp,uv+vec2f(e.x,0),0.0).rgb+textureSampleLevel(src,samp,uv-vec2f(e.x,0),0.0).rgb
-    +textureSampleLevel(src,samp,uv+vec2f(0,e.y),0.0).rgb+textureSampleLevel(src,samp,uv-vec2f(0,e.y),0.0).rgb)*0.25;
-  let k=1.0/(1.0+max(c.r,max(c.g,c.b)));
-  var x=max(vec3f(0),c+(c-s)*0.45*k);
+  let c0=textureSampleLevel(src,samp,uv+vec2f(e.x,0),0.0).rgb;
+  let c1=textureSampleLevel(src,samp,uv-vec2f(e.x,0),0.0).rgb;
+  let c2=textureSampleLevel(src,samp,uv+vec2f(0,e.y),0.0).rgb;
+  let c3=textureSampleLevel(src,samp,uv-vec2f(0,e.y),0.0).rgb;
   let gl=max(textureSampleLevel(glare,samp,uv,0.0).rgb,vec3f(0))/1.833;
   let lumG=dot(gl,vec3f(0.2126,0.7152,0.0722));
+  if(U.ultra>0.5) {
+    let w=vec3f(0.2126,0.7152,0.0722);
+    let lc=dot(c,w);
+    let tc=lc/(1.0+lc);
+    let l0=max(0.0,dot(c0,w)); let l1=max(0.0,dot(c1,w)); let l2=max(0.0,dot(c2,w)); let l3=max(0.0,dot(c3,w));
+    let ts=(l0/(1.0+l0)+l1/(1.0+l1)+l2/(1.0+l2)+l3/(1.0+l3))*0.25;
+    let delta=clamp((tc-ts)*0.38,-0.08*tc,0.12*(1.0-tc));
+    var x=c*clamp((tc+delta)/max(tc,1e-5),0.78,1.25);
+    let knee=max(0.0,lumG-1.55);
+    let bloomW=knee*knee/(knee+0.65)/max(lumG,1e-4);
+    x=mix(x,gl,0.004)+gl*bloomW*0.085;
+    let o=filmUltra(x*U.exposure*U.fade);
+    let g0=fract(52.9829189*fract(dot(p.xy,vec2f(0.06711056,0.00583715))));
+    let g1=fract(52.9829189*fract(dot(p.xy,vec2f(0.03171039,0.08914317))));
+    return vec4f(o+(g0-g1)/255.0,1);
+  }
+  let s=(c0+c1+c2+c3)*0.25;
+  let k=1.0/(1.0+max(c.r,max(c.g,c.b)));
+  var x=max(vec3f(0),c+(c-s)*0.45*k);
   let knee=max(0.0,lumG-1.05);
   let bloomW=knee*knee/(knee+0.55)/max(lumG,1e-4);
   x=mix(x,gl,0.008)+gl*bloomW*0.095;
