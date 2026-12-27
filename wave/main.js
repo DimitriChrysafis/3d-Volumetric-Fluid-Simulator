@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261226c';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261226c';
-import { renderer } from './gpu.js?v=20261226c';
-import { timeline } from './timeline.js?v=20261226c';
+import { Camera } from '../camera.js?v=20261226d';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261226d';
+import { renderer } from './gpu.js?v=20261226d';
+import { timeline } from './timeline.js?v=20261226d';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
