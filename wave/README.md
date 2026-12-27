@@ -43,6 +43,8 @@ $out/build/bake scene=dam dir=$out/dam_10m shapes=$out/shapes.sdf dx=.0758 every
 python3 bake/pack.py $out/dam_10m dam_10m
 ```
 
+The packed folders are not in this repo. The page loads them from `https://fluid-data.pages.dev/`. To watch a local build, run `npm run serve` in the repo root and open `http://localhost:8000/?scene=dambreak&data=wave/dam_40m/`.
+
 The wave tank is 67.7 million water and 2.7 million jelly particles over 1,681 frames. It took 7 hours 46 minutes on an M3 Max shared with other work and packs to 135 MB in 169 files, none over 2 MB. Playing it back without pauses needs about 20 Mbps.
 
 The dam break comes in three sizes over the same 1,801 frames, picked with `?size=10`, `40` or `82`:

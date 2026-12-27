@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>River Rapids</title>
     <link rel="icon" href="data:,">
+    <link rel="preconnect" href="https://fluid-data.pages.dev" crossorigin>
     <style>
         html, body {
             margin: 0;
@@ -323,6 +324,7 @@
         const params = new URLSearchParams(location.search);
         const name = ['waves', 'dambreak'].find(v => v === params.get('scene'));
         const hud = params.get('hud') !== '0';
+        const dataHost = 'https://fluid-data.pages.dev/';
         if (!hud) document.body.classList.add('bare');
         if (name) document.title = name === 'waves' ? 'Wave Tank' : 'Dam Break';
         const loader = window.loader = (() => {
@@ -446,10 +448,10 @@
         };
         if (name) {
             const demos = {
-                dambreak10: { dir: './dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
-                dambreak40: { dir: './dam_40m/', max3d: 456, buf: 64, mb: 354, mb1: 313 },
-                dambreak82: { dir: './dam/', max3d: 584, buf: 64, mb: 487, mb1: 408 },
-                waves: { dir: './data/', max3d: 656, buf: 82, mb: 556, mb1: 455 },
+                dambreak10: { dir: 'dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
+                dambreak40: { dir: 'dam_40m/', max3d: 456, buf: 64, mb: 354, mb1: 313 },
+                dambreak82: { dir: 'dam/', max3d: 584, buf: 64, mb: 487, mb1: 408 },
+                waves: { dir: 'data/', max3d: 656, buf: 82, mb: 556, mb1: 455 },
             };
             const askSize = params.has('size');
             const isPhone = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500;
@@ -497,10 +499,10 @@
                     worker.onerror = e => { boot.workerError = true; if (!e.message) reloadOnce(); };
                     worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
                     const rawAdapterP = requestAdapter();
-                    const baseOf = s => new URL(params.get('data') || new URL(demos[name === 'waves' ? 'waves' : name + s].dir, new URL('./wave/', location.href)), location.href).href;
+                    const baseOf = s => new URL(params.get('data') || dataHost + demos[name === 'waves' ? 'waves' : name + s].dir, location.href).href;
                     const needT0 = !(Number(params.get('t')) > 0);
                     const loadMeta = base => {
-                        return retry(() => fetch(base + 'frames.json', { cache: 'no-cache' }).then(r => { if (!r.ok) throw Error('Wave data is missing. Build it with bake/pack.py first.'); return r.json(); })).then(json => { const m = { ...json, base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
+                        return retry(() => fetch(base + 'frames.json', { cache: 'no-cache' }).then(r => { if (!r.ok) throw Error('Could not load frames.json'); return r.json(); })).then(json => { const m = { ...json, base }; if (needT0) loader.need(0, m.chunks[0]); if (!boot.dead) worker.postMessage({ meta: m }); return m; });
                     };
                     const loadChunk0 = base => {
                         const stop = new AbortController();
@@ -610,9 +612,9 @@
                 if (hud) window.__loadDat = loadDat;
                 river.then(m => m.main(adapter)).catch(e => fail(e?.message ?? e));
                 if (!navigator.connection?.saveData) setTimeout(async () => {
-                    const data = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 ? 'dam_10m' : 'dam_40m';
-                    for (const file of ['main.js?v=20261226d', 'gpu.js?v=20261226d', 'shaders.js?v=20261226d', 'timeline.js?v=20261226d', 'decode.js?v=20261226d', 'assets/sky.webp', 'assets/shapes3.gz', `${data}/frames.json`, `${data}/first.wave`, `${data}/000.wave`, `${data}/001.wave`, `${data}/002.wave`])
-                        await fetch('./wave/' + file, { priority: 'low' }).then(r => r.blob()).catch(() => {});
+                    const data = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 ? 'dam_10m/' : 'dam_40m/';
+                    for (const file of ['main.js?v=20261226d', 'gpu.js?v=20261226d', 'shaders.js?v=20261226d', 'timeline.js?v=20261226d', 'decode.js?v=20261226d', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)])
+                        await fetch(new URL(file, new URL('./wave/', location.href)), { priority: 'low' }).then(r => r.blob()).catch(() => {});
                 }, 3000);
             }
         }
