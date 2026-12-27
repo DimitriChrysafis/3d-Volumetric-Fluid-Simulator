@@ -152,9 +152,16 @@ fn bodyMarch(o:vec3f,d:vec3f,end:f32)->f32 {
   }
   return found;
 }
-fn bodyNormal(i:u32,x:vec3f)->vec3f {
+fn bodyNormal(i:u32,x:vec3f)->vec4f {
+  if(S.bodies[i].color.w<2.0) {
+    let h=vec2f(0.008*S.bodies[i].center.w,0);
+    let a=vec3f(bodySD(i,x+h.xyy),bodySD(i,x+h.yxy),bodySD(i,x+h.yyx));
+    let b=vec3f(bodySD(i,x-h.xyy),bodySD(i,x-h.yxy),bodySD(i,x-h.yyx));
+    let curve=(dot(a+b,vec3f(1))-6.0*bodySD(i,x))/h.x;
+    return vec4f(normalize(a-b+vec3f(0,1e-6,0)),clamp(1.0+0.46*curve,0.48,1.06));
+  }
   let e=vec2f(1,-1)*0.005;
-  return normalize(e.xyy*bodySD(i,x+e.xyy)+e.yyx*bodySD(i,x+e.yyx)+e.yxy*bodySD(i,x+e.yxy)+e.xxx*bodySD(i,x+e.xxx)+vec3f(0,1e-6,0));
+  return vec4f(normalize(e.xyy*bodySD(i,x+e.xyy)+e.yyx*bodySD(i,x+e.yyx)+e.yxy*bodySD(i,x+e.yxy)+e.xxx*bodySD(i,x+e.xxx)+vec3f(0,1e-6,0)),1.0);
 }
 fn face(a:bool,b:bool,c:bool)->vec3f {return vec3f(vec3<bool>(a,b&&!a,c&&!a&&!b));}
 fn slab(o:vec3f,d:vec3f,low:vec3f,high:vec3f)->vec4f {
@@ -1109,8 +1116,28 @@ fn paint(i:u32,x:vec3f)->h3 {
   if(HAS_BALL&&b.color.w==3.0) {return marble(r);}
   return h3(b.color.rgb);
 }
-fn bodyShade(i:u32,x:vec3f,n:vec3f,ao:f32,shVal:f32,wet:bool)->h3 {
+fn bodyShade(i:u32,x:vec3f,n:vec3f,d:vec3f,ao:f32,shVal:f32,wet:bool)->h3 {
   let base=paint(i,x);
+  let b=S.bodies[i];
+  if(b.color.w<2.0) {
+    let l=select(S.sun.xyz,-refract(-S.sun.xyz,vec3f(0,1,0),0.75),wet);
+    var direct=shVal;
+    if(wet) {direct=min(3.0,light(x+n*0.055+l*0.04));}
+    let nl=dot(n,l);
+    let wrap=max(0.0,(nl+0.18)/1.18);
+    let thin=smoothstep(-0.055,0.025,bodySD(i,x-n*0.07*b.center.w)/b.center.w);
+    let scatter=thin*(0.18+0.48*max(0.0,-nl))*mix(0.65,1.0,min(direct,1.0));
+    let up=0.5+0.5*n.y;
+    let rim=pow(clamp(1.0+dot(d,n),0.0,1.0),3.0);
+    let bounce=select(0.12-0.08*up,0.22+0.12*up+0.21*rim,wet);
+    let fill=h3(S.ambient.rgb)*hf(0.08+0.96*up)+h3(S.power.rgb)*hf(bounce);
+    let sun=h3(S.power.rgb)*hf(direct*wrap);
+    let diffuse=base/hf(PI)*((fill+sun)*hf(ao)+h3(S.power.rgb)*sqrt(base)*hf(scatter*ao));
+    let r=reflect(d,n);
+    let spec=pow(max(0.0,dot(r,l)),14.0)*direct*smoothstep(0.0,0.25,nl);
+    let sheen=h3(S.ambient.rgb)*hf(0.04*pow(max(0.0,r.y),3.0))+h3(S.power.rgb)*hf(0.075*spec);
+    return diffuse+sheen*hf(ao*select(1.0,0.42,wet));
+  }
   var sun=shVal;
   if(wet) {sun=light(x+n*0.05)*0.9;}
   let ndl=dot(n,S.sun.xyz);
@@ -1608,9 +1635,11 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         var sn=wn;
         var bodyAo=1.0;
         if(surfKind==1u) {
-          sn=bodyNormal(arg,o);
+          let normalAo=bodyNormal(arg,o);
+          sn=normalAo.xyz;
           let bh=S.bodies[arg].center.w;
-          bodyAo=clamp(0.35+0.65*bodySD(arg,o+sn*0.07*bh)/(0.07*bh),0.0,1.0)*clamp(0.4+0.6*bodySD(arg,o+sn*0.18*bh)/(0.18*bh),0.0,1.0);
+          let reach=select(vec2f(0.07,0.18),vec2f(0.025,0.09),S.bodies[arg].color.w<2.0);
+          bodyAo=normalAo.w*clamp(0.35+0.65*bodySD(arg,o+sn*reach.x*bh)/(reach.x*bh),0.0,1.0)*clamp(0.4+0.6*bodySD(arg,o+sn*reach.y*bh)/(reach.y*bh),0.0,1.0);
         }
         var shVal=1.0;
         if(!surfWet&&(surfKind==1u||(GATES>0u&&dot(sn,S.sun.xyz)>0.0))) {
@@ -1618,7 +1647,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         }
         var sc=h3(0);
         if(surfKind==1u) {
-          sc=bodyShade(arg,o,sn,bodyAo,shVal,surfWet);
+          sc=bodyShade(arg,o,sn,d,bodyAo,shVal,surfWet);
           if(!surfWet) {
             let f=0.04+0.96*pow(clamp(1.0+dot(d,sn),0.0,1.0),5.0);
             let gloss=S.bodies[arg].color.w==3.0;
