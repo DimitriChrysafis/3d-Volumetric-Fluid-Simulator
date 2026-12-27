@@ -61,6 +61,11 @@ fn toFlumeLocal(p: vec3f) -> vec3f {
     return vec3f(d.x, qy, qz);
 }
 
+fn wfCliffCenterHalf(lip_y: f32) -> vec2f {
+    let y_lo = blocks.top_y - 6.4;
+    return vec2f(0.5 * (y_lo + lip_y), max(1.0, 0.5 * (lip_y - y_lo) - 0.5));
+}
+
 fn evalDeckDist(p: vec3f, q: vec3f) -> f32 {
     var best_d = sdBox(q - vec3f(0.0, -3.2, 0.0), vec3f(FLUME_HW + 1.0, 3.2, 138.0)) - 0.4;
     let rails_lb = max(abs(abs(q.x) - (FLUME_HW + 1.4)) - 1.45, abs(q.y - 0.45) - 1.4);
@@ -77,11 +82,9 @@ fn evalDeckDist(p: vec3f, q: vec3f) -> f32 {
     );
     if (wf_lb < best_d) {
         let tz = blocks.top_z;
-        let y_lo = blocks.top_y - 6.4;
-        let cy0 = 0.5 * (y_lo + lip_y);
-        let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
+        let ch0 = wfCliffCenterHalf(lip_y);
         let px = p.x - FLUME_CX;
-        let d0 = sdBox(vec3f(px, p.y - cy0, p.z - (tz - 12.0)), vec3f(FLUME_HW + 2.4, hy0, 13.0)) - 0.5;
+        let d0 = sdBox(vec3f(px, p.y - ch0.x, p.z - (tz - 12.0)), vec3f(FLUME_HW + 2.4, ch0.y, 13.0)) - 0.5;
         let d1 = sdBox(vec3f(px, p.y - (lip_y + 3.6), p.z - (tz - 21.0)), vec3f(FLUME_HW + 2.4, 3.6, 4.5)) - 0.4;
         let d2 = sdBox(vec3f(abs(px) - (FLUME_HW + 1.4), p.y - (lip_y + 3.5), p.z - (tz - 11.8)), vec3f(1.2, 3.5, 13.4)) - 0.25;
         best_d = min(best_d, min(d0, min(d1, d2)));
@@ -249,6 +252,16 @@ fn evalQbDist(qb: vec3f, r: f32, thresh: f32) -> f32 {
     return m - r;
 }
 
+fn boxFaceNormal(rel: vec3f, qb: vec3f) -> vec3f {
+    if (qb.x >= qb.y && qb.x >= qb.z) {
+        return vec3f(select(-1.0, 1.0, rel.x >= 0.0), 0.0, 0.0);
+    }
+    if (qb.y >= qb.z) {
+        return vec3f(0.0, select(-1.0, 1.0, rel.y >= 0.0), 0.0);
+    }
+    return vec3f(0.0, 0.0, select(-1.0, 1.0, rel.z >= 0.0));
+}
+
 fn evalRoundedBoxHit(rel: vec3f, b: vec3f, r: f32, max_d: f32) -> vec4f {
     let qb = abs(rel) - b;
     let m = max(qb.x, max(qb.y, qb.z));
@@ -269,13 +282,7 @@ fn evalRoundedBoxHit(rel: vec3f, b: vec3f, r: f32, max_d: f32) -> vec4f {
             return vec4f(len2 * inv_l - r, sgn * c * inv_l);
         }
     }
-    if (qb.x >= qb.y && qb.x >= qb.z) {
-        return vec4f(m - r, select(-1.0, 1.0, rel.x >= 0.0), 0.0, 0.0);
-    }
-    if (qb.y >= qb.z) {
-        return vec4f(m - r, 0.0, select(-1.0, 1.0, rel.y >= 0.0), 0.0);
-    }
-    return vec4f(m - r, 0.0, 0.0, select(-1.0, 1.0, rel.z >= 0.0));
+    return vec4f(m - r, boxFaceNormal(rel, qb));
 }
 
 fn sdBoxNormal(rel: vec3f, b: vec3f) -> vec3f {
@@ -289,13 +296,7 @@ fn sdBoxNormal(rel: vec3f, b: vec3f) -> vec3f {
             return sgn * c * inverseSqrt(len2);
         }
     }
-    if (qb.x >= qb.y && qb.x >= qb.z) {
-        return vec3f(select(-1.0, 1.0, rel.x >= 0.0), 0.0, 0.0);
-    }
-    if (qb.y >= qb.z) {
-        return vec3f(0.0, select(-1.0, 1.0, rel.y >= 0.0), 0.0);
-    }
-    return vec3f(0.0, 0.0, select(-1.0, 1.0, rel.z >= 0.0));
+    return boxFaceNormal(rel, qb);
 }
 
 fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
@@ -321,11 +322,9 @@ fn evalPrimitiveNormal(id: u32, p: vec3f, q: vec3f) -> vec3f {
         let tz = blocks.top_z;
         in_flume = false;
         if (id == 10u) {
-            let y_lo = blocks.top_y - 6.4;
-            let cy = 0.5 * (y_lo + lip_y);
-            let hy = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
-            rel = vec3f(p.x - FLUME_CX, p.y - cy, p.z - (tz - 12.0));
-            b = vec3f(FLUME_HW + 2.4, hy, 13.0);
+            let ch0 = wfCliffCenterHalf(lip_y);
+            rel = vec3f(p.x - FLUME_CX, p.y - ch0.x, p.z - (tz - 12.0));
+            b = vec3f(FLUME_HW + 2.4, ch0.y, 13.0);
         } else if (id == 11u) {
             rel = vec3f(p.x - FLUME_CX, p.y - (lip_y + 3.6), p.z - (tz - 21.0));
             b = vec3f(FLUME_HW + 2.4, 3.6, 4.5);
@@ -413,13 +412,10 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
     }
 
     if (sdf_bits == 0x1400u) {
-        let lip_y = wfLipY();
-        let y_lo = blocks.top_y - 6.4;
-        let cy0 = 0.5 * (y_lo + lip_y);
-        let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
+        let ch0 = wfCliffCenterHalf(wfLipY());
         return evalRoundedBoxHit(
-            vec3f(p.x - FLUME_CX, p.y - cy0, p.z - (blocks.top_z - 12.0)),
-            vec3f(FLUME_HW + 2.4, hy0, 13.0),
+            vec3f(p.x - FLUME_CX, p.y - ch0.x, p.z - (blocks.top_z - 12.0)),
+            vec3f(FLUME_HW + 2.4, ch0.y, 13.0),
             0.5,
             max_d,
         );
@@ -460,10 +456,8 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
         let thresh0 = min(top.d1 + CREASE_DELTA, top.d2);
         let q0z = abs(p.z - (tz - 12.0)) - 13.0;
         if (q0z < thresh0 + 0.5) {
-            let y_lo = blocks.top_y - 6.4;
-            let cy0 = 0.5 * (y_lo + lip_y);
-            let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
-            let d = evalQbDist(vec3f(px_abs - (FLUME_HW + 2.4), abs(p.y - cy0) - hy0, q0z), 0.5, thresh0);
+            let ch0 = wfCliffCenterHalf(lip_y);
+            let d = evalQbDist(vec3f(px_abs - (FLUME_HW + 2.4), abs(p.y - ch0.x) - ch0.y, q0z), 0.5, thresh0);
             if (d < thresh0) {
                 top = considerHit(top, d, 10u);
             }

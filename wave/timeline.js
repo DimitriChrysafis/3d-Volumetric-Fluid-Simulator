@@ -62,7 +62,6 @@ export function timeline(box,gates,length,drag,release) {
   const endAll=()=>{touchId=-1;letGo();};
   const end=e=>{if(touchId<0||e.pointerId===touchId) endAll();};
   input.addEventListener('touchstart',e=>{e.preventDefault();},{passive:false});
-  input.addEventListener('touchcancel',endAll);
   input.onpointerdown=e=>{if(e.pointerType==='touch') {e.preventDefault();touchId=e.pointerId;input.setPointerCapture?.(e.pointerId);scrubAt(e.clientX);}};
   input.onpointermove=e=>{if(e.pointerId===touchId) scrubAt(e.clientX);};
   input.oninput=()=>{if(touchId<0) {held=true;drag(Number(input.value));}};

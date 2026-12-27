@@ -44,9 +44,7 @@ fn vs_scene(@builtin(vertex_index) vid: u32) -> SceneVsOut {
     let ro = uniforms.inv_view_matrix[3].xyz - vec3f(0.0, 0.0, uniforms.render_z_offset);
     let qo = toFlumeLocal(ro);
     let lip_y = wfLipY();
-    let y_lo = blocks.top_y - 6.4;
-    let cy0 = 0.5 * (y_lo + lip_y);
-    let hy0 = max(1.0, 0.5 * (lip_y - y_lo) - 0.5);
+    let ch0 = wfCliffCenterHalf(lip_y);
     let wf_min_yz = vec2f(blocks.top_y - 7.0, blocks.top_z - 26.5);
     let wf_max_yz = vec2f(lip_y + 8.5, blocks.top_z + 3.0);
     let wf_c_yz = 0.5 * (wf_min_yz + wf_max_yz);
@@ -58,8 +56,8 @@ fn vs_scene(@builtin(vertex_index) vid: u32) -> SceneVsOut {
         vec4f(p, 0.0, 1.0),
         rd_unnorm,
         vec4f(light_a, lip_y),
-        vec4f(light_b, cy0),
-        vec4f(q_light_a, hy0),
+        vec4f(light_b, ch0.x),
+        vec4f(q_light_a, ch0.y),
         vec4f(q_light_inv, wf_c_yz.x),
         vec4f(w_light_inv, wf_c_yz.y),
         vec4f(ro, wf_b_y),
@@ -88,13 +86,9 @@ fn studioSky(rd: vec3f) -> vec3f {
 }
 
 fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3f, ro_inv: vec3f, b: vec3f, r: f32, best_t: f32) -> f32 {
-    let B = b + vec3f(r);
-    let mid = c * inv - ro_inv;
-    let rad_t = abs_inv * B;
-    let t1 = mid - rad_t;
-    let t2 = mid + rad_t;
-    let tN = max(max(t1.x, t1.y), t1.z);
-    let tF = min(min(t2.x, t2.y), t2.z);
+    let h = slabTestPadInv(ro_inv, c, inv, abs_inv, b, r);
+    let tN = h.x;
+    let tF = h.y;
     let t0 = max(tN, 0.0);
     let t_end = min(tF, best_t);
     if (t0 > t_end || t_end <= 0.0) {
@@ -152,24 +146,29 @@ fn intersectRoundedBox(ro: vec3f, c: vec3f, rd: vec3f, inv: vec3f, abs_inv: vec3
     return -1.0;
 }
 
-fn roundedBoxNormal(p_loc: vec3f, b: vec3f) -> vec3f {
-    let q = abs(p_loc) - b;
-    let m = max(q, vec3f(0.0));
-    let l2 = dot(m, m);
-    if (l2 > 1e-12) {
-        return sign(p_loc) * (m * inverseSqrt(l2));
-    }
-    if (q.x >= q.y && q.x >= q.z) { return vec3f(select(-1.0, 1.0, p_loc.x >= 0.0), 0.0, 0.0); }
-    if (q.y >= q.z) { return vec3f(0.0, select(-1.0, 1.0, p_loc.y >= 0.0), 0.0); }
-    return vec3f(0.0, 0.0, select(-1.0, 1.0, p_loc.z >= 0.0));
-}
-
 fn slabTestPadInv(ro_inv: vec3f, c: vec3f, inv: vec3f, abs_inv: vec3f, B: vec3f, pad: f32) -> vec2f {
     let mid = c * inv - ro_inv;
     let rad_t = abs_inv * (B + vec3f(pad));
     let t1 = mid - rad_t;
     let t2 = mid + rad_t;
     return vec2f(max(max(t1.x, t1.y), t1.z), min(min(t2.x, t2.y), t2.z));
+}
+
+fn slabHitYZ(ro_inv: vec2f, c: vec2f, inv: vec2f, abs_inv: vec2f, B: vec2f, best_t: f32) -> bool {
+    let mid = c * inv - ro_inv;
+    let rad_t = abs_inv * B;
+    let t1 = mid - rad_t;
+    let t2 = mid + rad_t;
+    return max(t1.x, t1.y) <= min(min(t2.x, t2.y), best_t) && min(t2.x, t2.y) > 0.0;
+}
+
+fn shadowSlabHit(ro_inv: vec3f, c: vec3f, inv: vec3f, abs_inv: vec3f, B: vec3f, proj: f32, inv_k: f32) -> vec2f {
+    let pad = clamp(proj, 1.2, 340.0) * inv_k + 0.2;
+    return slabTestPadInv(ro_inv, c, inv, abs_inv, B, pad);
+}
+
+fn inShadowRange(h: vec2f) -> bool {
+    return h.x < h.y && h.y > 1.2 && h.x < 340.0;
 }
 
 fn calcSoftShadow(
@@ -191,10 +190,8 @@ fn calcSoftShadow(
     let q_abs_inv = abs(q_inv);
     let qo_inv = qo * q_inv;
     let qo_dot_qrd = dot(qo, q_rd);
-    let c_obb = vec3f(0.0, 11.1, 0.0);
-    let pad_obb = clamp(11.1 * q_rd.y - qo_dot_qrd + 172.0, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-    let h_obb = slabTestPadInv(qo_inv, c_obb, q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), pad_obb);
-    let obb_hit = h_obb.x < h_obb.y && h_obb.y > 1.2 && h_obb.x < 340.0;
+    let h_obb = shadowSlabHit(qo_inv, vec3f(0.0, 11.1, 0.0), q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), 11.1 * q_rd.y - qo_dot_qrd + 172.0, 1.0 / 7.0);
+    let obb_hit = inShadowRange(h_obb);
 
     var mask = 0u;
     var t_lo = 340.0;
@@ -209,28 +206,23 @@ fn calcSoftShadow(
         let w_abs_inv = abs(w_inv);
         let ro_inv = ro * w_inv;
         let ro_dot_rd = dot(ro, rd);
-        let pad_wf = clamp(dot(wf_c, rd) - ro_dot_rd + wf_r, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-        let h_wf = slabTestPadInv(ro_inv, wf_c, w_inv, w_abs_inv, wf_b, pad_wf);
-        if (h_wf.x < h_wf.y && h_wf.y > 1.2 && h_wf.x < 340.0) {
-            let pad0 = clamp(dot(c_wf0, rd) - ro_dot_rd + wf_r, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
-            let h0 = slabTestPadInv(ro_inv, c_wf0, w_inv, w_abs_inv, vec3f(FLUME_HW + 2.9, hy0 + 0.5, 13.5), pad0);
-            if (h0.x < h0.y && h0.y > 1.2 && h0.x < 340.0) {
+        let h_wf = shadowSlabHit(ro_inv, wf_c, w_inv, w_abs_inv, wf_b, dot(wf_c, rd) - ro_dot_rd + wf_r, 1.0 / 7.0);
+        if (inShadowRange(h_wf)) {
+            let h0 = shadowSlabHit(ro_inv, c_wf0, w_inv, w_abs_inv, vec3f(FLUME_HW + 2.9, hy0 + 0.5, 13.5), dot(c_wf0, rd) - ro_dot_rd + wf_r, 1.0 / 6.0);
+            if (inShadowRange(h0)) {
                 mask |= 0x400u;
             }
-            let pad1 = clamp(dot(c_wf1, rd) - ro_dot_rd + 99.01, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
-            let h1 = slabTestPadInv(ro_inv, c_wf1, w_inv, w_abs_inv, vec3f(FLUME_HW + 2.8, 4.0, 4.9), pad1);
-            if (h1.x < h1.y && h1.y > 1.2 && h1.x < 340.0) {
+            let h1 = shadowSlabHit(ro_inv, c_wf1, w_inv, w_abs_inv, vec3f(FLUME_HW + 2.8, 4.0, 4.9), dot(c_wf1, rd) - ro_dot_rd + 99.01, 1.0 / 6.0);
+            if (inShadowRange(h1)) {
                 mask |= 0x800u;
             }
             let c_wf2_l = vec3f(FLUME_CX - (FLUME_HW + 1.4), lip_y + 3.5, tz - 11.8);
-            let pad2l = clamp(dot(c_wf2_l, rd) - ro_dot_rd + 14.23, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
-            let h2l = slabTestPadInv(ro_inv, c_wf2_l, w_inv, w_abs_inv, vec3f(1.45, 3.75, 13.65), pad2l);
-            var curb_hit = h2l.x < h2l.y && h2l.y > 1.2 && h2l.x < 340.0;
+            let h2l = shadowSlabHit(ro_inv, c_wf2_l, w_inv, w_abs_inv, vec3f(1.45, 3.75, 13.65), dot(c_wf2_l, rd) - ro_dot_rd + 14.23, 1.0 / 6.0);
+            var curb_hit = inShadowRange(h2l);
             if (!curb_hit) {
                 let c_wf2_r = vec3f(FLUME_CX + (FLUME_HW + 1.4), lip_y + 3.5, tz - 11.8);
-                let pad2r = clamp(dot(c_wf2_r, rd) - ro_dot_rd + 14.23, 1.2, 340.0) * (1.0 / 6.0) + 0.2;
-                let h2r = slabTestPadInv(ro_inv, c_wf2_r, w_inv, w_abs_inv, vec3f(1.45, 3.75, 13.65), pad2r);
-                curb_hit = h2r.x < h2r.y && h2r.y > 1.2 && h2r.x < 340.0;
+                let h2r = shadowSlabHit(ro_inv, c_wf2_r, w_inv, w_abs_inv, vec3f(1.45, 3.75, 13.65), dot(c_wf2_r, rd) - ro_dot_rd + 14.23, 1.0 / 6.0);
+                curb_hit = inShadowRange(h2r);
             }
             if (curb_hit) {
                 mask |= 0x1000u;
@@ -251,9 +243,8 @@ fn calcSoftShadow(
 
         // Bit 8: deck (c = (0, -3.2, 0), B = (97.4, 3.6, 138.4), R = 169.3)
         if (!(up_clear && qo.y > 0.40)) {
-            let pad = clamp(-3.2 * q_rd.y - qo_dot_qrd + 169.3, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h = slabTestPadInv(qo_inv, vec3f(0.0, -3.2, 0.0), q_inv, q_abs_inv, vec3f(97.4, 3.6, 138.4), pad);
-            if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
+            let h = shadowSlabHit(qo_inv, vec3f(0.0, -3.2, 0.0), q_inv, q_abs_inv, vec3f(97.4, 3.6, 138.4), -3.2 * q_rd.y - qo_dot_qrd + 169.3, 1.0 / 7.0);
+            if (inShadowRange(h)) {
                 mask |= 0x100u;
                 t_lo = min(t_lo, max(1.2, h.x));
                 t_hi = max(t_hi, min(340.0, h.y));
@@ -262,16 +253,14 @@ fn calcSoftShadow(
         // Bit 9: left & right rails (c = (+/-97.4, 0.45, 0), B = (1.45, 1.40, 138.65), R = 138.7)
         if (!(up_clear && qo.y > 1.85)) {
             let r_base = 0.45 * q_rd.y - qo_dot_qrd + 138.7;
-            let pad0 = clamp(-97.4 * q_rd.x + r_base, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h0 = slabTestPadInv(qo_inv, vec3f(-97.4, 0.45, 0.0), q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad0);
-            var rail_hit = h0.x < h0.y && h0.y > 1.2 && h0.x < 340.0;
+            let h0 = shadowSlabHit(qo_inv, vec3f(-97.4, 0.45, 0.0), q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), -97.4 * q_rd.x + r_base, 1.0 / 7.0);
+            var rail_hit = inShadowRange(h0);
             if (rail_hit) {
                 t_lo = min(t_lo, max(1.2, h0.x));
                 t_hi = max(t_hi, min(340.0, h0.y));
             }
-            let pad1 = clamp(97.4 * q_rd.x + r_base, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-            let h1 = slabTestPadInv(qo_inv, vec3f(97.4, 0.45, 0.0), q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), pad1);
-            if (h1.x < h1.y && h1.y > 1.2 && h1.x < 340.0) {
+            let h1 = shadowSlabHit(qo_inv, vec3f(97.4, 0.45, 0.0), q_inv, q_abs_inv, vec3f(1.45, 1.40, 138.65), 97.4 * q_rd.x + r_base, 1.0 / 7.0);
+            if (inShadowRange(h1)) {
                 rail_hit = true;
                 t_lo = min(t_lo, max(1.2, h1.x));
                 t_hi = max(t_hi, min(340.0, h1.y));
@@ -287,9 +276,8 @@ fn calcSoftShadow(
                 let c_b = vec3f(blk.pos.x - FLUME_CX, hh, blk.blk_qz);
                 let B_b = vec3f(blk.half_x, hh, blk.half_z);
                 let R_b = select(plank_r1[i & 3u], plank_r0[i & 3u], i < 4u);
-                let pad = clamp(dot(c_b, q_rd) - qo_dot_qrd + R_b, 1.2, 340.0) * (1.0 / 7.0) + 0.2;
-                let h = slabTestPadInv(qo_inv, c_b, q_inv, q_abs_inv, B_b, pad);
-                if (h.x < h.y && h.y > 1.2 && h.x < 340.0) {
+                let h = shadowSlabHit(qo_inv, c_b, q_inv, q_abs_inv, B_b, dot(c_b, q_rd) - qo_dot_qrd + R_b, 1.0 / 7.0);
+                if (inShadowRange(h)) {
                     mask |= (1u << i);
                     t_lo = min(t_lo, max(1.2, h.x));
                     t_hi = max(t_hi, min(340.0, h.y));
@@ -493,13 +481,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
     let obb_h = slabTestPadInv(qo_inv, vec3f(0.0, 11.1, 0.0), q_inv, q_abs_inv, vec3f(98.85, 17.9, 138.65), 0.0);
     if (obb_h.x < obb_h.y && obb_h.y > 0.0 && obb_h.x < hit.t) {
         tryBox(&hit, qo, vec3f(0.0, -3.2, 0.0), qd, q_inv, q_abs_inv, qo_inv, vec3f(FLUME_HW + 1.0, 3.2, 138.0), 0.4, MAT_SLATE, 0, true);
-        let r_yz_c = vec2f(0.45, 0.0) * q_inv.yz - qo_inv.yz;
-        let r_yz_r = q_abs_inv.yz * vec2f(1.40, 138.65);
-        let r_yz_t1 = r_yz_c - r_yz_r;
-        let r_yz_t2 = r_yz_c + r_yz_r;
-        let r_yz_n = max(r_yz_t1.x, r_yz_t1.y);
-        let r_yz_f = min(r_yz_t2.x, r_yz_t2.y);
-        if (r_yz_n <= min(r_yz_f, hit.t) && r_yz_f > 0.0) {
+        if (slabHitYZ(qo_inv.yz, vec2f(0.45, 0.0), q_inv.yz, q_abs_inv.yz, vec2f(1.40, 138.65), hit.t)) {
             let rail_b = vec3f(1.2, 1.15, 138.4);
             tryBox(&hit, qo, vec3f(-(FLUME_HW + 1.4), 0.45, 0.0), qd, q_inv, q_abs_inv, qo_inv, rail_b, 0.25, MAT_TRIM, 0, true);
             tryBox(&hit, qo, vec3f(FLUME_HW + 1.4, 0.45, 0.0), qd, q_inv, q_abs_inv, qo_inv, rail_b, 0.25, MAT_TRIM, 0, true);
@@ -528,13 +510,7 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         tryBox(&hit, ro, vec3f(FLUME_CX, cy0, tz - 12.0), rd, w_inv, w_abs_inv, ro_inv, vec3f(FLUME_HW + 2.4, hy0, 13.0), 0.5, MAT_SLATE, 0, false);
         tryBox(&hit, ro, vec3f(FLUME_CX, lip_y + 3.6, tz - 21.0), rd, w_inv, w_abs_inv, ro_inv, vec3f(FLUME_HW + 2.4, 3.6, 4.5), 0.4, MAT_SLATE, 0, false);
         let c2_yz = vec2f(lip_y + 3.5, tz - 11.8);
-        let w2_yz_c = c2_yz * w_inv.yz - ro_inv.yz;
-        let w2_yz_r = w_abs_inv.yz * vec2f(3.75, 13.65);
-        let w2_yz_t1 = w2_yz_c - w2_yz_r;
-        let w2_yz_t2 = w2_yz_c + w2_yz_r;
-        let w2_yz_n = max(w2_yz_t1.x, w2_yz_t1.y);
-        let w2_yz_f = min(w2_yz_t2.x, w2_yz_t2.y);
-        if (w2_yz_n <= min(w2_yz_f, hit.t) && w2_yz_f > 0.0) {
+        if (slabHitYZ(ro_inv.yz, c2_yz, w_inv.yz, w_abs_inv.yz, vec2f(3.75, 13.65), hit.t)) {
             let b2 = vec3f(1.2, 3.5, 13.4);
             tryBox(&hit, ro, vec3f(FLUME_CX - (FLUME_HW + 1.4), c2_yz.x, c2_yz.y), rd, w_inv, w_abs_inv, ro_inv, b2, 0.25, MAT_TRIM, 0, false);
             tryBox(&hit, ro, vec3f(FLUME_CX + (FLUME_HW + 1.4), c2_yz.x, c2_yz.y), rd, w_inv, w_abs_inv, ro_inv, b2, 0.25, MAT_TRIM, 0, false);
@@ -567,10 +543,10 @@ fn fs_opaque(input: SceneVsOut) -> SceneOut {
         var nor: vec3f;
         var q_nor: vec3f;
         if (hit.in_flume) {
-            q_nor = roundedBoxNormal(q_hit - hit.c, hit.b);
+            q_nor = sdBoxNormal(q_hit - hit.c, hit.b);
             nor = flumeToWorldNormal(q_nor);
         } else {
-            nor = roundedBoxNormal(p - hit.c, hit.b);
+            nor = sdBoxNormal(p - hit.c, hit.b);
             q_nor = toFlumeDir(nor);
         }
 

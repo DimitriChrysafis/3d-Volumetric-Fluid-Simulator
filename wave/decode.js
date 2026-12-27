@@ -1,5 +1,4 @@
 let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
-let genP=new Promise(r=>{wakeGen=r;});
 let misses=0;
 const AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
@@ -52,27 +51,29 @@ async function inflate(data,s,i,g) {
   writer.write(data).catch(()=>{});
   writer.close().catch(()=>{});
   const reader=stream.readable.getReader(),stop=()=>{reader.cancel().catch(()=>{});writer.abort().catch(()=>{});};
-  let b=i?scratch[s][i]||(scratch[s][i]=new Uint8Array(65536)):null,parts=i?null:[],at=0;
+  const parts=[];
+  let size=0;
   try {
     for(;;) {
       const {done,value}=await reader.read();
       if(g!==gen) {stop();return;}
       if(done) break;
-      if(i) {
-        if(at+value.length>b.length) {
-          const nb=new Uint8Array(Math.max(b.length*2,(at+value.length+3)&~3));
-          nb.set(b.subarray(0,at)); b=scratch[s][i]=nb;
-        }
-        b.set(value,at);
-      } else parts.push(value);
-      at+=value.length;
+      parts.push(value);
+      size+=value.length;
     }
   } catch(e) {stop();throw e;}
-  if(i) return b.subarray(0,at);
-  if(parts.length===1&&parts[0].byteLength===parts[0].buffer.byteLength) return parts[0].buffer;
-  const out=new Uint8Array(at);
-  for(let i=0,p=0;i<parts.length;i++) {out.set(parts[i],p);p+=parts[i].length;}
-  return out.buffer;
+  if(i===4) return parts;
+  if(parts.length===1) {
+    const part=parts[0];
+    if(i) return part;
+    if(part.byteLength===part.buffer.byteLength) return part.buffer;
+  }
+  let out=scratch[s][i];
+  if(!i) out=new Uint8Array(size);
+  else if(!out||out.length<size) out=scratch[s][i]=new Uint8Array(Math.max(65536,size*2));
+  let at=0;
+  for(const part of parts) {out.set(part,at);at+=part.length;}
+  return i?out.subarray(0,size):out.buffer;
 }
 function initMeta(m) {
   const g=m.group||30,v=new Int32Array(8);
@@ -120,7 +121,8 @@ function ahead(c) {
 }
 function more() {
   if(!prefetch) return;
-  let room=4-[...chunks.values()].filter(e=>e&&!e.done).length;
+  let room=4;
+  for(const e of chunks.values()) if(e&&!e.done) room--;
   for(let i=0;i<AHEAD&&room>0;i++) {
     const k=(focus+i)%meta.chunks.length;
     if(chunks.has(k)) continue;
@@ -189,38 +191,39 @@ function part3(v) {
 }
 async function prepare(k,g,s) {
   const [c,offset,packed]=meta.table[k],need=packed.reduce((a,b)=>a+b,0);
-  const unpack=buf=>{
+  async function unpack(i) {
+    let timer,data;
+    try {
+      const pending=chunk(i);
+      data=chunks.get(i).done?await pending:await new Promise((resolve,reject)=>{
+        wakeGen=resolve;
+        if(i<0) timer=setTimeout(reject,500,Error('first.wave is late'));
+        pending.then(resolve,reject);
+      });
+    } finally {wakeGen=null;clearTimeout(timer);}
+    if(g!==gen||!data) return;
+    ahead(c);
+    if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
     let at=offset;
-    const tasks=packed.map((n,i)=>{const part=new Uint8Array(buf,at,n);at+=n;return inflate(part,s,i,g);});
-    return Promise.all(tasks).catch(async e=>{await Promise.allSettled(tasks);throw e;});
-  };
-  const useFirst=k===0&&meta.first&&!chunks.get(0)?.done&&chunks.get(-1)!==null;
-  let parts;
-  try {
-    let timer;
-    const late=useFirst?new Promise((_,no)=>{timer=setTimeout(no,500,Error('first.wave is late'));}):genP;
-    const data=await Promise.race([chunk(useFirst?-1:c),late,genP]).finally(()=>clearTimeout(timer));
-    if(g!==gen||!data) return;
-    ahead(c);
-    if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
-    parts=await unpack(data);
-  } catch(e) {
-    if(!useFirst||g!==gen) throw e;
-    chunks.get(-1)?.stop.abort();
-    chunks.set(-1,null);
-    const data=await Promise.race([chunk(0),genP]);
-    if(g!==gen||!data) return;
-    ahead(c);
-    if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
-    parts=await unpack(data);
+    const tasks=packed.map((n,i)=>{const part=new Uint8Array(data,at,n);at+=n;return inflate(part,s,i,g);});
+    const parts=await Promise.all(tasks).catch(async e=>{await Promise.allSettled(tasks);throw e;});
+    if(g===gen) return {k,g,parts};
   }
-  if(g!==gen) return;
-  return {k,g,parts};
+  if(k===0&&meta.first&&!chunks.get(0)?.done&&chunks.get(-1)!==null) {
+    try {return await unpack(-1);} catch(e) {
+      if(g!==gen) return;
+      chunks.get(-1)?.stop.abort();
+      chunks.set(-1,null);
+    }
+  }
+  return unpack(c);
 }
 function decodeFrame({k,g,parts}) {
-  const [head,s,gaps,q,lowBuf,values,motion,sign]=parts;
-  const low=lowBuf.length,nb=low/meta.wide/2,coeff=new Uint8Array((nb*(meta.wide+meta.total)+3)&~3);
-  coeff.set(lowBuf);
+  const [head,s,gaps,q,lowParts,values,motion,sign]=parts;
+  const low=lowParts.reduce((sum,b)=>sum+b.length,0),nb=low/meta.wide/2;
+  const coeff=new Uint8Array((nb*(meta.wide+meta.total)+3)&~3);
+  let offset=0;
+  for(const part of lowParts) {coeff.set(part,offset);offset+=part.length;}
   const [,births,total]=new Uint32Array(head,0,3);
   const pad=new Float32Array(head,12,1)[0],pose=new Float32Array(head,16);
   const dims=meta.field.map(v=>v/8),bricks=dims[0]*dims[1]*dims[2];
@@ -234,7 +237,7 @@ function decodeFrame({k,g,parts}) {
   });
   const [X,Y,Z]=dims,stride=X*Y;
   const table=new Int32Array(bricks).fill(-2);
-  const signs=new Int8Array(sign.buffer,0,sign.length),wet=new Uint32Array(nb+1);
+  const signs=new Int8Array(sign.buffer,sign.byteOffset,sign.length),wet=new Uint32Array(nb+1);
   wet[0]=nb;
   const factor=meta.factor,f1=factor-1,wideNb=meta.wide*nb;
   let yMin=Y,yMax=-1;
@@ -264,7 +267,7 @@ function decodeFrame({k,g,parts}) {
   }
   if(j!==values.length) throw Error('Missing wave coefficients');
   if(motion.length<bricks) throw Error('Invalid wave flow');
-  const vel=new Int8Array(motion.buffer,0,motion.length),flow=new Int8Array(bricks*4),words=new Int32Array(flow.buffer);
+  const vel=new Int8Array(motion.buffer,motion.byteOffset,motion.length),flow=new Int8Array(bricks*4),words=new Int32Array(flow.buffer);
   let t=bricks;
   for(let y=0,idx=0;y<Y;y++) for(let z=0;z<Z;z++) {
     let at=X*(y+Y*z),left=0,corner=0;
@@ -285,7 +288,7 @@ function decodeFrame({k,g,parts}) {
     }
   }
   if(t!==vel.length) throw Error('Invalid wave flow');
-  const speed=new Int8Array(q.buffer,births*4,births*3),born=new Float32Array(births*8);
+  const speed=new Int8Array(q.buffer,q.byteOffset+births*4,births*3),born=new Float32Array(births*8);
   const velocity=new Int8Array(3);
   const cell=Math.max(...meta.cells)*meta.dx/1024;
   for(let i=0,code=0;i<births;i++) {
@@ -338,7 +341,7 @@ onmessage=({data})=>{
     if(data.prefetch!==undefined) prefetch=data.prefetch;
     if(data.gen!==gen) {
       gen=data.gen; queue.length=0;
-      const r=wakeGen; genP=new Promise(f=>{wakeGen=f;}); r();
+      wakeGen?.();
       if(data.frames.length) ahead(meta.table[data.frames[0]][0]);
     }
     for(const k of data.frames) queue.push(k);

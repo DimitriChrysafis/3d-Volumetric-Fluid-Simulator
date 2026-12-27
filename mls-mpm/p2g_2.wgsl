@@ -147,20 +147,15 @@ struct Affine {
 fn particleAffine(data: VelCData, frac: P2V3, raw_density: P2T, inv_rest: P2T, four_dt_visc: P2T, four_dt_stiff: P2T) -> Affine {
     let vel = data.v.xyz;
     let c8 = data.v.w;
-    let p0 = data.a.xy;
-    let p1 = data.a.zw;
-    let p2 = data.b.xy;
-    let p3 = data.b.zw;
-
     let density = max(raw_density, P2T(1e-4));
     let volume = P2T(1.0) / density;
     let ratio = min(density * inv_rest, P2T(3.0));
     let r2 = ratio * ratio;
     let pressure_x = max(P2T(0.0), r2 * r2 * ratio - P2T(1.0));
 
-    let c0 = p0.x; let c1 = p0.y; let c2 = p1.x;
-    let c3 = p1.y; let c4 = p2.x; let c5 = p2.y;
-    let c6 = p3.x; let c7 = p3.y;
+    let c0 = data.a.x; let c1 = data.a.y; let c2 = data.a.z;
+    let c3 = data.a.w; let c4 = data.b.x; let c5 = data.b.y;
+    let c6 = data.b.z; let c7 = data.b.w;
 
     let alpha = min(volume * four_dt_visc, P2T(0.45));
     let p_diag = (volume * pressure_x) * four_dt_stiff;
@@ -537,18 +532,13 @@ fn p2g_2_sub0(
             let vy = atomicLoad(&s_vy[si]);
             let vz = atomicLoad(&s_vz[si]);
             if ((vx | vy | vz) != 0) {
-                let gx = ox + i32(tx) - 1;
-                if (interior || (yz_in && gx >= 0 && gx < box_x)) {
-                    let ugx = u32(gx);
-                    let bbase = s_bbase8[(((ugx >> 3u) - bx0) << 2u) | dbyz];
-                    if (bbase >= 0) {
-                        let bslot = u32(bbase) >> 9u;
-                        let loc = ((ugx & 7u) << 6u) | lyz;
-                        if (vx != 0) { atomicAdd(&brick_vel.bricks[bslot].vx[loc], vx); }
-                        if (vy != 0) { atomicAdd(&brick_vel.bricks[bslot].vy[loc], vy); }
-                        if (vz != 0) { atomicAdd(&brick_vel.bricks[bslot].vz[loc], vz); }
-                    }
-                }
+                let ugx = u32(ox + i32(tx) - 1);
+                let bbase = s_bbase8[(((ugx >> 3u) - bx0) << 2u) | dbyz];
+                let bslot = u32(bbase) >> 9u;
+                let loc = ((ugx & 7u) << 6u) | lyz;
+                if (vx != 0) { atomicAdd(&brick_vel.bricks[bslot].vx[loc], vx); }
+                if (vy != 0) { atomicAdd(&brick_vel.bricks[bslot].vy[loc], vy); }
+                if (vz != 0) { atomicAdd(&brick_vel.bricks[bslot].vz[loc], vz); }
             }
         }
     }
@@ -678,11 +668,9 @@ fn p2g_2_sub1(
 
     scatterParticles(lid, start, ab.x, vec3i(ox, oy, oz), inv_rest, four_dt_visc, four_dt_stiff);
 
-    if (n_oob > 0u) {
-        for (var oi = lid; oi < n_oob; oi += P2G2_WG) {
-            let p = loadPerm(start, n_in + oi);
-            p2gGlobal(unpackPos(pos_buf[p]), loadVelC(p), inv_fp, inv_rest, four_dt_visc, four_dt_stiff);
-        }
+    for (var oi = lid; oi < n_oob; oi += P2G2_WG) {
+        let p = loadPerm(start, n_in + oi);
+        p2gGlobal(unpackPos(pos_buf[p]), loadVelC(p), inv_fp, inv_rest, four_dt_visc, four_dt_stiff);
     }
 
     workgroupBarrier();

@@ -59,7 +59,7 @@ def spread(v):
 def inverse(c):
     full = np.zeros((c.shape[1], 512), 'f')
     full[:, order[:len(c)]] = c.T
-    return idctn(full.reshape(-1, 8, 8, 8), axes=(1, 2, 3), norm='ortho').reshape(-1, 512)
+    return idctn(full.reshape(-1, 8, 8, 8), axes=(1, 2, 3), norm='ortho', overwrite_x=True).reshape(-1, 512)
 
 
 def setup(lib):
@@ -130,7 +130,7 @@ def pack(k):
         raw = zlib.decompress(f.read(index[k][1])[8:])
     nb, births, bricks, lattice, bodies = struct.unpack('5I', raw[:20])
     at = 24
-    sign = raw[at:at+bricks]; at += bricks
+    sign = np.frombuffer(raw, 'i1', bricks, at).copy(); at += bricks
     vel = np.frombuffer(raw, '<i2', bricks*3, at).reshape(-1, 3); at += bricks*6
     birth = np.frombuffer(raw, '<f4', births*8, at).reshape(-1, 8); at += births*32
     pose, soft = b'', []
@@ -140,16 +140,17 @@ def pack(k):
         soft.append(np.stack([map_coordinates(e[..., a].astype('f'), nodes, order=1) for a in range(3)]))
     soft = zigzag((np.rint(np.rint(np.array(soft)/40)/2)*2).astype('i4').ravel())
     ids = np.frombuffer(raw, '<u4', nb, at); at += nb*4
-    if not np.array_equal(ids, np.flatnonzero(np.frombuffer(sign, 'i1') == 0)):
+    if not np.array_equal(ids, np.flatnonzero(sign == 0)):
         raise ValueError('Inconsistent brick order')
-    c = np.frombuffer(raw, '<i2', nb*512, at).reshape(512, nb).astype('f')*meta['step']
-    rough = roughness(c)
-    sign = np.frombuffer(sign, 'i1').copy()
+    c = np.frombuffer(raw, '<i2', nb*512, at).reshape(512, nb)
+    rough = roughness(c[:total].astype('f')*meta['step'])
     sign[ids[rough]] = 2
     q = np.empty((total, nb), 'i4')
     for i, mask in enumerate((~rough, rough)):
-        if mask.any():
-            q[:, mask] = quantize(c[:, mask], i)
+        cols = np.flatnonzero(mask)
+        for start in range(0, len(cols), 512):
+            batch = cols[start:start+512]
+            q[:, batch] = quantize(c[:, batch].astype('f')*meta['step'], i)
     runs, high = sparse(q[wide:])
     birth = birth[np.random.default_rng(k).choice(births, min(births, born), replace=False)]
     x = np.clip(birth[:, :3]/span*1024, 0, 1023).astype('u4') & 1022
@@ -175,19 +176,20 @@ def build(lib):
     for old in target.glob('*.wave'):
         old.unlink()
     group = 10
-    table, blob, names, share, many = [], b'', [], np.zeros(8), 0
+    table, blob, names, share, many = [], bytearray(), [], np.zeros(8), 0
     with ProcessPoolExecutor(6, initializer=setup, initargs=(lib,)) as pool:
         for k, (data, nb) in enumerate(pool.map(pack, range(len(index)), chunksize=4)):
             table.append([len(d) for d in data])
             share += table[-1]
             many += nb
-            blob += b''.join(data)
+            for part in data:
+                blob.extend(part)
             if k == 0:
                 (target/'first.wave').write_bytes(blob)
             if k % group == group-1 or k == len(index)-1:
                 (target/f'{len(names):03}.wave').write_bytes(blob)
                 names.append(len(blob))
-                blob = b''
+                blob.clear()
     packed = [[table[0][i]]+[table[k][i]-table[k-1][i] for k in range(1, len(table))] for i in range(8)] if table else []
     meta.update({'step': step, 'tilt': tilt, 'calm': calm, 'factor': factor, 'wide': wide, 'total': total, 'bend': bend, 'brisk': brisk, 'frames': len(index), 'first': 1, 'group': group, 'packed': packed, 'chunks': names})
     (target/'frames.json').write_text(json.dumps(meta, separators=(',', ':')))

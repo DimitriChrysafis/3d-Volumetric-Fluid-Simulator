@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261226d';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261226d';
-import { FluidRenderer } from './render/fluidRender.js?v=20261226d';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261226d';
+import { Camera } from './camera.js?v=20261227b';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261227b';
+import { FluidRenderer } from './render/fluidRender.js?v=20261227b';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261227b';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -9,7 +9,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
   RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261226d';
+} from './scenes.js?v=20261227b';
 
 const AUTO_LEVELS = [
   { scale: 1.0, fastSmooth: false },
@@ -70,7 +70,7 @@ function computeCanvasBackingSize(canvas, limits, scaleMode, autoScale = 1.0) {
   return { width, height };
 }
 
-async function init(adapter) {
+async function init(adapter, onOom) {
   const canvas = document.getElementById('fluidCanvas');
   const urlParams = new URLSearchParams(window.location.search);
   const allowSubgroups = urlParams.get('subgroups') !== '0';
@@ -112,7 +112,7 @@ async function init(adapter) {
     window.__wgpuErrors = window.__wgpuErrors || [];
     if (window.__wgpuErrors.length < 6) window.__wgpuErrors.push(msg);
     if (typeof GPUOutOfMemoryError !== 'undefined' && ev.error instanceof GPUOutOfMemoryError) {
-      device.__oom = true;
+      onOom();
     }
   });
 
@@ -223,7 +223,9 @@ function fail(error) {
 
 export async function main(adapter) {
   try {
-    const { canvas, device, presentationFormat, context, gpuCaps, limits, urlParams, profileEnabled, initialRenderScale } = await init(adapter);
+    let oom = false;
+    let onOom = () => { oom = true; };
+    const { canvas, device, presentationFormat, context, gpuCaps, limits, urlParams, profileEnabled, initialRenderScale } = await init(adapter, () => onOom());
     const fpsBadgeEl = document.getElementById('fps-badge');
     const profileHudEl = document.getElementById('profile-hud');
     let fpsFrames = 0;
@@ -334,10 +336,10 @@ export async function main(adapter) {
     const camera = new Camera(canvas);
 
     let started = false, rafId = 0, fluidWarmTimer = 0, lost = false, captureMode = false, pendingResize = false, wakeSkip = true;
-    const needsLoop = () => !settings.isPaused || pendingResize || pausedRenderDirty
-      || blocksDirty || renderUniformsDirty || sceneVisualDirty || isCameraMoving(camera)
-      || !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid)
+    const renderStale = () => !renderer.sceneCacheValid || (simulator.numParticles > 0 && !renderer.cullValid)
       || canvas.width !== renderer.texW || canvas.height !== renderer.texH;
+    const needsLoop = () => !settings.isPaused || pendingResize || pausedRenderDirty
+      || blocksDirty || renderUniformsDirty || sceneVisualDirty || isCameraMoving(camera) || renderStale();
     const scheduleFrame = () => { if (started && !rafId && !lost && !captureMode && !document.hidden) rafId = requestAnimationFrame(frame); };
     const stopFrame = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; wakeSkip = true; } };
 
@@ -504,12 +506,10 @@ export async function main(adapter) {
       const lipY = waterfallLipY(flumeTrig);
       for (let i = 0; i < count; i++) {
         duckSpawnCounter++;
-        const duck = createRandomTopDuck(duckSpawnCounter, slopeDeg);
         const band = (i + Math.random() * 0.75) / count;
         const x = 26.0 + band * 176.0;
         const z = flumeTrig.topZ - 12.0 + Math.random() * 8.0;
-        duck.pos = [x, lipY + 7.5 + (i % 3) * 1.4, z];
-        flock[i] = duck;
+        flock[i] = createRandomTopDuck(duckSpawnCounter, [x, lipY + 7.5 + (i % 3) * 1.4, z]);
       }
       simulator.spawnDuckFlock(flock);
       pausedRenderDirty = true;
@@ -765,18 +765,12 @@ export async function main(adapter) {
         const b = blocks[pick.idx];
         dragPlaneOffset = b.height * 0.5;
         const hit = intersectDeckPlaneInto(_rayRo, _rayRd, dragPlaneOffset);
-        if (hit) {
-          dragOffsetX = b.x - hit.x;
-          dragOffsetS = b.s - hit.s;
-        } else {
-          dragOffsetX = 0;
-          dragOffsetS = 0;
-        }
+        dragOffsetX = hit ? b.x - hit.x : 0;
+        dragOffsetS = hit ? b.s - hit.s : 0;
         canvas.classList.add('dragging-ob');
         canvas.classList.remove('hover-ob');
         blocksDirty = true;
         sceneVisualDirty = true;
-        syncBlocksToGpu();
         return true;
       }
       canvas.classList.add('dragging-cam');
@@ -812,7 +806,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new (await import('./profiler.js?v=20261226d')).GpuProfiler(device, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261227b')).GpuProfiler(device, passTimingEnabled)
       : null;
 
     const profileState = {
@@ -940,7 +934,6 @@ export async function main(adapter) {
       renderer.setRenderMode(enabled ? 'fluid' : 'particles');
       renderUniformsViews.fluid_style[0] = enabled ? 1 : 0;
       renderUniformsDirty = true;
-      pausedRenderDirty = true;
       renderer.invalidateCull();
       if (!enabled && settings.renderScale === 'Auto' && autoGov.level > 0) {
         autoGov.setLevel(0);
@@ -985,11 +978,7 @@ export async function main(adapter) {
       renderScaleCtrl?.updateDisplay();
       profileState.renderScale = next;
       autoGov.setLevel(0);
-      profileState.autoLevel = 0;
-      profileState.autoScale = AUTO_LEVELS[0].scale;
-      if (!userTouchedFastSmooth) applyFastSmooth(false);
-      pendingResize = true;
-      scheduleFrame();
+      applyAutoLevel(0);
     }
 
     function setFastSmooth(on) {
@@ -1300,11 +1289,8 @@ export async function main(adapter) {
       stopFrame();
       fail(new Error(message));
     };
-    const onOom = () => halt('Not enough graphics memory for this scene.');
-    device.addEventListener('uncapturederror', (ev) => {
-      if (typeof GPUOutOfMemoryError !== 'undefined' && ev.error instanceof GPUOutOfMemoryError) onOom();
-    });
-    if (device.__oom) { onOom(); return; }
+    onOom = () => halt('Not enough graphics memory for this scene.');
+    if (oom) { onOom(); return; }
     device.lost.then((info) => halt(`The GPU stopped (${info.message || info.reason}). Reload the page.`));
     function frame() {
       rafId = 0;
@@ -1352,15 +1338,7 @@ export async function main(adapter) {
       const hadUniformsDirty = renderUniformsDirty;
       const sceneDirty = uploadRenderUniforms(settings.fluidMode && !settings.isPaused);
 
-      const needsFrame = !settings.isPaused
-        || pausedRenderDirty
-        || hadBlocksDirty
-        || hadUniformsDirty
-        || sceneDirty
-        || !renderer.sceneCacheValid
-        || (simulator.numParticles > 0 && !renderer.cullValid)
-        || canvas.width !== renderer.texW
-        || canvas.height !== renderer.texH;
+      const needsFrame = !settings.isPaused || pausedRenderDirty || hadBlocksDirty || hadUniformsDirty || sceneDirty || renderStale();
       pausedRenderDirty = false;
       if (!needsFrame) {
         if (needsLoop()) scheduleFrame();

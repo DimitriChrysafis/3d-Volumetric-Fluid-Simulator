@@ -1,4 +1,4 @@
-// Portable B6 spatial sort for split particles (8B packed pos + 16B unified vel+C).
+// B6 spatial sort for split particles (8B packed pos + 16B unified vel+C).
 
 struct SortParams {
     particle_count: u32,
@@ -104,6 +104,14 @@ fn writeCannonParticleFused(idx: u32, r: vec3f) -> vec3f {
     return qpos;
 }
 
+fn emitNewParticle(pid: u32) -> vec3f {
+    let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
+    if (emit_params.emit_mode == 1u) {
+        return writeCannonParticleFused(pid, rand3(seed));
+    }
+    return writeRiverParticleFused(pid, rand3(seed));
+}
+
 fn binCoordOf(pos: vec3f) -> vec3<u32> {
     let ix = u32(clamp(pos.x, 0.0, f32(max_x)));
     let iy = u32(clamp(pos.y, 0.0, f32(max_y)));
@@ -131,10 +139,113 @@ fn packBinOrigin(b: u32) -> u32 {
     return ((bx * 6u) << 20u) | ((by * 6u) << 10u) | (bz * 6u);
 }
 
+fn wantRecycle(pid: u32, pos: vec3f, stride: u32) -> bool {
+    let dy = pos.y - FLUME_MID_Y;
+    let dz = pos.z - FLUME_MID_Z;
+    let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
+    let qz = -dy * emit_params.flume_sin + dz * emit_params.flume_cos;
+    let stray = pos.y < 4.0;
+    if (!(qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0))) {
+        return false;
+    }
+    if (stride <= 1u && !stray) {
+        let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
+        return (posHash(seed ^ 0x9e3779b9u) & 7u) == 0u;
+    }
+    return true;
+}
+
+fn chunks(cnt: u32) -> u32 {
+    if (cnt < heavy_bin_threshold) { return 0u; }
+    return (cnt + max_chunk_particles - 1u) / max_chunk_particles;
+}
+
+struct HL4 {
+    ch: vec4<u32>,
+    light: vec4<u32>,
+    sums: u32,
+}
+
+fn loadCounts4(base_idx: u32, nb: u32) -> vec4<u32> {
+    var c = vec4<u32>(0u);
+    if (base_idx + 0u < nb) { c.x = atomicLoad(&counts[base_idx + 0u]); }
+    if (base_idx + 1u < nb) { c.y = atomicLoad(&counts[base_idx + 1u]); }
+    if (base_idx + 2u < nb) { c.z = atomicLoad(&counts[base_idx + 2u]); }
+    if (base_idx + 3u < nb) { c.w = atomicLoad(&counts[base_idx + 3u]); }
+    return c;
+}
+
+fn computeHL4(c: vec4<u32>) -> HL4 {
+    let ch = vec4<u32>(chunks(c.x), chunks(c.y), chunks(c.z), chunks(c.w));
+    let light = vec4<u32>(c > vec4<u32>(0u)) - vec4<u32>(ch > vec4<u32>(0u));
+    let sums = ((ch.x + ch.y + ch.z + ch.w) << 16u) | (light.x + light.y + light.z + light.w);
+    return HL4(ch, light, sums);
+}
+
+fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32, origin: u32) {
+    if (ch == 1u) {
+        active_bins[slot] = vec4<u32>(b, start, start + cnt, origin);
+        return;
+    }
+    let width = cnt / ch;
+    let rem = cnt % ch;
+    var cs = start;
+    for (var k = 1u; k <= ch; k++) {
+        let ce = cs + width + select(0u, 1u, k <= rem);
+        active_bins[slot + k - 1u] = vec4<u32>(b, cs, ce, origin);
+        cs = ce;
+    }
+}
+
+fn writeB6Indirect(tot_y: u32, tot_z: u32) {
+    let n = tot_y + tot_z;
+    let n4 = (n + 3u) >> 2u;
+    atomicStore(&b6_indirect[0], min(n, 32768u));
+    atomicStore(&b6_indirect[1], (n + 32767u) / 32768u);
+    atomicStore(&b6_indirect[2], 1u);
+    atomicStore(&b6_indirect[3], n);
+    atomicStore(&b6_indirect[4], min(n4, 32768u));
+    atomicStore(&b6_indirect[5], (n4 + 32767u) >> 15u);
+    atomicStore(&b6_indirect[6], 1u);
+    atomicStore(&b6_indirect[7], 0u);
+}
+
+fn emitFinalizedBins(
+    base_idx: u32, p0: u32, c: vec4<u32>, s01: u32, s012: u32,
+    hl4: HL4, sub_orig: u32, lid: u32, hs_in: u32, ls_in: u32,
+) {
+    let starts = vec4<u32>(p0, p0 + c.x, p0 + s01, p0 + s012);
+    if (c.x > 0u) { atomicStore(&counts[base_idx + 0u], starts.x); }
+    if (c.y > 0u) { atomicStore(&counts[base_idx + 1u], starts.y); }
+    if (c.z > 0u) { atomicStore(&counts[base_idx + 2u], starts.z); }
+    if (c.w > 0u) { atomicStore(&counts[base_idx + 3u], starts.w); }
+
+    let orig0 = sub_orig
+              + (((((lid & 1u) | ((lid >> 2u) & 2u)) * 6u) << 20u)
+              |  ((((lid >> 1u) & 2u) * 6u) << 10u)
+              |  ((lid & 2u) * 6u));
+    if ((hl4.sums >> 16u) > 0u) {
+        var hs = hs_in;
+        if (hl4.ch.x > 0u) { emitChunks(base_idx + 0u, starts.x, c.x, hl4.ch.x, hs, orig0); hs += hl4.ch.x; }
+        if (hl4.ch.y > 0u) { emitChunks(base_idx + 1u, starts.y, c.y, hl4.ch.y, hs, orig0 + 6u); hs += hl4.ch.y; }
+        if (hl4.ch.z > 0u) { emitChunks(base_idx + 2u, starts.z, c.z, hl4.ch.z, hs, orig0 + (6u << 10u)); hs += hl4.ch.z; }
+        if (hl4.ch.w > 0u) { emitChunks(base_idx + 3u, starts.w, c.w, hl4.ch.w, hs, orig0 + ((6u << 10u) | 6u)); }
+    }
+    if ((hl4.sums & 0xFFFFu) > 0u) {
+        var ls = ls_in;
+        if (hl4.light.x != 0u) { active_bins[ls] = vec4<u32>(base_idx + 0u, starts.x, starts.x + c.x, orig0); ls++; }
+        if (hl4.light.y != 0u) { active_bins[ls] = vec4<u32>(base_idx + 1u, starts.y, starts.y + c.y, orig0 + 6u); ls++; }
+        if (hl4.light.z != 0u) { active_bins[ls] = vec4<u32>(base_idx + 2u, starts.z, starts.z + c.z, orig0 + (6u << 10u)); ls++; }
+        if (hl4.light.w != 0u) { active_bins[ls] = vec4<u32>(base_idx + 3u, starts.w, starts.w + c.w, orig0 + ((6u << 10u) | 6u)); }
+    }
+}
+
 var<workgroup> wg_anchor: array<vec3<u32>, 4>;
 var<workgroup> wg_cnt: array<atomic<u32>, 108>;
 var<workgroup> wg_off: array<u32, 108>;
+var<workgroup> wg_sb_orig: array<u32, 16>;
 
+/*SORT_PORTABLE*/
 fn flushWarpHist(lid: u32, in_range: bool, bc: vec3<u32>) {
     let warp = lid >> 5u;
     if ((lid & 31u) == 16u) {
@@ -188,33 +299,15 @@ fn emit_histogram(
     if (in_range) {
         var pos: vec3f;
         if (pid >= emit_params.old_count) {
-            let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-            if (emit_params.emit_mode == 1u) {
-                pos = writeCannonParticleFused(pid, rand3(seed));
-            } else {
-                pos = writeRiverParticleFused(pid, rand3(seed));
-            }
+            pos = emitNewParticle(pid);
         } else {
             pos = unpackPos(pos_out[pid]);
-            if (emit_params.max_recycle > 0u && block_eligible) {
-                let dy = pos.y - FLUME_MID_Y;
-                let dz = pos.z - FLUME_MID_Z;
-                let qy = dy * emit_params.flume_cos + dz * emit_params.flume_sin;
-                let qz = -dy * emit_params.flume_sin + dz * emit_params.flume_cos;
-                let stray = pos.y < 4.0;
-                if (qz > 132.0 || stray || pos.x < 16.0 || pos.x > 212.0 || (qy < -1.5 && qz > -136.0)) {
-                    var eligible = true;
-                    if (stride <= 1u) {
-                        let seed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 26699u;
-                        let gate = select(posHash(seed ^ 0x9e3779b9u) & 7u, 0u, stray);
-                        eligible = gate == 0u;
-                    }
-                    if (eligible && atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
-                        let slot = atomicAdd(&recycle_counter[0], 1u);
-                        if (slot < emit_params.max_recycle) {
-                            let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
-                            pos = writeRiverParticleFused(pid, rand3(rseed));
-                        }
+            if (emit_params.max_recycle > 0u && block_eligible && wantRecycle(pid, pos, stride)) {
+                if (atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
+                    let slot = atomicAdd(&recycle_counter[0], 1u);
+                    if (slot < emit_params.max_recycle) {
+                        let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
+                        pos = writeRiverParticleFused(pid, rand3(rseed));
                     }
                 }
             }
@@ -245,32 +338,17 @@ var<workgroup> smem_hl: array<u32, 272>;
 var<workgroup> blk_sum: array<u32, 16>;
 var<workgroup> blk_hl: array<u32, 16>;
 
-fn chunks(cnt: u32) -> u32 {
-    if (cnt < heavy_bin_threshold) { return 0u; }
-    return (cnt + max_chunk_particles - 1u) / max_chunk_particles;
-}
-
 @compute @workgroup_size(256)
 fn scan_blocks(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
     let lid = lid_v.x;
-    let base_idx = wg.x * 1024u + lid * 4u;
-    let nb = params.num_bins;
-    var c0 = 0u; var c1 = 0u; var c2 = 0u; var c3 = 0u;
-    if (base_idx + 0u < nb) { c0 = atomicLoad(&counts[base_idx + 0u]); }
-    if (base_idx + 1u < nb) { c1 = atomicLoad(&counts[base_idx + 1u]); }
-    if (base_idx + 2u < nb) { c2 = atomicLoad(&counts[base_idx + 2u]); }
-    if (base_idx + 3u < nb) { c3 = atomicLoad(&counts[base_idx + 3u]); }
-
-    let sum4 = c0 + c1 + c2 + c3;
+    let c = loadCounts4(wg.x * 1024u + lid * 4u, params.num_bins);
+    let sum4 = c.x + c.y + c.z + c.w;
     var hl4 = 0u;
     if (sum4 > 0u) {
-        let h4 = chunks(c0) + chunks(c1) + chunks(c2) + chunks(c3);
-        let l4 = u32(c0 > 0u && c0 < heavy_bin_threshold) + u32(c1 > 0u && c1 < heavy_bin_threshold)
-               + u32(c2 > 0u && c2 < heavy_bin_threshold) + u32(c3 > 0u && c3 < heavy_bin_threshold);
-        hl4 = (h4 << 16u) | l4;
+        hl4 = computeHL4(c).sums;
     }
 
     let sidx = lid + (lid >> 4u);
@@ -306,24 +384,8 @@ fn scan_blocks(
     }
 }
 
-fn emitChunks(b: u32, start: u32, cnt: u32, ch: u32, slot: u32, origin: u32) {
-    if (ch == 1u) {
-        active_bins[slot] = vec4<u32>(b, start, start + cnt, origin);
-        return;
-    }
-    let width = cnt / ch;
-    let rem = cnt % ch;
-    var cs = start;
-    for (var k = 1u; k <= ch; k++) {
-        let ce = cs + width + select(0u, 1u, k <= rem);
-        active_bins[slot + k - 1u] = vec4<u32>(b, cs, ce, origin);
-        cs = ce;
-    }
-}
-
 var<workgroup> wg_p: array<vec3<u32>, 16>;
 var<workgroup> wg_t: array<vec2<u32>, 16>;
-var<workgroup> wg_sb_orig: array<u32, 16>;
 var<workgroup> wg_gs_self_w: u32;
 var<workgroup> wg_base_p: u32;
 var<workgroup> wg_base_h: u32;
@@ -363,27 +425,19 @@ fn finalize_bins(
 
     let base_idx = wg.x * 1024u + lid * 4u;
     let sidx = lid + (lid >> 4u);
-    var c0 = 0u; var c1 = 0u; var c2 = 0u; var c3 = 0u;
+    var c = vec4<u32>(0u);
     var s01 = 0u; var s012 = 0u; var sum4 = 0u;
-    var ch = vec4<u32>(0u);
-    var light = vec4<u32>(0u);
-    var hl = 0u;
+    var hl4 = HL4(vec4<u32>(0u), vec4<u32>(0u), 0u);
     if (self_w != 0u) {
-        if (base_idx + 0u < nb) { c0 = atomicLoad(&counts[base_idx + 0u]); }
-        if (base_idx + 1u < nb) { c1 = atomicLoad(&counts[base_idx + 1u]); }
-        if (base_idx + 2u < nb) { c2 = atomicLoad(&counts[base_idx + 2u]); }
-        if (base_idx + 3u < nb) { c3 = atomicLoad(&counts[base_idx + 3u]); }
-        s01 = c0 + c1;
-        s012 = s01 + c2;
-        sum4 = s012 + c3;
+        c = loadCounts4(base_idx, nb);
+        s01 = c.x + c.y;
+        s012 = s01 + c.z;
+        sum4 = s012 + c.w;
         if (sum4 > 0u) {
-            let cnt = vec4<u32>(c0, c1, c2, c3);
-            ch = vec4<u32>(chunks(c0), chunks(c1), chunks(c2), chunks(c3));
-            light = vec4<u32>(cnt > vec4<u32>(0u)) - vec4<u32>(ch > vec4<u32>(0u));
-            hl = ((ch.x + ch.y + ch.z + ch.w) << 16u) | (light.x + light.y + light.z + light.w);
+            hl4 = computeHL4(c);
         }
         smem[sidx] = sum4;
-        smem_hl[sidx] = hl;
+        smem_hl[sidx] = hl4.sums;
     }
     workgroupBarrier();
 
@@ -398,16 +452,7 @@ fn finalize_bins(
         wg_base_h = pref.y;
         wg_base_l = tot.x + pref.z;
         if (wg.x == 0u) {
-            let n = tot.x + tot.y;
-            let n4 = (n + 3u) >> 2u;
-            atomicStore(&b6_indirect[0], min(n, 32768u));
-            atomicStore(&b6_indirect[1], (n + 32767u) / 32768u);
-            atomicStore(&b6_indirect[2], 1u);
-            atomicStore(&b6_indirect[3], n);
-            atomicStore(&b6_indirect[4], min(n4, 32768u));
-            atomicStore(&b6_indirect[5], (n4 + 32767u) >> 15u);
-            atomicStore(&b6_indirect[6], 1u);
-            atomicStore(&b6_indirect[7], 0u);
+            writeB6Indirect(tot.x, tot.y);
         }
     }
     if (self_w == 0u) { return; }
@@ -445,33 +490,332 @@ fn finalize_bins(
 
     if (sum4 == 0u) { return; }
     let row = lid >> 4u;
-    let p0 = blk_sum[row] + smem[sidx];
-    let starts = vec4<u32>(p0, p0 + c0, p0 + s01, p0 + s012);
-    if (c0 > 0u) { atomicStore(&counts[base_idx + 0u], starts.x); }
-    if (c1 > 0u) { atomicStore(&counts[base_idx + 1u], starts.y); }
-    if (c2 > 0u) { atomicStore(&counts[base_idx + 2u], starts.z); }
-    if (c3 > 0u) { atomicStore(&counts[base_idx + 3u], starts.w); }
-
-    let orig0 = wg_sb_orig[row]
-              + (((((lid & 1u) | ((lid >> 2u) & 2u)) * 6u) << 20u)
-              |  ((((lid >> 1u) & 2u) * 6u) << 10u)
-              |  ((lid & 2u) * 6u));
     let slot_hl = blk_hl[row] + smem_hl[sidx];
-    if ((hl >> 16u) > 0u) {
-        var hs = wg_base_h + (slot_hl >> 16u);
-        if (ch.x > 0u) { emitChunks(base_idx + 0u, starts.x, c0, ch.x, hs, orig0); hs += ch.x; }
-        if (ch.y > 0u) { emitChunks(base_idx + 1u, starts.y, c1, ch.y, hs, orig0 + 6u); hs += ch.y; }
-        if (ch.z > 0u) { emitChunks(base_idx + 2u, starts.z, c2, ch.z, hs, orig0 + (6u << 10u)); hs += ch.z; }
-        if (ch.w > 0u) { emitChunks(base_idx + 3u, starts.w, c3, ch.w, hs, orig0 + ((6u << 10u) | 6u)); }
+    emitFinalizedBins(
+        base_idx,
+        blk_sum[row] + smem[sidx],
+        c, s01, s012, hl4,
+        wg_sb_orig[row], lid,
+        wg_base_h + (slot_hl >> 16u),
+        wg_base_l + (slot_hl & 0xFFFFu),
+    );
+}
+/*END_SORT_PORTABLE*/
+
+/*SORT_SG*/
+fn binIdOf(pos: vec3f) -> u32 {
+    return binIdFromCoord(binCoordOf(pos));
+}
+
+fn claimRecycle(want_recycle: bool) -> bool {
+    let rec_flag = select(0u, 1u, want_recycle);
+    let rec_rank = subgroupExclusiveAdd(rec_flag);
+    let rec_cnt = subgroupAdd(rec_flag);
+    var rec_base_raw = 0xFFFFFFFFu;
+    if (subgroupElect() && rec_cnt > 0u) {
+        if (atomicLoad(&recycle_counter[0]) < emit_params.max_recycle) {
+            rec_base_raw = atomicAdd(&recycle_counter[0], rec_cnt);
+        }
     }
-    if ((hl & 0xFFFFu) > 0u) {
-        var ls = wg_base_l + (slot_hl & 0xFFFFu);
-        if (light.x != 0u) { active_bins[ls] = vec4<u32>(base_idx + 0u, starts.x, starts.x + c0, orig0); ls++; }
-        if (light.y != 0u) { active_bins[ls] = vec4<u32>(base_idx + 1u, starts.y, starts.y + c1, orig0 + 6u); ls++; }
-        if (light.z != 0u) { active_bins[ls] = vec4<u32>(base_idx + 2u, starts.z, starts.z + c2, orig0 + (6u << 10u)); ls++; }
-        if (light.w != 0u) { active_bins[ls] = vec4<u32>(base_idx + 3u, starts.w, starts.w + c3, orig0 + ((6u << 10u) | 6u)); }
+    let rec_base = subgroupBroadcastFirst(rec_base_raw);
+    return want_recycle && rec_base < emit_params.max_recycle && (rec_base + rec_rank) < emit_params.max_recycle;
+}
+
+fn subgroupHistPeel(in_range: bool, my_bin: u32) {
+    let is_first = subgroupElect();
+    var rem = in_range;
+    for (var k = 0u; k < 3u; k++) {
+        let b = subgroupMin(select(0xFFFFFFFFu, my_bin, rem));
+        let m = rem && (my_bin == b);
+        let cnt = subgroupAdd(select(0u, 1u, m));
+        if (is_first && b != 0xFFFFFFFFu) {
+            atomicAdd(&counts[b], cnt);
+        }
+        rem = rem && !m;
+    }
+    if (rem) {
+        atomicAdd(&counts[my_bin], 1u);
     }
 }
+
+@compute @workgroup_size(128)
+fn emit_histogram(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let pid = id.x + (wg.y << 22u);
+    let stride = emit_params.slice_stride;
+    let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
+    let block_eligible = stride <= 1u || ((pid >> 7u) & (stride - 1u)) == phase;
+    let in_range = pid < params.particle_count;
+
+    var pos = vec3f(0.0);
+    var want_recycle = false;
+
+    if (in_range) {
+        if (pid >= emit_params.old_count) {
+            pos = emitNewParticle(pid);
+        } else {
+            pos = unpackPos(pos_out[pid]);
+            if (emit_params.max_recycle > 0u && block_eligible) {
+                want_recycle = wantRecycle(pid, pos, stride);
+            }
+        }
+    }
+
+    if (claimRecycle(want_recycle)) {
+        let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
+        pos = writeRiverParticleFused(pid, rand3(rseed));
+    }
+
+    var my_bin = 0xFFFFFFFFu;
+    if (in_range) {
+        my_bin = binIdOf(pos);
+    }
+    subgroupHistPeel(in_range, my_bin);
+}
+
+@compute @workgroup_size(128)
+fn histogram(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let pid = id.x + (wg.y << 22u);
+    let in_range = pid < params.particle_count;
+    var my_bin = 0xFFFFFFFFu;
+    if (in_range) {
+        my_bin = binIdFromCoord(rawBinCoord(pos_in[pid]));
+    }
+    subgroupHistPeel(in_range, my_bin);
+}
+
+var<workgroup> sg_sums: array<u32, 16>;
+var<workgroup> sg_hl: array<u32, 16>;
+var<workgroup> sg_gs: array<vec3<u32>, 16>;
+var<workgroup> wg_gs: vec4<u32>;
+var<workgroup> wg_base: vec3<u32>;
+
+@compute @workgroup_size(256)
+fn scan_blocks(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let lid = sg_id * sg_size + sg_lid;
+    let c = loadCounts4(wg.x * 1024u + lid * 4u, params.num_bins);
+    let sum4 = c.x + c.y + c.z + c.w;
+    var hl4 = 0u;
+    if (sum4 > 0u) {
+        hl4 = computeHL4(c).sums;
+    }
+
+    let sg_total  = subgroupAdd(sum4);
+    let sg_hl_sum = subgroupAdd(hl4);
+
+    if (sg_lid == 0u) {
+        sg_sums[sg_id] = sg_total;
+        sg_hl[sg_id] = sg_hl_sum;
+    }
+    workgroupBarrier();
+
+    let v_sum = select(0u, sg_sums[min(sg_lid, 15u)], sg_lid < num_sg);
+    let v_hl  = select(0u, sg_hl[min(sg_lid, 15u)], sg_lid < num_sg);
+    let wg_total  = subgroupAdd(v_sum);
+    let wg_hl_tot = subgroupAdd(v_hl);
+    if (sg_id == 0u && sg_lid == 0u) {
+        if (wg_total == 0u) {
+            group_sums[wg.x] = vec4<u32>(0u);
+        } else {
+            group_sums[wg.x] = vec4<u32>(wg_total, wg_hl_tot >> 16u, wg_hl_tot & 0xFFFFu, 1u);
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn finalize_bins(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let lid = sg_id * sg_size + sg_lid;
+    let ng = params.num_groups;
+    let nb = params.num_bins;
+    let base_idx = wg.x * 1024u + lid * 4u;
+
+    var c = vec4<u32>(0u);
+    if (group_sums[wg.x].x != 0u) {
+        c = loadCounts4(base_idx, nb);
+    }
+    let s01 = c.x + c.y;
+    let s012 = s01 + c.z;
+    let sum4 = s012 + c.w;
+    var hl4 = HL4(vec4<u32>(0u), vec4<u32>(0u), 0u);
+    if (sum4 > 0u) {
+        hl4 = computeHL4(c);
+    }
+
+    let p_lane = subgroupExclusiveAdd(sum4);
+    let hl_lane = subgroupExclusiveAdd(hl4.sums);
+    if (sg_lid == sg_size - 1u) {
+        sg_sums[sg_id] = p_lane + sum4;
+        sg_hl[sg_id] = hl_lane + hl4.sums;
+    }
+    if (lid < 16u) {
+        let sid = wg.x * 16u + lid;
+        if (sid < ((nb + 63u) >> 6u)) {
+            wg_sb_orig[lid] = packBinOrigin(sid << 6u);
+        }
+    }
+
+    var v = vec4<u32>(0u);
+    if (lid < ng) {
+        v = group_sums[lid];
+    }
+    let px = subgroupExclusiveAdd(v.x);
+    let py = subgroupExclusiveAdd(v.y);
+    let pz = subgroupExclusiveAdd(v.z);
+    if (sg_lid == sg_size - 1u) {
+        sg_gs[sg_id] = vec3<u32>(px + v.x, py + v.y, pz + v.z);
+    }
+    if (lid == wg.x) {
+        wg_gs = v;
+        wg_base = vec3<u32>(px, py, pz);
+    }
+    workgroupBarrier();
+
+    let sv = select(vec3<u32>(0u), sg_gs[min(sg_lid, 15u)], sg_lid < num_sg);
+    let spx = subgroupExclusiveAdd(sv.x);
+    let spy = subgroupExclusiveAdd(sv.y);
+    let spz = subgroupExclusiveAdd(sv.z);
+    let tot_y = subgroupAdd(sv.y);
+    let tot_z = subgroupAdd(sv.z);
+    let wg_sg = wg.x / sg_size;
+    let base_v = wg_base + vec3<u32>(
+        subgroupShuffle(spx, wg_sg),
+        subgroupShuffle(spy, wg_sg),
+        subgroupShuffle(spz, wg_sg),
+    );
+    let p_base = base_v.x;
+    let h_base = base_v.y;
+    let l_base = tot_y + base_v.z;
+
+    let gs = wg_gs;
+    if (wg.x == 0u && lid == 0u) {
+        writeB6Indirect(tot_y, tot_z);
+    }
+
+    let v_sum = select(0u, sg_sums[min(sg_lid, 15u)], sg_lid < num_sg);
+    let v_hl  = select(0u, sg_hl[min(sg_lid, 15u)], sg_lid < num_sg);
+    let my_p_sg  = subgroupShuffle(subgroupExclusiveAdd(v_sum), sg_id);
+    let my_hl_sg = subgroupShuffle(subgroupExclusiveAdd(v_hl), sg_id);
+
+    if (gs.w != 0u && sum4 > 0u) {
+        let slot_hl = my_hl_sg + hl_lane;
+        emitFinalizedBins(
+            base_idx,
+            p_base + my_p_sg + p_lane,
+            c, s01, s012, hl4,
+            wg_sb_orig[lid >> 4u], lid,
+            h_base + (slot_hl >> 16u),
+            l_base + (slot_hl & 0xFFFFu),
+        );
+    }
+}
+
+struct RecycleBinsRead {
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    _pad: u32,
+    bins: array<u32>,
+}
+
+@group(0) @binding(12) var<storage, read> recycle_bins: RecycleBinsRead;
+
+var<workgroup> rf_iters: u32;
+
+@compute @workgroup_size(128)
+fn recycle_fixup(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let idx = wg.x;
+    let lid = lid_v.x;
+    let valid_wg = idx < recycle_bins.wg_x && idx < arrayLength(&recycle_bins.bins);
+    var start = 0u;
+    var end = 0u;
+    if (valid_wg) {
+        let e = recycle_bins.bins[idx];
+        let ab = active_bins[e];
+        start = ab.y;
+        end = ab.z;
+    }
+    if (lid == 0u) {
+        rf_iters = select(0u, (end - start + 127u) >> 7u, valid_wg);
+    }
+    workgroupBarrier();
+    let n_iters = workgroupUniformLoad(&rf_iters);
+    let stride = emit_params.slice_stride;
+    let phase = emit_params.frame_seed & (max(stride, 1u) - 1u);
+    let is_first = subgroupElect();
+
+    for (var it = 0u; it < n_iters; it++) {
+        let pid = start + (it << 7u) + lid;
+        let in_range = pid < end;
+        let block_eligible = stride <= 1u || ((pid >> 7u) & (stride - 1u)) == phase;
+        var old_pos = vec3f(0.0);
+        var want_recycle = false;
+
+        if (in_range && emit_params.max_recycle > 0u && block_eligible) {
+            old_pos = unpackPos(pos_out[pid]);
+            want_recycle = wantRecycle(pid, old_pos, stride);
+        }
+
+        var did_recycle = false;
+        var old_bin = 0xFFFFFFFFu;
+        var new_bin = 0xFFFFFFFFu;
+        if (claimRecycle(want_recycle)) {
+            old_bin = binIdOf(old_pos);
+            let rseed = (pid * 1973u) ^ (emit_params.frame_seed * 9277u) ^ 0x517cc1b7u;
+            let new_pos = writeRiverParticleFused(pid, rand3(rseed));
+            new_bin = binIdOf(new_pos);
+            did_recycle = (old_bin != new_bin);
+        }
+
+        var orem = did_recycle;
+        for (var k = 0u; k < 2u; k++) {
+            let ob = subgroupMin(select(0xFFFFFFFFu, old_bin, orem));
+            let om = orem && (old_bin == ob);
+            let ocnt = subgroupAdd(select(0u, 1u, om));
+            if (is_first && ob != 0xFFFFFFFFu) {
+                atomicSub(&counts[ob], ocnt);
+            }
+            orem = orem && !om;
+        }
+        if (orem) {
+            atomicSub(&counts[old_bin], 1u);
+        }
+
+        var nrem = did_recycle;
+        for (var k = 0u; k < 2u; k++) {
+            let nb = subgroupMin(select(0xFFFFFFFFu, new_bin, nrem));
+            let nm = nrem && (new_bin == nb);
+            let ncnt = subgroupAdd(select(0u, 1u, nm));
+            if (is_first && nb != 0xFFFFFFFFu) {
+                atomicAdd(&counts[nb], ncnt);
+            }
+            nrem = nrem && !nm;
+        }
+        if (nrem) {
+            atomicAdd(&counts[new_bin], 1u);
+        }
+    }
+}
+/*END_SORT_SG*/
 
 @compute @workgroup_size(128)
 fn scatter(

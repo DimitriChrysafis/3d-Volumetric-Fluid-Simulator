@@ -25,7 +25,6 @@ using simd::float3;using simd::float4;using simd::int3;using simd::float3x3;
 using Buffer=id<MTLBuffer>;
 using Clock=chrono::steady_clock;
 
-struct View { float4 eye,right,up,front; unsigned w,h; };
 struct Job { unsigned start,end,block,pad; };
 struct Body { int shape; float size,yaw,start,stiff,weight; float3 at,v,color; unsigned first,end; };
 struct Gate { float from,to,top,start,time,low,high; };
@@ -43,7 +42,7 @@ struct Options {
     string dir="out",shapes,scene="waves";
     float dx=.05f,seconds=56,fps=30,ppc=8,fine=.8f,flip=.98f,cfl=.5f,sound=32,relax=.02f,support=1.9f;
     float young=450000,calm=.8f,shove=250,part=1.5f,own=.004f,bounce=.42f,hold=8,foam=.02f,spray=.12f,shear=.12f;
-    int preview=0,save=1,profile=0,every=14,checkpoint=0,resume=0;
+    int save=1,every=14,checkpoint=0,resume=0;
 };
 
 int main(int argc,char** argv) { @autoreleasepool {
@@ -58,9 +57,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         if(k=="dir") o.dir=v;
         else if(k=="shapes") o.shapes=v;
         else if(k=="scene") o.scene=v;
-        else if(k=="preview") o.preview=stoi(v);
         else if(k=="save") o.save=stoi(v);
-        else if(k=="profile") o.profile=stoi(v);
         else if(k=="every") o.every=stoi(v);
         else if(k=="checkpoint") o.checkpoint=stoi(v);
         else if(k=="resume") o.resume=stoi(v);
@@ -336,8 +333,6 @@ int main(int argc,char** argv) { @autoreleasepool {
     Buffer picked=alloc(16),ids=alloc(bricks*4),sign=alloc(bricks);
     const unsigned maxBricks=(unsigned)min<size_t>(bricks,140000),maxBirths=400000;
     Buffer coeff=alloc((size_t)maxBricks*1024),low=alloc(bricks*16),bornCount=alloc(16),born=alloc(maxBirths*sizeof(Birth));
-    const unsigned pw=1600,ph=900;
-    Buffer image=alloc(pw*ph*4);
 
     printf("water %zu jelly %zu cells %ux%ux%u field %ux%ux%u steps/frame %d dt %.3g cfl %.3f memory %.2f GB\n",count,jellyCount,
         p.cells.x,p.cells.y,p.cells.z,p.field.x,p.field.y,p.field.z,per,p.dt,p.cfl,device.currentAllocatedSize/1e9);
@@ -477,19 +472,10 @@ int main(int argc,char** argv) { @autoreleasepool {
         bind("scatter",{pos[cur],motion[cur],pos[1-cur],motion[1-cur],counts});run(p.water);
         cur=1-cur;
     };
-    map<string,double> times;
-    auto lap=[&](const char* name) {
-        if(!o.profile) return;
-        finish(true);
-        double t=cmd.GPUEndTime-cmd.GPUStartTime;
-        times[name]=times.count(name)?min(times[name],t):t;
-        begin();
-    };
     auto step=[&] {
         const auto T=MTLSizeMake(256,1,1),B=MTLSizeMake(64,1,1);
         bind("clearBlocks",{grid,wide},false);
         [enc dispatchThreadgroups:MTLSizeMake(nWide,1,1) threadsPerThreadgroup:B];
-        lap("clear");
         bind("p2g",{pos[cur],motion[cur],grid,jobs});
         [enc setThreadgroupMemoryLength:7*tile*4 atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(nJobs,1,1) threadsPerThreadgroup:T];
@@ -501,10 +487,8 @@ int main(int argc,char** argv) { @autoreleasepool {
             bind("packJelly",{jelly,ties,packs});run(p.jelly);
             bind("jellyP2G",{jelly,grid,ties,force,mass,packs});run(p.jelly);
         }
-        lap("p2g");
         bind("solve",{grid,wide});
         [enc dispatchThreadgroups:MTLSizeMake(nWide,1,1) threadsPerThreadgroup:B];
-        lap("solve");
         bind("g2p",{pos[cur],motion[cur],grid,jobs,packs});
         [enc setThreadgroupMemoryLength:tile*16 atIndex:0];
         [enc setThreadgroupMemoryLength:tile*8 atIndex:1];
@@ -516,7 +500,6 @@ int main(int argc,char** argv) { @autoreleasepool {
             bind("ballMove",{ball,sums});run(1,1);
             bind("ballPlace",{jelly,ball},false);run(n);
         }
-        lap("g2p");
     };
 
     const string state=o.dir+"/state";
@@ -603,18 +586,6 @@ int main(int argc,char** argv) { @autoreleasepool {
         [enc setBytes:&rate length:16 atIndex:n];
         [enc setBytes:&maxBirths length:4 atIndex:n+1];
         run(p.water);
-        if(o.preview&&frame%o.preview==0) {
-            View v={};
-            float3 c0=simd_make_float3(p.field.x*.52f,p.field.y*.3f,p.field.z*.5f);
-            float3 e=c0+simd_make_float3(-.12f,.34f,-1.05f)*p.field.x*1.12f;
-            float3 f=simd_normalize(c0-e),r=simd_normalize(simd_cross(simd_make_float3(0,1,0),f)),u=simd_cross(f,r);
-            v.eye=simd_make_float4(e,0);v.front=simd_make_float4(f,0);
-            v.right=simd_make_float4(r*.62f,0);v.up=simd_make_float4(u*.62f,0);v.w=pw;v.h=ph;
-            n=bind("preview",{done});
-            [enc setBytes:&v length:sizeof v atIndex:n];
-            [enc setBuffer:image offset:0 atIndex:n+1];
-            run(pw*ph);
-        }
         if(o.save) {
             bind("clearField",{grid},false);run(bricks*flowLanes);
             bind("coarse",{pos[cur],motion[cur],grid});run(p.water);
@@ -628,16 +599,6 @@ int main(int argc,char** argv) { @autoreleasepool {
         finish(true);
         unsigned nb=pick[0];
         if(nb>maxBricks) throw runtime_error("Too many surface bricks "+to_string(nb));
-        if(o.preview&&frame%o.preview==0) {
-            char name[64];
-            snprintf(name,64,"/p%04d.ppm",frame);
-            ofstream out(o.dir+name,ios::binary);
-            out<<"P6 "<<pw<<" "<<ph<<" 255\n";
-            auto px=(uint8_t*)image.contents;
-            vector<uint8_t> rgb(pw*ph*3);
-            for(unsigned i=0;i<pw*ph;i++) memcpy(&rgb[i*3],px+i*4,3);
-            out.write((char*)rgb.data(),rgb.size());
-        }
         return nb;
     };
 
@@ -792,5 +753,4 @@ int main(int argc,char** argv) { @autoreleasepool {
         }
     }
     drain(0);
-    for(auto& [name,t]:times) printf("%s %.3f ms, %.2f G/s\n",name.c_str(),t*1e3,p.water/t/1e9);
 } }

@@ -87,18 +87,12 @@ function duckStyle(idx) {
   return r === 3 ? 2 : (r === 4 ? 3 : (idx % 2));
 }
 
-export function createRandomTopDuck(idx = 1, slopeDeg = DEFAULT_SLOPE_DEG) {
-  const trig = slopeTrig(slopeDeg);
-  const lipY = waterfallLipY(trig);
-  const x = 26.0 + Math.random() * 176.0;
-  const z = trig.topZ - 12.0 + Math.random() * 8.0;
+export function createRandomTopDuck(idx, pos) {
   return {
-    pos: [x, lipY + 6.5 + Math.random() * 2.0, z],
+    pos,
     yaw: (Math.random() - 0.5) * 0.7,
     vel: [(Math.random() - 0.5) * 0.5, -0.15, 1.35 + Math.random() * 0.45],
-    angVel: 0,
     pitch: 0.14,
-    roll: 0,
     scale: 4.6 + (idx % 3) * 0.35,
     style: duckStyle(idx),
   };
@@ -110,11 +104,8 @@ export function createInitialDucks(babyCount = 12, slopeDeg = DEFAULT_SLOPE_DEG)
   // Slot 0: mother duck perched on the upper waterfall overlook
   const ducks = [{
     pos: [FLUME_CENTER_X, lipY + WATERFALL_BACK_WALL_H + 0.8 + 15.0 * 0.56, trig.topZ - 21.0],
-    yaw: 0.0,
     vel: [0, 0, 0],
-    angVel: 0,
     pitch: 0.06,
-    roll: 0,
     scale: 15.0,
     style: 0,
   }];
@@ -130,9 +121,7 @@ export function createInitialDucks(babyCount = 12, slopeDeg = DEFAULT_SLOPE_DEG)
       pos,
       yaw: (Math.random() - 0.5) * 0.5,
       vel: top ? [0, -0.12, 1.35] : [0, -spd * trig.sin, spd * trig.cos],
-      angVel: 0,
       pitch: top ? 0.14 : 0.12,
-      roll: 0,
       scale: 4.6 + (i % 3) * 0.35,
       style: duckStyle(i),
     });

@@ -563,11 +563,9 @@ fn p2g_1_sub1(
         massScatter(l.x * STRIDE_X + l.y * STRIDE_Y + l.z, gm.m);
     }
     let n_oob = count - n_in;
-    if (n_oob > 0u) {
-        for (var oi = lid; oi < n_oob; oi += P2G1_WG) {
-            let cs = loadCD(permLoad(n_in + oi, start));
-            massGlobal(cs.cell, axisWeights(cs.d));
-        }
+    for (var oi = lid; oi < n_oob; oi += P2G1_WG) {
+        let cs = loadCD(permLoad(n_in + oi, start));
+        massGlobal(cs.cell, axisWeights(cs.d));
     }
     workgroupBarrier();
 

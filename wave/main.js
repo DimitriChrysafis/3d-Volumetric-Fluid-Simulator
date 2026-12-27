@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261226d';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261226d';
-import { renderer } from './gpu.js?v=20261226d';
-import { timeline } from './timeline.js?v=20261226d';
+import { Camera } from '../camera.js?v=20261227b';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227b';
+import { renderer } from './gpu.js?v=20261227b';
+import { timeline } from './timeline.js?v=20261227b';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -13,7 +13,7 @@ const scene={
 const boot=window.__waveBoot;
 delete window.__waveBoot;
 let sceneId=boot.activeId;
-const coarse=()=>matchMedia('(pointer:coarse)').matches;
+const pointer=matchMedia('(pointer:coarse)');
 let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
 const worker=boot.worker;
 const profile=query.get('profile')==='1';
@@ -97,7 +97,7 @@ const viewFov=()=>innerWidth>0&&innerHeight>0&&innerWidth<innerHeight?baseFov+.2
 function home() {
   fov=viewFov();
   const a=innerWidth>0&&innerHeight>0?innerWidth/innerHeight:1.6,tall=a<1?Math.min(1,(1-a)/.5):0,k=Math.sqrt(tall);
-  const short=a>=1&&innerHeight<=500&&(innerWidth<=860||coarse())&&query.get('scene')==='dambreak';
+  const short=a>=1&&innerHeight<=500&&(innerWidth<=860||pointer.matches)&&query.get('scene')==='dambreak';
   const far=a<1?((1.75+(scene.tall[0]-1.75)*tall)/Math.max(.5,a))*(Math.tan(baseFov/2)/Math.tan(fov/2)):Math.max(short?1.15:1,1.75/a);
   camera.reset(canvas,scene.far*far*units,[scene.target[0],scene.target[1]+(short?2.2:.4*tall),scene.target[2]+scene.tall[1]*tall].map(v=>v*units),fov,.5+scene.tall[2]*k,-.1-.9*k);
   framed=true; lastAspect=a; idle=0; wake();
@@ -165,13 +165,13 @@ function resize() {
     else {lastAspect=a;if(nextFov!==fov) {fov=nextFov;camera.setProjection(canvas,fov);camera.recalculateView();}}
   }
   const fixed=useQs?Math.max(.25,Math.min(2,qsRaw)):scales[settings.scale];
-  const isPhone=coarse()&&Math.min(innerWidth,innerHeight)<=500,mob=lowLimits||coarse();
+  const isPhone=pointer.matches&&Math.min(innerWidth,innerHeight)<=500,mob=lowLimits||pointer.matches;
   let full=Math.min(devicePixelRatio||1,2);
   if(mob&&full>1) full=Math.max(1,Math.min(full,Math.sqrt(((lowLimits||isPhone)?.85e6:1.6e6)/(innerWidth*innerHeight))));
   const cw=Math.max(1,Math.round(innerWidth*full)),ch=Math.max(1,Math.round(innerHeight*full));
   const changed=canvas.width!==cw||canvas.height!==ch;
   if(changed) {canvas.width=cw;canvas.height=ch;camera.setProjection(canvas,fov);}
-  const budget=(lowLimits||isPhone)?.45e6:coarse()?1e6:3.4e6;
+  const budget=(lowLimits||isPhone)?.45e6:pointer.matches?1e6:3.4e6;
   const cap=fixed?1:Math.min(1,Math.sqrt(budget/(innerWidth*innerHeight*full*full)));
   const d=useQs?fixed:full*(fixed||quality*cap);
   const rw=Math.max(8,Math.round(innerWidth*d/8)*8),rh=Math.max(8,Math.round(innerHeight*d/8)*8);
@@ -184,14 +184,16 @@ const hold=()=>{gate||=performance.now();};
 loader.wait=()=>{
   if(!meta||settings.paused||!gate) return 0;
   const c=Math.floor(frame(t)/meta.group),miss=i=>i<meta.chunks.length?Math.max(0,meta.chunks[i]-loader.have(i)):0,most=gate+12000-performance.now();
+  const speed=loader.speed();
   let left=0,wait=0;
   for(let i=c;i<meta.chunks.length;i++) {
     const n=miss(i);
     if(!n) continue;
     left+=n;
-    const beside=[1,2,3].reduce((sum,j)=>sum+Math.min(n,miss(i+j)),0);
-    const late=1.05*(left+beside)/loader.speed()+800-(i*meta.group/meta.fps-t)/settings.speed*1000;
+    const beside=Math.min(n,miss(i+1))+Math.min(n,miss(i+2))+Math.min(n,miss(i+3));
+    const late=1.05*(left+beside)/speed+800-(i*meta.group/meta.fps-t)/settings.speed*1000;
     wait=Math.max(wait,i<c+3?late:Math.min(late,most));
+    if(i>=c+2&&wait>=most) break;
   }
   return wait;
 };
@@ -227,8 +229,10 @@ function applyAuto(next) {
 }
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
+  let next=warming.k;
   for(let n=0;n<8&&warming.k<warming.to;n++) {
-    for(let i=0;i<16;i++) if(warming.k+i<=warming.to+1) want(warming.k+i,false,!settings.paused&&!scrub);
+    const end=Math.min(warming.k+15,warming.to+1);
+    while(next<=end) want(next++,false);
     const f=cache.get(warming.k);
     if(!f) return false;
     gpu.load(f);
@@ -269,7 +273,7 @@ function stepFrame(now) {
   const dt=manual||(wakeSkip?1/60:Math.min(.1,rawDt/1000));
   wakeSkip=false;
   let step=0;
-  const ahead=lowLimits||coarse()?6:14,keep=ahead+4,lead=Math.min(frame(t)+ahead-1,meta.frames-1);
+  const ahead=lowLimits||pointer.matches?6:14,keep=ahead+4,lead=Math.min(frame(t)+ahead-1,meta.frames-1);
   if(playing&&!manual&&gate&&!loader.wait()&&(gpu.has(lead)||cache.has(lead))) gate=0;
   const firstOnly=playing&&!manual&&!!gate;
   if(playing&&!firstOnly) {
@@ -294,7 +298,7 @@ function stepFrame(now) {
   if(panicNext>=0) applyAuto(panicNext);
   const eye=view(dt);
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
-  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,shutter:step?1/120*settings.speed:0});
+  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved});
   if(autoActive||(!playing&&!waiting.length)) {
     const subAt=inFlight===0?performance.now():0;
     const gRef=gpu;
@@ -336,8 +340,6 @@ function panel() {
 }
 function attachGpu(g) {
   gpu=g;
-  const rawLook=gpu.look;
-  gpu.look=v=>{rawLook(v);idle=0;wake();};
   gpu.dev.lost.then(()=>{if(!failed&&!closing&&gpu===g) onLost();});
   gpu.dev.addEventListener('uncapturederror',e=>{if(!failed&&!closing&&gpu===g&&typeof GPUOutOfMemoryError!=='undefined'&&e.error instanceof GPUOutOfMemoryError) fail('Not enough graphics memory for this scene.',{trySmall:sceneId!=='dambreak10'});});
 }

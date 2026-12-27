@@ -1,5 +1,5 @@
-import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261226d';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261226d';
+import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261227b';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261227b';
 
 const BRICK_MAP_WORDS = 35964;
 const BRICK_MAX_POOL = 24576;
@@ -140,7 +140,6 @@ export class MLSMPMSimulator {
         this.duckStatsReadbackBuffer = this._buffer('duck alive stats readback', 4, COPY_DST | MAP_READ);
     }
 
-    // Sparse 8x8x8 brick pool (10240 / 16384 / 24576 cap).
     // cellVelF16Buffer payload doubles as SortPidScratch.pid (scatter -> p2g_2_sub0); every pool cap covers 4 B per particle
     _createBrickBuffers(poolCap) {
         const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
@@ -152,7 +151,6 @@ export class MLSMPMSimulator {
         this.cellVelF16Buffer = this._buffer(`sparse brick vel f16 buffer (${poolCap} cap)`, BRICK_MAP_WORDS * 4 + cells * 8, usage);
     }
 
-    // Position-only ping-pong + single shared unified 16B vel+C buffer
     _createParticleBuffers() {
         const { STORAGE, VERTEX, INDIRECT, COPY_SRC, COPY_DST } = GPUBufferUsage;
         const n = this.particleCapacity;
@@ -170,11 +168,10 @@ export class MLSMPMSimulator {
     async initialize() {
         const useSortSubgroups = this.gpuCaps.subgroups && this.gpuCaps.subgroupsScan256;
         const load = (name) => loadShader(`mls-mpm/${name}`);
-        const [sceneSdf, posFns, sortB6, sortB6Sg, clearGrid, allocBricks, p2g_1, p2g_2, updateGrid, g2p, ducks] = await Promise.all([
+        const [sceneSdf, posFns, sortB6, clearGrid, allocBricks, p2g_1, p2g_2, updateGrid, g2p, ducks] = await Promise.all([
             load('sceneSdf'),
             load('particlePos'),
-            useSortSubgroups ? null : load('sortB6'),
-            useSortSubgroups ? load('sortB6_subgroups') : null,
+            load('sortB6'),
             load('clearGrid'),
             load('allocBricks'),
             load('p2g_1'),
@@ -229,15 +226,17 @@ export class MLSMPMSimulator {
             max_z: this.boxDepth - 3,
         };
 
-        const compileSort = (code, withFixup) => (label) => {
-            const mod = createModule(label, code + '\n' + posFns);
+        const compileSort = (sg) => (label) => {
+            const src = (sg ? 'enable subgroups;\nrequires subgroup_id;\n' : '')
+                + sortB6.replace(blockRe(sg ? 'SORT_PORTABLE' : 'SORT_SG'), '');
+            const mod = createModule(label, src + '\n' + posFns);
             return Promise.all([
                 createPipeline(`${label} emit_histogram`, mod, 'emit_histogram', sortConstants),
                 createPipeline(`${label} histogram`, mod, 'histogram', sortConstants),
                 createPipeline(`${label} scan_blocks`, mod, 'scan_blocks', scanBlocksConstants),
                 createPipeline(`${label} finalize_bins`, mod, 'finalize_bins', finalizeConstants),
                 createPipeline(`${label} scatter`, mod, 'scatter', sortConstants),
-                withFixup ? createPipeline(`${label} emit_histogram_fixup`, mod, 'recycle_fixup', sortConstants) : null,
+                sg ? createPipeline(`${label} emit_histogram_fixup`, mod, 'recycle_fixup', sortConstants) : null,
             ]);
         };
 
@@ -277,12 +276,7 @@ export class MLSMPMSimulator {
 fn scaleZ(z: P1V3) -> P1V3 { return z; }
 fn f2iS(x: P1T) -> i32 { return bitcast<i32>(fma(f32(x), fixed_point_multiplier, 8388608.0)) - 0x4B000000; }
 fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
-        const p2g1SgScanSub0 = `
-    var c = 0u;
-    if (lid < 216u) {
-        c = u32(atomicLoad(&s_mass[lid]));
-    }
-    let qps = ((c >> 2u) << 20u) | (((c >> 1u) & 1u) << 10u) | (c & 1u);
+        const p2g1SgScanCore = `
     let lane_excl = subgroupExclusiveAdd(qps);
     if (sg_lid == sg_size - 1u) {
         s_sg[sg_id] = lane_excl + qps;
@@ -295,7 +289,13 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
     let my_sg_base = subgroupShuffle(sg_pref, sg_id);
     if (lid == 0u) {
         active_bins[e].x = wg_qps;
+    }`;
+        const p2g1SgScanSub0 = `
+    var c = 0u;
+    if (lid < 216u) {
+        c = u32(atomicLoad(&s_mass[lid]));
     }
+    let qps = ((c >> 2u) << 20u) | (((c >> 1u) & 1u) << 10u) | (c & 1u);${p2g1SgScanCore}
     if (lid < 216u) {
         s_base[lid] = my_sg_base + lane_excl;
         atomicStore(&s_mass[lid], i32((c & 3u) << 16u));
@@ -307,20 +307,7 @@ fn toF32Scaled(k: P1V3) -> vec3f { return vec3f(k) * fixed_point_multiplier; }`;
     let c1 = u32(atomicLoad(&s_mass[k2 + 1u]));
     let qps0 = ((c0 >> 2u) << 20u) | (((c0 >> 1u) & 1u) << 10u) | (c0 & 1u);
     let qps1 = ((c1 >> 2u) << 20u) | (((c1 >> 1u) & 1u) << 10u) | (c1 & 1u);
-    let qps = qps0 + qps1;
-    let lane_excl = subgroupExclusiveAdd(qps);
-    if (sg_lid == sg_size - 1u) {
-        s_sg[sg_id] = lane_excl + qps;
-    }
-    workgroupBarrier();
-
-    let v_sg = select(0u, s_sg[min(sg_lid, 15u)], sg_lid < num_sg);
-    let sg_pref = subgroupExclusiveAdd(v_sg);
-    let wg_qps = subgroupAdd(v_sg);
-    let my_sg_base = subgroupShuffle(sg_pref, sg_id);
-    if (lid == 0u) {
-        active_bins[e].x = wg_qps;
-    }
+    let qps = qps0 + qps1;${p2g1SgScanCore}
     let base0 = my_sg_base + lane_excl;
     s_base[k2] = base0;
     s_base[k2 + 1u] = base0 + qps0;
@@ -471,8 +458,8 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             this.ducksPipeline,
         ] = await Promise.all([
             compileFirst(this.device, [
-                ...(sortB6Sg ? [['sortB6_sg', compileSort(sortB6Sg, true)]] : []),
-                ['sortB6', async (l) => compileSort(sortB6 ?? await load('sortB6'), false)(l)],
+                ...(useSortSubgroups ? [['sortB6_sg', compileSort(true)]] : []),
+                ['sortB6', compileSort(false)],
             ]),
             compileFirst(this.device, [
                 ...(subgroupsScan256 && f16 ? [['p2g_1_sg_f16', compileP2G1(true, true)]] : []),
@@ -504,7 +491,6 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.updateGridSlowPipeline = null;
         this.updateGridSlowBindGroup = null;
         this._ensureUpdateGridSlow = () => {
-            if (this.updateGridSlowPipeline) return;
             this.updateGridSlowPipeline = this.device.createComputePipeline({
                 label: 'update grid slow pipeline',
                 layout: 'auto',
@@ -589,14 +575,12 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             6: this.duckBuffer, 7: this.duckParamsBuffer, 9: this.renderBinBoundsBuffer,
             11: this.b6IndirectBuffer,
         });
-        const makeG2P = (pipeline) => [0, 1].map((idx) => this._bindGroup(pipeline, g2pBindings(idx)));
+        const makeG2P = (pipeline, extra) => [0, 1].map((idx) => this._bindGroup(pipeline, { ...g2pBindings(idx), ...extra }));
         this.g2pSub0BindGroups = makeG2P(this.g2pSub0Pipeline);
         this.g2pSub1BindGroups = makeG2P(this.g2pSub1Pipeline);
         this.g2pSub1MidBindGroups = makeG2P(this.g2pSub1MidPipeline);
         if (this.g2pSub1HistPipeline) {
-            this.g2pSub1HistBindGroups = [0, 1].map((idx) => this._bindGroup(this.g2pSub1HistPipeline, {
-                ...g2pBindings(idx), 8: this.b6CountsBuffer, 10: this.recycleBinsBuffer,
-            }));
+            this.g2pSub1HistBindGroups = makeG2P(this.g2pSub1HistPipeline, { 8: this.b6CountsBuffer, 10: this.recycleBinsBuffer });
         }
 
         if (this.duckSnapshot?.size !== this.duckBuffer.size) {
@@ -828,13 +812,13 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         );
         // Defer steady-state recycling exclusively to doSort frames with bounded per-sort burst cap
         const maxSortBurst = Math.max(Math.round(42000 * activeScale), Math.ceil(baseRecycleRate * effSortInterval * ts));
+        let maxRecycle = 0;
         if (oldCount >= this.recycleThreshold) {
             this.recycleCarry = Math.min(this.recycleCarry + baseRecycleRate * ts, maxSortBurst);
-        }
-        let maxRecycle = 0;
-        if (scheduledSort && oldCount >= this.recycleThreshold) {
-            maxRecycle = Math.min(maxSortBurst, Math.floor(this.recycleCarry));
-            this.recycleCarry -= maxRecycle;
+            if (scheduledSort) {
+                maxRecycle = Math.min(maxSortBurst, Math.floor(this.recycleCarry));
+                this.recycleCarry -= maxRecycle;
+            }
         }
         const isSteadyState = (newCount === oldCount);
         const runEmit = !isSteadyState || maxRecycle > 0;
@@ -933,7 +917,6 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             this.device.queue.writeBuffer(this.sortParamsBuffer, 0, this.sortParamsData);
         }
 
-        // Single Mega Compute Pass: fused emit+sort + Bit-Exact Half-G2P2G 2-substep MPM + ducks + Hi-Z cull
         let computePass = profiler
             ? profiler.beginCompute(commandEncoder, profiler.splitPasses ? (doSort ? 'sort' : 'clearGrid_0') : 'megaCompute')
             : commandEncoder.beginComputePass();

@@ -256,29 +256,3 @@ kernel void births(constant Params& p [[buffer(0)]],device Water* w [[buffer(1)]
     uint k=atomic_fetch_add_explicit(count,1u,memory_order_relaxed);
     if(k<cap) out[k]={float4(x,type),float4(v,strength)};
 }
-struct View { float4 eye,right,up,front; uint w,h; };
-kernel void preview(constant Params& p [[buffer(0)]],device const float* phi [[buffer(1)]],
-                    constant View& v [[buffer(2)]],device uchar4* out [[buffer(3)]],
-                    uint i [[thread_position_in_grid]]){
-    float2 uv=(float2(i%v.w,i/v.w)+.5f-.5f*float2(v.w,v.h))/float(v.h)*float2(1,-1);
-    float3 d=normalize(v.front.xyz+uv.x*v.right.xyz+uv.y*v.up.xyz);
-    float3 lo=float3(p.lo)*p.fine,hi=float3(p.hi)*p.fine;
-    float3 A=(lo-v.eye.xyz)/d,B=(hi-v.eye.xyz)/d;
-    float t0=max(0.f,max(min(A.x,B.x),max(min(A.y,B.y),min(A.z,B.z)))),t1=min(max(A.x,B.x),min(max(A.y,B.y),max(A.z,B.z)));
-    float3 col=.93f;
-    for(float t=t0;t<t1;){
-        float s=sampleField(phi,v.eye.xyz+t*d,p);
-        if(s<.02f){
-            float3 x=v.eye.xyz+t*d,n;
-            for(int a=0;a<3;a++){float3 e=0;e[a]=1;n[a]=sampleField(phi,x+e,p)-sampleField(phi,x-e,p);}
-            n=normalize(n);
-            if(t==t0) n=float3(0,0,1);
-            float3 r=reflect(d,n);
-            float f=.03f+.97f*pow(1.f-saturate(-dot(n,d)),5.f);
-            col=mix(float3(.04,.22,.28)*(.5f+.5f*n.y),mix(float3(.5,.6,.7),float3(1),smoothstep(-.1f,.6f,r.y)),f)+pow(saturate(dot(r,normalize(float3(.4,.7,-.4)))),200.f);
-            break;
-        }
-        t+=max(.15f,s*.9f);
-    }
-    out[i]=uchar4(uchar3(saturate(sqrt(col))*255.f),255);
-}

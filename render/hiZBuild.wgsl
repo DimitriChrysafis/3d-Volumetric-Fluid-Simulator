@@ -188,24 +188,21 @@ fn build_coarse(
     var mega_in = gb;
     var super_in = gb;
     var top_push = gb;
-    var m = gb;
+    var c_base = gb;
+    var g00 = gb;
+    var g10 = gb;
+    var g01 = gb;
+    var g11 = gb;
+    if (has_q_static) {
+        let st0 = static_fmin2[sv0];
+        let st1 = static_fmin2[sv0 + cw];
+        g00 = gb | st0.x;
+        g10 = gb | st0.y;
+        g01 = gb | st1.x;
+        g11 = gb | st1.y;
+    }
 
-    if ((flags & 16u) == 0u) {
-        if (has_q_static) {
-            let st0 = static_fmin2[sv0];
-            let st1 = static_fmin2[sv0 + cw];
-            let g00 = gb | st0.x;
-            let g10 = gb | st0.y;
-            let g01 = gb | st1.x;
-            let g11 = gb | st1.y;
-            if (g00 > gb) { hiz[b2] = g00; }
-            if (g10 > gb) { hiz[b2 + 1u] = g10; }
-            if (g01 > gb) { hiz[b2 + f2w] = g01; }
-            if (g11 > gb) { hiz[b2 + f2w + 1u] = g11; }
-            m = min(min(g00, g10), min(g01, g11));
-            if (m > gb) { hiz[c_off] = m; }
-        }
-    } else {
+    if ((flags & 16u) != 0u) {
         if (ci == 0u) {
             wg_s[si] = max(hiz[hiz_params.off_super + sidx], gb);
         }
@@ -214,39 +211,26 @@ fn build_coarse(
         mega_in = wg_mega;
         super_in = wg_s[si];
         top_push = max(super_in, mega_in);
-        let c_base = max(hiz[c_off], gb);
+        c_base = max(hiz[c_off], gb);
         let c_push = max(c_base, top_push);
-
-        var f00_fl = c_push;
-        var f10_fl = c_push;
-        var f01_fl = c_push;
-        var f11_fl = c_push;
-        if (has_q_static) {
-            let st0 = static_fmin2[sv0];
-            let st1 = static_fmin2[sv0 + cw];
-            f00_fl = max(gb | st0.x, c_push);
-            f10_fl = max(gb | st0.y, c_push);
-            f01_fl = max(gb | st1.x, c_push);
-            f11_fl = max(gb | st1.y, c_push);
-        }
 
         let r0 = (cy << 2u) * pw + (cx << 2u);
         let r1 = r0 + pw;
         let r2 = r1 + pw;
         let r3 = r2 + pw;
-        let g00 = reduce2x2(r0, r1, f00_fl);
-        let g10 = reduce2x2(r0 + 2u, r1 + 2u, f10_fl);
-        let g01 = reduce2x2(r2, r3, f01_fl);
-        let g11 = reduce2x2(r2 + 2u, r3 + 2u, f11_fl);
-
-        if (g00 > gb) { hiz[b2] = g00; }
-        if (g10 > gb) { hiz[b2 + 1u] = g10; }
-        if (g01 > gb) { hiz[b2 + f2w] = g01; }
-        if (g11 > gb) { hiz[b2 + f2w + 1u] = g11; }
-
-        m = min(min(g00, g10), min(g01, g11));
-        if (m > c_base) { hiz[c_off] = m; }
+        g00 = reduce2x2(r0, r1, max(g00, c_push));
+        g10 = reduce2x2(r0 + 2u, r1 + 2u, max(g10, c_push));
+        g01 = reduce2x2(r2, r3, max(g01, c_push));
+        g11 = reduce2x2(r2 + 2u, r3 + 2u, max(g11, c_push));
     }
+
+    if (g00 > gb) { hiz[b2] = g00; }
+    if (g10 > gb) { hiz[b2 + 1u] = g10; }
+    if (g01 > gb) { hiz[b2 + f2w] = g01; }
+    if (g11 > gb) { hiz[b2 + f2w + 1u] = g11; }
+
+    let m = min(min(g00, g10), min(g01, g11));
+    if (m > c_base) { hiz[c_off] = m; }
 
     /*HIZ_REDUCE_BODY*/
     wg_c[lid] = m;
@@ -290,19 +274,17 @@ fn finalize_cand_args() {
         let wg = (n + 127u) >> 7u;
         survive_args[0] = min(wg, 32768u);
         survive_args[1] = (wg + 32767u) >> 15u;
-        survive_args[2] = 1u;
         survive_args[4] = 0u;
         survive_args[5] = 1u;
-        survive_args[6] = 1u;
     } else {
         let sc = bs_surv_out[0].x;
         survive_args[0] = 0u;
         survive_args[1] = 1u;
-        survive_args[2] = 1u;
         survive_args[4] = min(sc, 32768u);
         survive_args[5] = (sc + 32767u) / 32768u;
-        survive_args[6] = 1u;
     }
+    survive_args[2] = 1u;
+    survive_args[6] = 1u;
 }
 
 override depth_bucket_count: u32 = 16u;
@@ -403,19 +385,14 @@ fn hash21_lut(p: vec2f) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-fn mod_pos_i32(x: i32, m: i32) -> i32 {
-    let r = x % m;
-    return select(r, r + m, r < 0);
-}
-
 fn vnoise2_periodic(p: vec2f, px: i32, py: i32) -> f32 {
     let i0 = vec2i(floor(p));
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    let x0 = f32(mod_pos_i32(i0.x, px));
-    let x1 = f32(mod_pos_i32(i0.x + 1, px));
-    let y0 = f32(mod_pos_i32(i0.y, py));
-    let y1 = f32(mod_pos_i32(i0.y + 1, py));
+    let x0 = f32(i0.x % px);
+    let x1 = f32((i0.x + 1) % px);
+    let y0 = f32(i0.y % py);
+    let y1 = f32((i0.y + 1) % py);
     let a = hash21_lut(vec2f(x0, y0));
     let b = hash21_lut(vec2f(x1, y0));
     let c = hash21_lut(vec2f(x0, y1));
