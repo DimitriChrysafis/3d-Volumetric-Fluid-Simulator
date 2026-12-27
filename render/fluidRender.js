@@ -1,4 +1,4 @@
-import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261227b';
+import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261227c';
 
 // brick_mass cells are scaled by fp * particleMass in p2g_1, so rest-density water is REST_DENSITY * fp per cell
 // at every particle count (mirrors mls-mpm.js restDensity)
@@ -79,7 +79,6 @@ export class FluidRenderer {
     async initialize() {
         const { device, gpuCaps, presentationFormat } = this;
         const sg32 = gpuCaps.subgroups && gpuCaps.sgMin === 32 && gpuCaps.sgMax === 32;
-        this.sg32 = sg32;
         this.wantMode = this.renderMode;
         const [shared, submerge, posFns, sceneSdf, scene, duck, sphere, spherePrepare, hiZBuild, binCull] = await Promise.all([
             loadShader('render/common'),
@@ -289,11 +288,13 @@ export class FluidRenderer {
             .replace(blockRe('WG_DECLS'), '')
             .replace(blockRe('PREP_BUILTIN'), sg32 ? '@builtin(subgroup_invocation_id) sg_lid: u32,' : '')
             .replace(blockRe('COMPACT_BODY'), sgCompactBody);
-        const compilePrepare = (code) => (label) => {
-            const mod = createModule(label, code, ...splatFns);
-            return Promise.all([1, 0].map((is_fluid) => compute(
-                `${label} ${is_fluid ? 'fluid' : 'particles'}`, mod, 'prepare', { ...submergeConstants, is_fluid }, preparePipelineLayout,
-            )));
+        let prepSG, prepBase;
+        const compilePrepare = (is_fluid) => {
+            const prepare = (label, mod) => compute(`${label} ${is_fluid ? 'fluid' : 'particles'}`, mod, 'prepare', { ...submergeConstants, is_fluid }, preparePipelineLayout);
+            return compileFirst(device, [
+                ...(gpuCaps.subgroups && !prepBase ? [['spherePrepare_sg', (label) => prepare(label, prepSG ??= createModule(label, sgPrepareCode(), ...splatFns))]] : []),
+                ['spherePrepare', (label) => prepare(label, prepBase ??= createModule(label, spherePrepare, ...splatFns))],
+            ]);
         };
         const [prepHelpers] = spherePrepare.match(blockRe('PREP_HIZ_HELPERS'));
         const compilePrepareFluid = (prepareFluid) => (label) => {
@@ -445,12 +446,13 @@ export class FluidRenderer {
             .replace(blockRe('BC_ELECT'), 'subgroupElect()')
             .replace(blockRe('BC_SLOT_STORE'), '')
             .replace(blockRe('BC_SLOT_SYNC'), 'slot0 = subgroupBroadcastFirst(slot0);');
-        const compileBinCull = (code) => (label) => {
-            const mod = createModule(label, code);
-            return Promise.all((sg32 ? [0, 1] : [0]).map((count_bucket_chunks) => compute(
-                `${label}${count_bucket_chunks ? ' sort' : ''}`, mod, 'bin_cull',
-                { ...bucketConstants, count_bucket_chunks }, binCullPipelineLayout,
-            )));
+        let cullSG, cullBase;
+        const compileBinCull = (count_bucket_chunks) => {
+            const cull = (label, mod) => compute(`${label}${count_bucket_chunks ? ' sort' : ''}`, mod, 'bin_cull', { ...bucketConstants, count_bucket_chunks }, binCullPipelineLayout);
+            return compileFirst(device, [
+                ...(sg32 && !cullBase ? [['binCull_sg', (label) => cull(label, cullSG ??= createModule(label, sgBinCullCode()))]] : []),
+                ['binCull', (label) => cull(label, cullBase ??= createModule(label, binCull))],
+            ]);
         };
         const sgBucketSortCode = () => 'enable subgroups;\n' + hiZBuild
             .replace(blockRe('BS_BUILTIN'), '@builtin(subgroup_invocation_id) sg_lid: u32,')
@@ -493,10 +495,10 @@ export class FluidRenderer {
         const sphereMarkModule = createModule('sphere', sphere, ...splatFns);
 
         [
-            [this.prepareFluidPipeline, this.prepareParticlesPipeline],
+            this.prepareParticlesPipeline,
             this.spherePipeline,
             this.buildCoarsePipeline,
-            [this.binCullPipeline, this.binCullSortPipeline],
+            this.binCullPipeline,
             this.finalizeBucketsPipeline,
             this.markBinsPipeline,
             this.bakeStaticCoverPipeline,
@@ -504,10 +506,7 @@ export class FluidRenderer {
             this.blitPipeline,
             this.duckPipeline,
         ] = await Promise.all([
-            compileFirst(device, [
-                ...(gpuCaps.subgroups ? [['spherePrepare_sg', compilePrepare(sgPrepareCode())]] : []),
-                ['spherePrepare', compilePrepare(spherePrepare)],
-            ]),
+            compilePrepare(0),
             compileFirst(device, [
                 ...(gpuCaps.f16 ? [['sphere_f16', compileSphere(f16SphereCode())]] : []),
                 ['sphere', compileSphere(sphere)],
@@ -516,10 +515,7 @@ export class FluidRenderer {
                 ...(gpuCaps.subgroupsScan256 ? [['hiZBuild_sg', (label) => compute(label, createModule(label, sgHiZCode()), 'build_coarse')]] : []),
                 ['hiZBuild', (label) => compute(label, hiZBuildModule, 'build_coarse')],
             ]),
-            compileFirst(device, [
-                ...(sg32 ? [['binCull_sg', compileBinCull(sgBinCullCode())]] : []),
-                ['binCull', compileBinCull(binCull)],
-            ]),
+            compileBinCull(0),
             compute('finalize depth buckets pipeline', hiZBuildModule, 'finalize_buckets', bucketConstants),
             compute('sphere mark surviving bins pipeline', sphereMarkModule, 'mark_bins', submergeConstants),
             compute('bake static cover pipeline', hiZBuildModule, 'bake_static_cover'),
@@ -546,6 +542,8 @@ export class FluidRenderer {
                 ['ssfrSmooth', compileSmooth(ssfrSmooth)],
             ]);
             const prepTask = () => Promise.all([
+                compilePrepare(1),
+                sg32 ? compileBinCull(1) : null,
                 compileFirst(device, [
                     ...(sg32 ? [['spherePrepareFluid', compilePrepareFluid(prepareFluid)]] : []),
                     ['one-pass fluid prepare', async () => []],
@@ -581,7 +579,8 @@ export class FluidRenderer {
             if (this.disposed) return;
             [this.smoothClassifyPipeline, this.smoothH2Pipeline, this.smoothV2Pipeline, this.smoothFinalizePipeline, this.smoothHV1Pipeline] = smoothP;
             let bake;
-            [[this.prepareCoarseFluidPipeline, this.prepareFineFluidPipeline], this.bucketSortPipeline,
+            [this.prepareFluidPipeline, this.binCullSortPipeline,
+                [this.prepareCoarseFluidPipeline, this.prepareFineFluidPipeline], this.bucketSortPipeline,
                 this.probeCamWaterPipeline, this.finalizeCandPipeline, bake, this.duckRestorePipeline] = prepP;
             [this.fluidDepthPipeline, this.fluidCompositePipeline, this.compositeAboveTilePipeline, this.bgCopyPipeline] = ssfrP;
             // Bake 512x512 tileable foam noise LUT into staging texture, copy to pure TEXTURE_BINDING for lossless compression
@@ -671,7 +670,7 @@ export class FluidRenderer {
     _createChunkBuffers() {
         const chunkBytes = 8 * (1 + Math.floor(this.particleCapacity / 256) + this.maxActiveBins);
         this.survivingBuffer = this._buffer('surviving bin sub-chunks buffer', chunkBytes, GPUBufferUsage.STORAGE);
-        this.survSortedBuffer = this.sg32 ? this._buffer('depth-bucketed surviving sub-chunks buffer', chunkBytes, GPUBufferUsage.STORAGE) : null;
+        this.survSortedBuffer = null;
         const visBytes = 4 * Math.ceil(this.particleCapacity / 32);
         this.visBitsBufs = [0, 1, 2].map((i) => this._buffer(`visibility bitset ${i}`, visBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST));
         this.visIdx = 0;
@@ -688,13 +687,12 @@ export class FluidRenderer {
             20: this.bucketCountsBuffer, 22: this.bucketArgsBuffer, 23: this.cullParamsBuffer,
         };
         this.finalizeBucketsBindGroup = this._bindGroup(this.finalizeBucketsPipeline, bucketEntries);
-        if (this.prepareCoarseFluidPipeline && this.survSortedBuffer) {
+        if (this.prepareCoarseFluidPipeline && this.binCullSortPipeline && this.bucketSortPipeline) {
+            this.survSortedBuffer ??= this._buffer('depth-bucketed surviving sub-chunks buffer', this.survivingBuffer.size, GPUBufferUsage.STORAGE);
             this.finalizeCandBindGroup = this._bindGroup(this.finalizeCandPipeline, {
                 12: this.candCountBuffer, 13: this.rectBuffer, 14: this.candArgsBuffer,
                 21: this.survSortedBuffer,
             });
-        }
-        if (this.bucketSortPipeline && this.survSortedBuffer) {
             this.bucketSortBindGroup = this._bindGroup(this.bucketSortPipeline, {
                 ...bucketEntries, 21: this.survSortedBuffer,
             });
@@ -869,7 +867,7 @@ export class FluidRenderer {
             7: this.rectBuffer, 8: this.hiZParamsBuffer, 9: this.camWaterBuffer,
             10: this.cellMassBuffer, 11: this.visBitsBufs[vi], 12: this.bucketArgsBuffer,
         })));
-        if (this.prepareCoarseFluidPipeline) {
+        if (this.survSortedBuffer) {
             this.prepareCoarseFluidBGs = [0, 1].map((idx) => this._bindGroup(this.prepareCoarseFluidPipeline, {
                 0: this.posBufs[idx], 1: this.renderUniformBuffer, 2: this.cullParamsBuffer,
                 3: this.hiZPyramidBuffer, 6: this.survSortedBuffer, 7: this.rectBuffer,
@@ -1021,8 +1019,7 @@ export class FluidRenderer {
     }
 
     _useTwoStageFluid() {
-        return this.renderMode === 'fluid' && !!this.prepareCoarseFluidPipeline && !!this.binCullSortPipeline
-            && !!this.bucketSortPipeline && !!this.survSortedBuffer && this.texW <= 4096 && this.texH <= 4096;
+        return this.renderMode === 'fluid' && !!this.survSortedBuffer && this.texW <= 4096 && this.texH <= 4096;
     }
 
     // Hoisted into the simulator's single pre-pass blit batch!

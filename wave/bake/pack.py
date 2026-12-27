@@ -15,16 +15,17 @@ coarse = np.array(meta['field'])//8
 span = max(meta['cells'])
 star = np.array([[[abs(x)+abs(y)+abs(z) < 2 for x in (-1, 0, 1)] for y in (-1, 0, 1)] for z in (-1, 0, 1)], 'f')
 order = sorted(range(512), key=lambda i: (i & 7)+(i >> 3 & 7)+(i >> 6))
+inv_order = np.argsort(order)
 level = np.array([(i & 7)+(i >> 3 & 7)+(i >> 6) for i in order[:total]], 'f')[:, None]
 factor = 12
 scales = [step*np.where(level < 3, calm*f, 1+tilt*level) for f in (1, factor)]
 ramp = dctn(np.arange(8.)-3.5, norm='ortho')
 ramp /= ramp[1]
-slope = np.eye(120, dtype='f')
+slope = np.eye(512, total, dtype='f')
 for a in (1, 8, 64):
     for k in (3, 5, 7):
         slope[order.index(k*a), order.index(a)] = ramp[k]
-full, slope = slope[:, :total], slope[:total, :total]
+full, slope = slope, slope[:total]
 harmonics, axes = np.nonzero(slope[4:, 1:4])
 harmonics += 4
 axes += 1
@@ -37,29 +38,33 @@ def even(v):
 
 
 def spread(v):
-    v = v.reshape(*coarse[::-1], 3).astype('f')
-    known = (v != 0).any(-1)
+    v = v.reshape(*coarse[::-1], 3)
+    known = (v[..., 0] | v[..., 1] | v[..., 2]) != 0
+    if not known.any():
+        return bytes(known.size)
+    v = v.astype('f')
     for _ in range(2):
         n = convolve(known.astype('f'), star, mode='constant')
         fill = ~known & (n > 0)
+        np.maximum(n, 1, out=n)
         for a in range(3):
-            sums = convolve(v[..., a]*known, star, mode='constant')
-            v[..., a][fill] = (sums/np.maximum(n, 1))[fill]
+            sums = convolve(v[..., a], star, mode='constant')
+            v[..., a][fill] = (sums/n)[fill]
         known |= fill
-    v = even(np.clip(np.rint(v/1000*brisk), -127, 127)).astype('i2').transpose(1, 0, 2, 3)
-    x = np.zeros_like(v); x[:, :, 1:] = v[:, :, :-1]
-    z = np.zeros_like(v); z[:, 1:] = v[:, :-1]
-    xz = np.zeros_like(v); xz[:, 1:] = x[:, :-1]
+    nx, ny, nz = coarse
+    pad = np.zeros((ny, nz+1, nx+1, 3), 'i2')
+    pad[:, 1:, 1:] = even(np.rint(v/1000*brisk)).transpose(1, 0, 2, 3)
+    v = pad[:, 1:, 1:]
+    x, z, xz = pad[:, 1:, :-1], pad[:, :-1, 1:], pad[:, :-1, :-1]
     d = (v-np.clip(x+z-xz, np.minimum(x, z), np.maximum(x, z))).astype('i1')
-    a = zigzag(d.astype('i4'))
-    tags = np.minimum(a, 5).astype('u1') @ np.array([1, 6, 36], 'u1')
+    a = (d.view('u1') << 1) ^ (d >> 7).view('u1')
+    tags = np.minimum(a, 5) @ np.array([1, 6, 36], 'u1')
     return tags.tobytes()+d[a >= 5].tobytes()
 
 
 def inverse(c):
-    full = np.zeros((c.shape[1], 512), 'f')
-    full[:, order[:len(c)]] = c.T
-    return idctn(full.reshape(-1, 8, 8, 8), axes=(1, 2, 3), norm='ortho', overwrite_x=True).reshape(-1, 512)
+    field = c[inv_order].reshape(8, 8, 8, -1)
+    return idctn(field, axes=(0, 1, 2), norm='ortho', overwrite_x=True).reshape(512, -1).T.copy()
 
 
 def setup(lib):
@@ -72,7 +77,7 @@ def setup(lib):
 def quantize(c, i):
     scale = scales[i]
     phi = inverse(c)
-    r = c[:total].copy()
+    r = c[:total]
     r[harmonics] -= weights*(np.rint(r[axes]/scale[axes])*scale[axes])
     r /= scale
     q = np.rint(r)
@@ -83,11 +88,11 @@ def quantize(c, i):
     refine(len(q), total, 4 if i else 2, ctypes.c_float(penalty), *[ctypes.c_void_p(x.ctypes.data) for x in (basis[i], phi, q)])
     if np.abs(q[:, wide:]).max(initial=0) > 127 or np.abs(q[:, :wide]).max(initial=0) > (32767//factor if i else 32767):
         raise ValueError('Coefficient overflow, use a larger step')
-    return q.T.astype('i4')
+    return q.T
 
 
 def sparse(q):
-    v = q.T.ravel().astype('i1')
+    v = q.T.astype('i1', order='C').ravel()
     i = np.flatnonzero(v)
     gaps = np.diff(i, prepend=-1)-1
     at = np.arange(len(i))+np.cumsum(gaps//255)
@@ -119,9 +124,8 @@ def compress(data):
 
 
 def roughness(c):
-    residual = c[:total].copy()
-    residual[harmonics] -= weights*c[axes]
-    return np.sum(residual[4:]**2, axis=0) > 2.8**2
+    c[harmonics] -= weights*c[axes]
+    return np.sum(c[4:]**2, axis=0) > 2.8**2
 
 
 def pack(k):
@@ -145,7 +149,7 @@ def pack(k):
     c = np.frombuffer(raw, '<i2', nb*512, at).reshape(512, nb)
     rough = roughness(c[:total].astype('f')*meta['step'])
     sign[ids[rough]] = 2
-    q = np.empty((total, nb), 'i4')
+    q = np.empty((total, nb), 'i2')
     for i, mask in enumerate((~rough, rough)):
         cols = np.flatnonzero(mask)
         for start in range(0, len(cols), 512):
@@ -163,7 +167,7 @@ def pack(k):
         planes(soft, 2),
         runs,
         planes(np.diff(code[o], prepend=0).astype('u4'), 4)+speed.tobytes()+birth[o, 3].astype('u1').tobytes(),
-        planes(zigzag(q[:wide]), 2),
+        planes(zigzag(q[:wide].astype('i4')), 2),
         high,
         spread(vel),
         sign,

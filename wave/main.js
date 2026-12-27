@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261227b';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227b';
-import { renderer } from './gpu.js?v=20261227b';
-import { timeline } from './timeline.js?v=20261227b';
+import { Camera } from '../camera.js?v=20261227c';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227c';
+import { renderer } from './gpu.js?v=20261227c';
+import { timeline } from './timeline.js?v=20261227c';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -28,7 +28,7 @@ const settings={
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
 let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0,gate=0;
-let line,gui={},moved=true,hint='',hintTimer,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
+let line,gui={},moved=true,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
 let gateTimer,gateDone=false,pendingRestart=false;
 function cancelBoot() {
@@ -110,36 +110,19 @@ function view(dt) {
   camera.dirty=false;
   return {eye,right:[m[0],m[1],m[2]],up:[m[4],m[5],m[6]],front:[-m[8],-m[9],-m[10]],fov};
 }
-function hud() {
-  const fly=camera.mode==='fly',locked=fly&&camera.isLocked;
-  canvas.classList.toggle('fly-unlocked',fly&&!locked);
-  canvas.classList.toggle('fly-locked',locked);
-  $('crosshair').style.display=locked?'block':'none';
-  $('fly-speed').style.display=fly?'block':'none';
-  $('fly-speed').textContent=`${camera.keys.fast?'Boost':'Fly'} ${(camera.getEffectiveFlySpeed()/units).toFixed(1)} m/s`+(locked?' · Esc unlock':'');
-  $('fly-hint').style.display=fly&&!locked?'block':'none';
-  $('fly-hint').textContent=hint||'Click canvas to immerse cursor · Arrows fly · Space/C up/down · Shift boost · Wheel speed · V orbit';
-}
+const hud=camera.bindFlyHud(v=>`${(v/units).toFixed(1)} m/s`);
 function setCamera(mode) {
   settings.camera=mode;
   camera.setMode(mode);
   if(mode==='orbit') home();
   gui.camera?.updateDisplay();
-  hud();
   requestAnimationFrame(()=>camera.focusCanvas());
 }
 camera.onStateChange=()=>{
-  if(camera.isLocked) hint='';
   settings.fly=Math.round(camera.flyBaseSpeed);
   gui.fly?.updateDisplay();
   hud();
   if(camera.dirty) {idle=0;wake();}
-};
-camera.onLockError=()=>{
-  hint='Click canvas to immerse cursor (or drag to look) · Arrows fly · V orbit';
-  hud();
-  clearTimeout(hintTimer);
-  hintTimer=setTimeout(()=>{hint='';hud();},3000);
 };
 home();
 camera.setFlySpeed(settings.fly);
@@ -154,15 +137,16 @@ addEventListener('keydown',e=>{
 function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
   if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
   pending.add(k);
-  if(chunk0Gate&&(k===0||pending.has(0))) {const g=gen;chunk0Gate.then(()=>{if(!failed&&g===gen&&pending.has(k)) worker.postMessage({gen:g,frames:[k],prefetch});});}
-  else worker.postMessage({gen,frames:[k],prefetch});
+  const request={gen,frames:[k],prefetch,warm:k<warming?.to};
+  if(chunk0Gate&&(k===0||pending.has(0))) chunk0Gate.then(()=>{if(!failed&&request.gen===gen&&pending.has(k)) worker.postMessage(request);});
+  else worker.postMessage(request);
 }
 function resize() {
   if(innerWidth<1||innerHeight<1||!gpu) return;
   const a=innerWidth/innerHeight,nextFov=viewFov();
   if(Math.abs(a-lastAspect)>.15) {
     if(framed&&camera.mode==='orbit') home();
-    else {lastAspect=a;if(nextFov!==fov) {fov=nextFov;camera.setProjection(canvas,fov);camera.recalculateView();}}
+    else {lastAspect=a;if(nextFov!==fov) {fov=nextFov;camera.setProjection(canvas,fov);}}
   }
   const fixed=useQs?Math.max(.25,Math.min(2,qsRaw)):scales[settings.scale];
   const isPhone=pointer.matches&&Math.min(innerWidth,innerHeight)<=500,mob=lowLimits||pointer.matches;
@@ -229,15 +213,16 @@ function applyAuto(next) {
 }
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
+  const limit=lowLimits||pointer.matches||!gpu.halfStore?8:12;
   let next=warming.k;
-  for(let n=0;n<8&&warming.k<warming.to;n++) {
+  for(let n=0;n<limit&&warming.k<warming.to;n++) {
     const end=Math.min(warming.k+15,warming.to+1);
     while(next<=end) want(next++,false);
     const f=cache.get(warming.k);
     if(!f) return false;
     gpu.load(f);
-    gpu.warm(f.k,1/meta.fps,f);
-    if(warming.k<warming.to-1) cache.delete(warming.k);
+    gpu.warm(f.k,1/meta.fps,f,warming.k===warming.to-1);
+    cache.delete(warming.k);
     warming.k++;
   }
   if(warming.k<warming.to) return false;

@@ -1,7 +1,7 @@
-import { Camera } from './camera.js?v=20261227b';
-import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261227b';
-import { FluidRenderer } from './render/fluidRender.js?v=20261227b';
-import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261227b';
+import { Camera } from './camera.js?v=20261227c';
+import { MLSMPMSimulator } from './mls-mpm/mls-mpm.js?v=20261227c';
+import { FluidRenderer } from './render/fluidRender.js?v=20261227c';
+import { renderUniformsValues, renderUniformsViews, numParticlesMax, createAutoGovernor, isCameraMoving } from './common.js?v=20261227c';
 import {
   BOX_WIDTH, BOX_HEIGHT, BOX_DEPTH,
   MAX_BLOCKS, INITIAL_DUCK_CAPACITY, BLOCK_STRIDE_FLOATS, DUCK_STRIDE_FLOATS,
@@ -9,7 +9,7 @@ import {
   MIN_SLOPE_DEG, MAX_SLOPE_DEG, DEFAULT_SLOPE_DEG, WATERFALL_BACK_WALL_H,
   RIVER_CONFIG, slopeTrig, waterfallLipY, fromFlumeLocalInto,
   createDefaultBlocks, createRandomTopDuck, createInitialDucks,
-} from './scenes.js?v=20261227b';
+} from './scenes.js?v=20261227c';
 
 const AUTO_LEVELS = [
   { scale: 1.0, fastSmooth: false },
@@ -806,7 +806,7 @@ export async function main(adapter) {
 
     const passTimingEnabled = profileEnabled && urlParams.get('passTiming') === '1';
     const gpuProfiler = (profileEnabled && gpuCaps.timestampQuery)
-      ? new (await import('./profiler.js?v=20261227b')).GpuProfiler(device, passTimingEnabled)
+      ? new (await import('./profiler.js?v=20261227c')).GpuProfiler(device, passTimingEnabled)
       : null;
 
     const profileState = {
@@ -1055,46 +1055,19 @@ export async function main(adapter) {
     };
     if (startFastSmooth) applyFastSmooth(true);
 
-    const flySpeedEl = document.getElementById('fly-speed');
-    const flyHintEl = document.getElementById('fly-hint');
-    const crosshairEl = document.getElementById('crosshair');
-    let flyLockErrorText = '';
-    let flyLockErrorTimer = 0;
-
-    function syncFlyHud() {
-      const inFly = camera.mode === 'fly';
-      const locked = inFly && camera.isLocked;
-      canvas.classList.toggle('fly-unlocked', inFly && !locked);
-      canvas.classList.toggle('fly-locked', locked);
-      crosshairEl.style.display = locked ? 'block' : 'none';
-      if (inFly) {
-        const eff = Math.round(camera.getEffectiveFlySpeed());
-        const tag = camera.keys.fast ? 'Boost' : 'Fly';
-        flySpeedEl.textContent = `${tag} ${eff} u/s` + (locked ? ' · Esc unlock' : '');
-        flySpeedEl.style.display = 'block';
-      } else {
-        flySpeedEl.style.display = 'none';
-      }
-      if (inFly && !locked) {
-        flyHintEl.textContent = flyLockErrorText || 'Click canvas to immerse cursor · Arrows fly · Space/C up/down · Shift boost · Wheel speed · V orbit';
-        flyHintEl.style.display = 'block';
-      } else {
-        flyHintEl.style.display = 'none';
-      }
-    }
+    const syncFlyHud = camera.bindFlyHud(v => `${Math.round(v)} u/s`);
 
     function applyCameraMode(mode, opts) {
       const next = mode === 'fly' ? 'fly' : 'orbit';
       settings.cameraMode = next;
       camera.focusCanvas();
       if (next === 'fly') cancelBlockInteraction();
-      flyLockErrorText = '';
+      syncFlyHud(true);
       camera.setMode(next, opts);
       if (next === 'orbit') {
         resetCameraView();
       }
       cameraModeCtrl?.updateDisplay();
-      syncFlyHud();
       scheduleFrame();
       requestAnimationFrame(() => camera.focusCanvas());
     }
@@ -1109,20 +1082,10 @@ export async function main(adapter) {
     }
 
     camera.onStateChange = () => {
-      if (camera.isLocked) flyLockErrorText = '';
       settings.flySpeed = Math.round(camera.flyBaseSpeed);
       flySpeedCtrl?.updateDisplay();
       syncFlyHud();
       if (camera.dirty) scheduleFrame();
-    };
-    camera.onLockError = () => {
-      flyLockErrorText = 'Click canvas to immerse cursor (or drag to look) · Arrows fly · V orbit';
-      syncFlyHud();
-      clearTimeout(flyLockErrorTimer);
-      flyLockErrorTimer = setTimeout(() => {
-        flyLockErrorText = '';
-        syncFlyHud();
-      }, 3000);
     };
     camera.onLockedClick = () => {
       if (settings.isPaused) return;

@@ -1,5 +1,5 @@
-import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261227b';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261227b';
+import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261227c';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261227c';
 
 const BRICK_MAP_WORDS = 35964;
 const BRICK_MAX_POOL = 24576;
@@ -152,7 +152,7 @@ export class MLSMPMSimulator {
     }
 
     _createParticleBuffers() {
-        const { STORAGE, VERTEX, INDIRECT, COPY_SRC, COPY_DST } = GPUBufferUsage;
+        const { STORAGE, VERTEX, COPY_SRC, COPY_DST } = GPUBufferUsage;
         const n = this.particleCapacity;
         const usage = STORAGE | COPY_SRC | COPY_DST;
         this.maxActiveBins = this.b6X * this.b6Y * this.b6Z + Math.ceil(n / this.maxChunkParticles) + 1024;
@@ -161,8 +161,6 @@ export class MLSMPMSimulator {
         this.groupPermBuffer = this._buffer(`cell-grouped pair permutation (${n})`, 4 * n, STORAGE | VERTEX);
         this.activeBinsBuffer = this._buffer('packed active b6 bins vec4 buffer', this.maxActiveBins * 16, usage);
         this.renderBinBoundsBuffer = this._buffer('exact per-bin render bounds vec2<u32> sidecar', this.maxActiveBins * 8, usage);
-        this.recycleBinsBuffer = this._buffer('recycle bins indirect list', (4 + Math.min(this.maxActiveBins, 65535)) * 4, STORAGE | INDIRECT | COPY_DST);
-        this.device.queue.writeBuffer(this.recycleBinsBuffer, 0, new Uint32Array([0, 1, 1, 0]));
     }
 
     async initialize() {
@@ -499,6 +497,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             this.updateGridSlowBindGroup = this._updateGridBindGroup(this.updateGridSlowPipeline);
         };
         this.usingG2PHist = !!(this.g2pSub1HistPipeline && this.recycleFixupPipeline);
+        if (this.usingG2PHist) {
+            const { STORAGE, INDIRECT, COPY_DST } = GPUBufferUsage;
+            this.recycleBinsBuffer = this._buffer('recycle bins indirect list', (4 + 65535) * 4, STORAGE | INDIRECT | COPY_DST);
+            this.device.queue.writeBuffer(this.recycleBinsBuffer, 0, new Uint32Array([0, 1, 1, 0]));
+        }
 
         this._rebuildAllBindGroups();
     }
@@ -519,7 +522,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             7: this.activeBinsBuffer, 8: this.b6IndirectBuffer, 9: this.sortParamsBuffer,
         });
         this._rebuildScatterBindGroups();
-        if (this.recycleFixupPipeline) {
+        if (this.usingG2PHist) {
             this.recycleFixupBindGroups = [0, 1].map((idx) => this._bindGroup(this.recycleFixupPipeline, {
                 2: this.posBufs[idx], 3: this.velCmatBuffer, 4: this.b6CountsBuffer, 7: this.activeBinsBuffer,
                 10: this.recycleCounterBuffer, 11: this.emitParamsBuffer, 12: this.recycleBinsBuffer,
@@ -579,7 +582,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.g2pSub0BindGroups = makeG2P(this.g2pSub0Pipeline);
         this.g2pSub1BindGroups = makeG2P(this.g2pSub1Pipeline);
         this.g2pSub1MidBindGroups = makeG2P(this.g2pSub1MidPipeline);
-        if (this.g2pSub1HistPipeline) {
+        if (this.usingG2PHist) {
             this.g2pSub1HistBindGroups = makeG2P(this.g2pSub1HistPipeline, { 8: this.b6CountsBuffer, 10: this.recycleBinsBuffer });
         }
 
@@ -613,13 +616,12 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
     growCapacity(newCapacity) {
         if (newCapacity <= this.particleCapacity) return;
-        const { posBufs, bufIdx, velCmatBuffer, groupPermBuffer, activeBinsBuffer, renderBinBoundsBuffer, recycleBinsBuffer, maxActiveBins } = this;
+        const { posBufs, bufIdx, velCmatBuffer, groupPermBuffer, activeBinsBuffer, renderBinBoundsBuffer, maxActiveBins } = this;
         const copiedOld = [posBufs[bufIdx], velCmatBuffer, activeBinsBuffer, renderBinBoundsBuffer];
         const poolCap = this._chooseBrickPoolCap(newCapacity);
         const growBricks = poolCap > this.brickPoolCap;
         posBufs[bufIdx ^ 1].destroy();
         groupPermBuffer.destroy();
-        recycleBinsBuffer.destroy();
         if (growBricks) {
             this.cellMassBuffer.destroy();
             this.cellVelBuffer.destroy();

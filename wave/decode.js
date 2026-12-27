@@ -138,29 +138,45 @@ function hitDiff(table,s0,X,XY,x0,x1,y0,y1,z0,z1) {
   for(let cz=z0;cz<=z1;cz++) for(let cy=y0,zo=cz*XY;cy<=y1;cy++) for(let cx=x0,yo=zo+cy*X;cx<=x1;cx++) if(table[yo+cx]!==s0) return true;
   return false;
 }
+let layer,layerRow;
 function distances2(table,[X,Y,Z],yMin,yMax) {
-  const sRow=X+2,sLay=sRow*(Z+2);
-  if(!sPrev||sPrev.length!==sLay) {sPrev=new Uint8Array(sLay);sCur=new Uint8Array(sLay).fill(255);}
+  const row=X+2,size=row*(Z+2);
+  if(layerRow!==row||layer.length!==size) {
+    layerRow=row;
+    layer=new Uint8Array(size).fill(255);
+    sPrev=new Uint8Array(size);
+    sCur=new Uint8Array(size).fill(255);
+  }
   const out=new Uint8Array(table.length*2).fill(255);
   if(yMin>yMax) return out;
+  for(let y=yMin;y<=yMax;y++) {
+    for(let z=0;z<Z;z++) {
+      let p=(z+1)*row+1,i=X*(y+Y*z),a=255,b=layer[p-row],left=255;
+      for(let x=0;x<X;x++,p++) {
+        const c=layer[p+1-row];
+        layer[p]=left=Math.min((table[i++]>>31)&255,1+Math.min(a,b,c,left)); a=b; b=c;
+      }
+    }
+    for(let z=Z-1;z>=0;z--) {
+      let p=(z+1)*row+X,i=(X*(y+Y*z)+X-1)*2,a=255,b=layer[p+row],right=255;
+      for(let x=X-1;x>=0;x--,p--,i-=2) {
+        const c=layer[p-1+row];
+        out[i]=out[i+1]=layer[p]=right=Math.min(layer[p],1+Math.min(a,b,c,right)); a=b; b=c;
+      }
+    }
+  }
   for(let dir=0;dir<2;dir++) {
     sPrev.fill(255);
-    const y0=dir?yMax:yMin,yE=dir?-1:Y,yS=dir?-1:1;
-    for(let y=y0;y!==yE;y+=yS) {
+    const start=dir?yMax:yMin,end=dir?-1:Y,step=dir?-1:1;
+    for(let y=start;y!==end;y+=step) {
       for(let z=0;z<Z;z++) {
-        let p=(z+1)*sRow+1,ti=X*(y+Y*z),a=255,clv=255;
-        let b=Math.min(sCur[p-sRow],sPrev[p-sRow],sPrev[p],sPrev[p+sRow]);
-        for(let x=0;x<X;x++,p++) {
-          const j=p+1,c=Math.min(sCur[j-sRow],sPrev[j-sRow],sPrev[j],sPrev[j+sRow]);
-          sCur[p]=clv=Math.min((table[ti++]>>31)&255,1+Math.min(a,b,c,clv)); a=b; b=c;
+        let p=(z+1)*row+1,i=X*(y+Y*z)*2+dir,a=255,b=255;
+        for(let x=0;x<X;x++,p++,i+=2) {
+          const v=Math.min(out[i],sPrev[p-row],sPrev[p],sPrev[p+row]);
+          out[i]=v;
+          sCur[p-1]=Math.min(255,1+Math.min(a,b,v)); a=b; b=v;
         }
-      }
-      for(let z=Z-1;z>=0;z--) {
-        let p=(z+1)*sRow+X,oi=(X*(y+Y*z)+X-1)*2+dir,a=255,b=sCur[p+sRow],cr=255;
-        for(let x=X-1;x>=0;x--,p--,oi-=2) {
-          const c=sCur[p-1+sRow];
-          out[oi]=cr=sCur[p]=Math.min(sCur[p],1+Math.min(a,b,c,cr)); a=b; b=c;
-        }
+        sCur[p-1]=Math.min(255,1+Math.min(a,b));
       }
       const tmp=sPrev; sPrev=sCur; sCur=tmp;
     }
@@ -189,7 +205,7 @@ function part3(v) {
   v&=0x09249249; v=(v|v>>>2)&0x030c30c3; v=(v|v>>>4)&0x0300f00f; v=(v|v>>>8)&0x030000ff;
   return (v|v>>>16)&1023;
 }
-async function prepare(k,g,s) {
+async function prepare(k,g,s,warm=false) {
   const [c,offset,packed]=meta.table[k],need=packed.reduce((a,b)=>a+b,0);
   async function unpack(i) {
     let timer,data;
@@ -205,9 +221,9 @@ async function prepare(k,g,s) {
     ahead(c);
     if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
     let at=offset;
-    const tasks=packed.map((n,i)=>{const part=new Uint8Array(data,at,n);at+=n;return inflate(part,s,i,g);});
+    const tasks=packed.map((n,i)=>{const part=new Uint8Array(data,at,n);at+=n;return warm&&i===1?null:inflate(part,s,i,g);});
     const parts=await Promise.all(tasks).catch(async e=>{await Promise.allSettled(tasks);throw e;});
-    if(g===gen) return {k,g,parts};
+    if(g===gen) return {k,g,parts,warm};
   }
   if(k===0&&meta.first&&!chunks.get(0)?.done&&chunks.get(-1)!==null) {
     try {return await unpack(-1);} catch(e) {
@@ -218,7 +234,7 @@ async function prepare(k,g,s) {
   }
   return unpack(c);
 }
-function decodeFrame({k,g,parts}) {
+function decodeFrame({k,g,parts,warm}) {
   const [head,s,gaps,q,lowParts,values,motion,sign]=parts;
   const low=lowParts.reduce((sum,b)=>sum+b.length,0),nb=low/meta.wide/2;
   const coeff=new Uint8Array((nb*(meta.wide+meta.total)+3)&~3);
@@ -227,9 +243,9 @@ function decodeFrame({k,g,parts}) {
   const [,births,total]=new Uint32Array(head,0,3);
   const pad=new Float32Array(head,12,1)[0],pose=new Float32Array(head,16);
   const dims=meta.field.map(v=>v/8),bricks=dims[0]*dims[1]*dims[2];
-  const n=meta.bend**3,half=s.length/2;
-  const bend=new Float32Array(n*4*meta.bodies.length);
-  meta.bodies.forEach((_,b)=>{
+  const n=meta.bend**3,half=warm?0:s.length/2;
+  const bend=new Float32Array(warm?0:n*4*meta.bodies.length);
+  if(!warm) meta.bodies.forEach((_,b)=>{
     for(let a=0;a<3;a++) for(let i=0;i<n;i++) {
       const j=(b*3+a)*n+i;
       bend[(b*n+i)*4+a]=zig(s[j]|s[half+j]<<8)*40/20000;
@@ -247,7 +263,7 @@ function decodeFrame({k,g,parts}) {
     if(v<0) table[i]=-1;
     else if(v===0||v===2) {
       if(v===2) for(let c=0;c<10;c++) {
-        const l=c*nb+j,h=l+wideNb,u=coeff[l]|coeff[h]<<8,a=factor*u+(u&1)*f1;
+        const l=c*nb+j,h=l+wideNb,u=coeff[l]|coeff[h]<<8,a=Math.imul(factor,u)+(-(u&1)&f1);
         coeff[l]=a; coeff[h]=a>>8;
       }
       table[i]=j; wet[++j]=i;
@@ -300,23 +316,26 @@ function decodeFrame({k,g,parts}) {
     }
     born[i*8+7]=q[births*7+i];
   }
-  const far2=distances2(table,dims,yMin,yMax);
-  const flags=markFlags(table,far2,words,dims);
-  postMessage({gen:g,k,births,total,pad,pose,bend,table,wet,coeff,flow,far2,flags,born},[pose.buffer,bend.buffer,table.buffer,wet.buffer,coeff.buffer,flow.buffer,far2.buffer,flags.buffer,born.buffer]);
+  const far2=warm?null:distances2(table,dims,yMin,yMax);
+  const flags=warm?null:markFlags(table,far2,words,dims);
+  const buffers=[pose.buffer,bend.buffer,table.buffer,wet.buffer,coeff.buffer,flow.buffer,born.buffer];
+  if(!warm) buffers.push(far2.buffer,flags.buffer);
+  postMessage({gen:g,k,births,total,pad,pose,bend,table,wet,coeff,flow,far2,flags,born},buffers);
 }
 async function drain() {
   if(decoding) return;
   decoding=true;
   let slot=0,next=null,nextG=0;
+  const start=({k,warm})=>prepare(k,gen,slot,warm);
   try {
     while(queue.length||next) {
-      const g=next?nextG:gen,cur=next??prepare(queue.shift(),g,slot);
+      const g=next?nextG:gen,cur=next??start(queue.shift());
       next=null;
       let res;
       try {res=await cur;} catch(e) {if(g===gen&&e?.name!=='AbortError') postMessage({gen:g,error:e?.message||String(e)}); continue;}
       if(!res||g!==gen) continue;
       slot^=1;
-      if(queue.length) {nextG=g;next=prepare(queue.shift(),g,slot);}
+      if(queue.length) {nextG=g;next=start(queue.shift());}
       try {decodeFrame(res);} catch(e) {if(g===gen) postMessage({gen:g,error:e?.message||String(e)});}
     }
   } finally {decoding=false;}
@@ -344,7 +363,7 @@ onmessage=({data})=>{
       wakeGen?.();
       if(data.frames.length) ahead(meta.table[data.frames[0]][0]);
     }
-    for(const k of data.frames) queue.push(k);
+    for(const k of data.frames) queue.push({k,warm:data.warm});
     drain();
   }
 };

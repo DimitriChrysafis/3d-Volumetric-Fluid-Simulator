@@ -17,7 +17,7 @@ const TWO_HALF=${f(2*meta.half)};
 const FOAM_SCALE=${f(16/(2*meta.voxel)**3)};
 struct Body {m0:vec4f,m1:vec4f,m2:vec4f,center:vec4f,rest:vec4f,color:vec4f}
 struct Drop {pos:vec3f,life:f32,vel:vec3f,kind:f32}
-struct Step {dt:f32,births:u32,copies:u32,head:u32,capacity:u32,pad0:u32,pad1:u32,weight:f32}
+struct Step {dt:f32,births:u32,copies:u32,head:u32,capacity:u32,visible:u32,pad1:u32,weight:f32}
 struct Scene {
   eye:vec4f, right:vec4f, up:vec4f, front:vec4f,
   proj:mat4x4f, last:mat4x4f,
@@ -618,6 +618,7 @@ fn fastNormal(x:vec3f)->vec3f {
   if(d.life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
   d.kind=packKind(wt,r,air,bub);
   drops[i]=d;
+  if(T.visible==0u) {return;}
   if(air||(!bub&&r>0.84&&d.life>0.25&&s>-1.5*h)) {seen.ids[atomicAdd(&seen.vertices,3u)/3u]=i;}
   let n=vec3i(vec3u(S.field.xyz)/2u);
   let jit=hash4(vec4u(i,3u,17u,5u)).xyz;

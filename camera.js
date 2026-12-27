@@ -1,6 +1,7 @@
-import { renderUniformsViews } from './common.js?v=20261227b'
+import { renderUniformsViews } from './common.js?v=20261227c'
 
 const MAX_PITCH = 1.53; // ~87.7 deg (shared by Orbit and Free Fly for zero-snap transitions)
+const clampPitch = v => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, v));
 const DEFAULT_FLY_SPEED = 140.0;
 const MIN_FLY_SPEED = 10.0;
 const MAX_FLY_SPEED = 400.0;
@@ -133,10 +134,10 @@ export class Camera {
         const look = (dx, dy) => {
             if (this.mode === 'fly') {
                 this.yaw -= dx * this.mouseSensitivity;
-                this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch - dy * this.mouseSensitivity));
+                this.pitch = clampPitch(this.pitch - dy * this.mouseSensitivity);
             } else {
                 this.currentXtheta -= this.orbitSensitivity * dx;
-                this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.currentYtheta - this.orbitSensitivity * dy));
+                this.currentYtheta = clampPitch(this.currentYtheta - this.orbitSensitivity * dy);
             }
             this.recalculateView();
         };
@@ -312,9 +313,7 @@ export class Camera {
         }, true);
 
         const handleFocusLoss = () => {
-            this._resetPointer();
-            this.clearKeys();
-            this.velocity.fill(0);
+            this._resetMotion();
             if (this.mode === 'fly') this._notifyState();
         };
 
@@ -324,11 +323,44 @@ export class Camera {
         });
     }
 
+    _resetMotion() {
+        this.velocity.fill(0);
+        this.clearKeys();
+        this._resetPointer();
+    }
+
     _resetPointer() {
         this.isDragging = false;
         this.isPanning = false;
         this._touchN = 0;
         this._grabbed = false;
+    }
+
+    bindFlyHud(formatSpeed) {
+        const speed = document.getElementById('fly-speed');
+        const hint = document.getElementById('fly-hint');
+        const crosshair = document.getElementById('crosshair');
+        let timer;
+        const sync = (clear = false) => {
+            if (clear && !timer) return;
+            const fly = this.mode === 'fly', locked = fly && this.isLocked;
+            if (clear || locked) { clearTimeout(timer); timer = 0; }
+            this.canvasElement.classList.toggle('fly-unlocked', fly && !locked);
+            this.canvasElement.classList.toggle('fly-locked', locked);
+            crosshair.style.display = locked ? 'block' : 'none';
+            speed.style.display = fly ? 'block' : 'none';
+            hint.style.display = fly && !locked ? 'block' : 'none';
+            if (fly) speed.textContent = `${this.keys.fast ? 'Boost' : 'Fly'} ${formatSpeed(this.getEffectiveFlySpeed())}` + (locked ? ' · Esc unlock' : '');
+            if (fly && !locked) hint.textContent = timer
+                ? 'Click canvas to immerse cursor (or drag to look) · Arrows fly · V orbit'
+                : 'Click canvas to immerse cursor · Arrows fly · Space/C up/down · Shift boost · Wheel speed · V orbit';
+        };
+        this.onLockError = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => sync(true), 3000);
+            sync();
+        };
+        return sync;
     }
 
     _notifyState() {
@@ -412,13 +444,13 @@ export class Camera {
         this.mode = 'orbit';
         this.recalculateView();
         this.mode = prev;
-        this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.currentYtheta));
+        this.pitch = clampPitch(this.currentYtheta);
         this.yaw = this.currentXtheta;
     }
 
     syncOrbitFromFly() {
         const dist = Math.max(this.minDistance, Math.min(this.maxDistance, this.currentDistance));
-        const pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, this.pitch));
+        const pitch = clampPitch(this.pitch);
         const cp = Math.cos(pitch);
         this.target[0] = this.position[0] - Math.sin(this.yaw) * cp * dist;
         this.target[1] = this.position[1] + Math.sin(pitch) * dist;
@@ -440,9 +472,7 @@ export class Camera {
             this.syncOrbitFromFly();
         }
         this.mode = next;
-        this.velocity.fill(0);
-        this.clearKeys();
-        this._resetPointer();
+        this._resetMotion();
 
         if (next === 'orbit') {
             this.exitFlyLock();
@@ -483,13 +513,11 @@ export class Camera {
     reset(canvasElement, initDistance, target, fov, xTheta = 0.56 + Math.PI, yTheta = -0.52) {
         this.target = [target[0], target[1], target[2]];
         this.currentXtheta = xTheta;
-        this.currentYtheta = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, yTheta));
+        this.currentYtheta = clampPitch(yTheta);
         this.maxDistance = Math.max(900, initDistance);
         this.flyRange = this.maxDistance + 250;
         this.currentDistance = Math.max(this.minDistance, Math.min(this.maxDistance, initDistance));
-        this.velocity.fill(0);
-        this.clearKeys();
-        this._resetPointer();
+        this._resetMotion();
 
         this.setProjection(canvasElement, fov);
         this.syncFlyFromOrbit();

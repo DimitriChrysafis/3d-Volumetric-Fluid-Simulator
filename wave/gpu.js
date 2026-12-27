@@ -1,4 +1,4 @@
-import * as code from './shaders.js?v=20261227b';
+import * as code from './shaders.js?v=20261227c';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
@@ -235,14 +235,13 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     oh=Math.min(maxDim,Math.max(1,Math.round(oh)));
     if(w===size[0]&&h===size[1]&&ow===size[2]&&oh===size[3]) return;
     const made=[],mk=(s,f,u)=>{const t=tex(s,f,u);made.push(t);return t;};
-    let next;
+    const next={textures:made};
     try {
       const color=mk([w,h],'rgba16float',T|R),depth=mk([w,h],'r16float',T|R),near=mk([w,h],'depth32float',R|transient);
       const history=[0,1].map(()=>mk([ow,oh],'rgba16float',T|R));
       const glare=[];
       for(let i=1;i<=6;i++) glare.push(mk([Math.max(1,ow>>i),Math.max(1,oh>>i)],rg11,T|R));
       const v=glare.map(t=>t.createView()),hv=history.map(t=>t.createView()),cv=color.createView(),dv=depth.createView();
-      next={color,depth,near,history,glare};
       next.resolve=[0,1].map(i=>group(gResolve,cv,dv,hv[1-i],linear));
       next.down=[...hv,...v.slice(0,-1)].map(s=>group(pDown.getBindGroupLayout(0),s,linear));
       next.up=v.slice(1).map(s=>group(pUp.getBindGroupLayout(0),s,linear));
@@ -257,17 +256,15 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       for(const t of made) t.destroy();
       throw e;
     }
-    const old=targets;
+    if(targets) for(const t of targets.textures) t.destroy();
     targets=next;
     size=[w,h,ow,oh];
-    if(old) for(const t of [old.color,old.depth,old.near,...old.history,...old.glare]) t.destroy();
     still=0; hasLast=false;
   }
 
   function load(f) {
     const s=slots[f.k&1];
-    if(s.k===f.k) return;
-    s.k=f.k; s.gen++; s.far2=f.far2; s.flags=f.flags; s.table=f.table; s.frame={pad:f.pad,pose:f.pose,bend:f.bend};
+    s.k=f.far2?f.k:-1; s.gen++; s.far2=f.far2; s.flags=f.flags; s.table=f.table; s.frame={pad:f.pad,pose:f.pose,bend:f.bend};
     if(!dataB||f.coeff.byteLength>dataB.size) {
       const old=dataB;
       dataB=buffer(Math.max(4,Math.ceil(f.coeff.byteLength*1.15/4)*4),STORAGE|COPY_DST);
@@ -386,7 +383,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       }
     }
   }
-  function advance(enc,k,f,dt,spawn,isWarm=false) {
+  function advance(enc,k,f,dt,spawn,isWarm=false,visible=true) {
     const a=slots[k&1],b=has(k+1)?slots[(k+1)&1]:a;
     const fEff=b===a?0:f;
     const bypassA=fEff<1e-5,bypassB=!bypassA&&fEff>1-1e-5,bypassed=bypassA||bypassB;
@@ -475,11 +472,13 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     }
     if(dt>0||n||resetDrops) {
       resetDrops=false;
-      stepF32[0]=dt; stepU32[1]=n; stepU32[2]=copies; stepU32[3]=head%capacity; stepU32[4]=capacity; stepF32[7]=weight;
+      stepF32[0]=dt; stepU32[1]=n; stepU32[2]=copies; stepU32[3]=head%capacity; stepU32[4]=capacity; stepU32[5]=visible; stepF32[7]=weight;
       dev.queue.writeBuffer(stepB,0,stepU32);
       if(n) dev.queue.writeBuffer(births,0,spawn.born);
-      enc.clearBuffer(cells);
-      enc.clearBuffer(seen,0,4);
+      if(visible) {
+        enc.clearBuffer(cells);
+        enc.clearBuffer(seen,0,4);
+      }
       pass=enc.beginComputePass();
       pass.setBindGroup(0,activeGroup0);
       pass.setBindGroup(1,foamG);
@@ -496,11 +495,13 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         pass.setPipeline(pAdvance);
         pass.dispatchWorkgroups(Math.ceil(Math.min(head,capacity)/256));
       }
-      pass.setPipeline(pGather);
-      pass.setBindGroup(0,gatherG);
-      pass.dispatchWorkgroups(halfStore?fineWG[0]:Math.ceil((fine[0]>>1)/4),fineWG[1],fineWG[2]);
+      if(visible) {
+        pass.setPipeline(pGather);
+        pass.setBindGroup(0,gatherG);
+        pass.dispatchWorkgroups(halfStore?fineWG[0]:Math.ceil((fine[0]>>1)/4),fineWG[1],fineWG[2]);
+      }
       pass.end();
-      if(!halfStore) enc.copyBufferToTexture({buffer:foamStage,bytesPerRow:foamBpr,rowsPerImage:fine[1]},{texture:foamT},fine);
+      if(visible&&!halfStore) enc.copyBufferToTexture({buffer:foamStage,bytesPerRow:foamBpr,rowsPerImage:fine[1]},{texture:foamT},fine);
     }
     fresh=Math.max(0,fresh-1);
   }
@@ -509,6 +510,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     const enc=dev.createCommandEncoder();
     enc.clearBuffer(aliveBits);
     resetDrops=true;
+    for(const s of slots) s.k=-1;
     emitAcc=0;
     slice=-1;
     enc.clearBuffer(seen,0,4);
@@ -521,10 +523,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     farKey=''; blendKey=''; blendState=''; lastBendKey=''; poseFullKey='';
   }
   scene.set([L,H,B,meta.lo,...field,meta.voxel,...sun,0,...power,0,...ambient,0,0,meta.ramp[0],meta.ramp[1],0,x0,z0,x1-x0,z1-z0,0,0,0,meta.dx],52);
-  function warm(k,dt,spawn) {
+  function warm(k,dt,spawn,visible=true) {
     scene[81]=++counter;
     const enc=dev.createCommandEncoder();
-    advance(enc,k,0,dt,spawn,true);
+    advance(enc,k,0,dt,spawn,true,visible);
     dev.queue.writeBuffer(sceneB,0,scene);
     dev.queue.submit([enc.finish()]);
   }
@@ -640,5 +642,5 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       }).catch(()=>{reading=false;});
     }
   }
-  return {dev,errors,load,has,reset,warm,resize,render,redraw(){if(still>=100) still=98;},scene,get ms(){return ms;},get best(){return best;}};
+  return {dev,errors,halfStore,load,has,reset,warm,resize,render,redraw(){if(still>=100) still=98;},scene,get ms(){return ms;},get best(){return best;}};
 }

@@ -19,9 +19,11 @@ extern "C" void refine(int n,int count,int rounds,float penalty,const float* bas
             float g=0;
             if(!r) {
                 d[k]=0;
-                for(int j=0;j<512;j++) d[k]+=w[j]*b[j]*b[j];
-            }
-            for(int j=0;j<512;j++) g+=e[j]*b[j];
+                for(int j=0;j<512;j++) {
+                    d[k]+=w[j]*b[j]*b[j];
+                    g+=e[j]*b[j];
+                }
+            } else for(int j=0;j<512;j++) g+=e[j]*b[j];
             float v=q[k]-g/d[k];
             float a=std::nearbyint(v);
             float price=k<4?0.f:k<10?.5f:k<20?3:k<35?4:6;
