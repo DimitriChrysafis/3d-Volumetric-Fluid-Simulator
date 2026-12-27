@@ -3,7 +3,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import numpy as np
 from scipy.fft import dctn, idctn
-from scipy.ndimage import convolve, map_coordinates
+from scipy.ndimage import map_coordinates
 
 source, target = Path(sys.argv[1]), Path(sys.argv[2])
 step = float(sys.argv[3]) if len(sys.argv) > 3 else 1.06
@@ -13,7 +13,6 @@ meta = json.loads((source/'meta.json').read_text())
 index = [tuple(map(int, l.split())) for l in (source/'frames.txt').read_text().splitlines()]
 coarse = np.array(meta['field'])//8
 span = max(meta['cells'])
-star = np.array([[[abs(x)+abs(y)+abs(z) < 2 for x in (-1, 0, 1)] for y in (-1, 0, 1)] for z in (-1, 0, 1)], 'f')
 order = sorted(range(512), key=lambda i: (i & 7)+(i >> 3 & 7)+(i >> 6))
 inv_order = np.argsort(order)
 level = np.array([(i & 7)+(i >> 3 & 7)+(i >> 6) for i in order[:total]], 'f')[:, None]
@@ -42,23 +41,33 @@ def spread(v):
     known = (v[..., 0] | v[..., 1] | v[..., 2]) != 0
     if not known.any():
         return bytes(known.size)
-    v = v.astype('f')
-    for _ in range(2):
-        n = convolve(known.astype('f'), star, mode='constant')
-        fill = ~known & (n > 0)
-        np.maximum(n, 1, out=n)
-        for a in range(3):
-            sums = convolve(v[..., a], star, mode='constant')
-            v[..., a][fill] = (sums/n)[fill]
-        known |= fill
     nx, ny, nz = coarse
+    grid = np.zeros((nz+2, ny+2, nx+2, 3), 'f')
+    grid[1:-1, 1:-1, 1:-1] = v
+    flat = grid.reshape(-1, 3)
+    sy, sz = nx+2, (nx+2)*(ny+2)
+    mask = np.pad(known.astype('u1'), 1)
+    for _ in range(2):
+        n = (mask[:-2, 1:-1, 1:-1]+mask[2:, 1:-1, 1:-1]+mask[1:-1, :-2, 1:-1]+
+             mask[1:-1, 2:, 1:-1]+mask[1:-1, 1:-1, :-2]+mask[1:-1, 1:-1, 2:])
+        fill = (mask[1:-1, 1:-1, 1:-1] == 0) & (n > 0)
+        idx = np.flatnonzero(np.pad(fill, 1))
+        if not idx.size:
+            break
+        sums = flat[idx-sz].astype('d')
+        for offset in (-sy, -1, 1, sy, sz):
+            sums += flat[idx+offset]
+        flat[idx] = sums.astype('f')/n[fill, None]
+        mask.ravel()[idx] = 1
+    v = grid[1:-1, 1:-1, 1:-1]
     pad = np.zeros((ny, nz+1, nx+1, 3), 'i2')
     pad[:, 1:, 1:] = even(np.rint(v/1000*brisk)).transpose(1, 0, 2, 3)
     v = pad[:, 1:, 1:]
     x, z, xz = pad[:, 1:, :-1], pad[:, :-1, 1:], pad[:, :-1, :-1]
     d = (v-np.clip(x+z-xz, np.minimum(x, z), np.maximum(x, z))).astype('i1')
     a = (d.view('u1') << 1) ^ (d >> 7).view('u1')
-    tags = np.minimum(a, 5) @ np.array([1, 6, 36], 'u1')
+    c = np.minimum(a, 5)
+    tags = c[..., 0]+c[..., 1]*6+c[..., 2]*36
     return tags.tobytes()+d[a >= 5].tobytes()
 
 

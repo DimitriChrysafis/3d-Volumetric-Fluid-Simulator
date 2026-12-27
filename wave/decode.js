@@ -1,6 +1,6 @@
 let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
 let misses=0;
-const AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
+const EMPTY=new Uint8Array(0),AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
 const D=new Int8Array(256*3);
 for(let c=0;c<256;c++) for(let a=0,q=c;a<3;a++,q=q/6|0) D[c*3+a]=q%6<5?zig(q%6):127;
@@ -63,6 +63,7 @@ async function inflate(data,s,i,g) {
     }
   } catch(e) {stop();throw e;}
   if(i===4) return parts;
+  if(i&&!size) return EMPTY;
   if(parts.length===1) {
     const part=parts[0];
     if(i) return part;
@@ -285,22 +286,33 @@ function decodeFrame({k,g,parts,warm}) {
   if(motion.length<bricks) throw Error('Invalid wave flow');
   const vel=new Int8Array(motion.buffer,motion.byteOffset,motion.length),flow=new Int8Array(bricks*4),words=new Int32Array(flow.buffer);
   let t=bricks;
-  for(let y=0,idx=0;y<Y;y++) for(let z=0;z<Z;z++) {
+  for(let y=0,idx=0;y<Y;y++) for(let z=0,nz=0;z<Z;z++) {
     let at=X*(y+Y*z),left=0,corner=0;
-    for(let x=0;x<X;x++,at++) {
-      const code=motion[idx++],up=z?words[at-stride]:0;
+    const end=idx+X,hasUp=nz;
+    nz=0;
+    if(!hasUp) while(idx<end&&!motion[idx]) {idx++;at++;}
+    for(;idx<end;idx++,at++) {
+      const code=motion[idx],up=hasUp?words[at-stride]:0;
       if(!code) {
-        if(up===corner) {if(left) words[at]=left; corner=up; continue;}
-        if(left===corner) {words[at]=left=up; corner=up; continue;}
+        if(up===corner) {if(left) words[at]=left; continue;}
+        if(left===corner) {words[at]=left=up; corner=up; nz|=up; continue;}
         if(!left&&!up) {corner=0; continue;}
       }
-      let v=0,o=code*3;
-      for(let a=0;a<24;a+=8) {
-        let d=code?D[o++]:0; if(d===127) d=vel[t++];
-        const sh=24-a;
-        v|=((d+med(left<<sh>>24,up<<sh>>24,corner<<sh>>24))&255)<<a;
+      const o=code*3;
+      let dx=D[o],dy=D[o+1],dz=D[o+2];
+      if(dx===127) dx=vel[t++];
+      if(dy===127) dy=vel[t++];
+      if(dz===127) dz=vel[t++];
+      if(up===corner||left===corner) {
+        const v=up===corner?left:up;
+        dx+=v; dy+=v>>8; dz+=v>>16;
+      } else {
+        dx+=med(left<<24>>24,up<<24>>24,corner<<24>>24);
+        dy+=med(left<<16>>24,up<<16>>24,corner<<16>>24);
+        dz+=med(left<<8>>24,up<<8>>24,corner<<8>>24);
       }
-      words[at]=left=v; corner=up;
+      words[at]=left=(dx&255)|((dy&255)<<8)|((dz&255)<<16);
+      nz|=left; corner=up;
     }
   }
   if(t!==vel.length) throw Error('Invalid wave flow');
@@ -341,7 +353,7 @@ async function drain() {
   } finally {decoding=false;}
 }
 onmessage=({data})=>{
-  if(data.meta) initMeta(data.meta);
+  if(data.meta) {initMeta(data.meta);delete meta.packed;}
   else if(data.chunk!==undefined) {if(!chunks.has(data.chunk)) chunks.set(data.chunk,data.data?{data:Promise.resolve(data.data),stop:new AbortController(),done:true}:null);}
   else if(data.shapesGz) decodeShapes(data.shapesGz).catch(e=>postMessage({shapesError:e?.message||'The shape file is damaged'}));
   else if(data.shapes) retry(()=>fetch(data.shapes).then(r=>{if(!r.ok) throw Error('Could not load shapes3.gz');return r.arrayBuffer();})).then(decodeShapes).catch(e=>postMessage({shapesError:e?.message||'Could not load shapes3.gz'}));

@@ -1,4 +1,4 @@
-import * as code from './shaders.js?v=20261227c';
+import * as code from './shaders.js?v=20261227d';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
@@ -282,10 +282,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       const ab=st.buf.getMappedRange(0,need);
       new Int32Array(ab,0,bricks).set(f.table);
       new Uint32Array(ab,tableBytes,f.wet.length).set(f.wet);
-      const dst=new Uint32Array(ab,flowOff),src=new Uint32Array(f.flow.buffer,f.flow.byteOffset,bricks);
       const rw=blocks[0],sw=flowBpr>>2,rows=blocks[1]*blocks[2];
-      if(rw===sw) dst.set(src);
-      else for(let r=0,s0=0,d0=0;r<rows;r++,s0+=rw,d0+=sw) dst.set(src.subarray(s0,s0+rw),d0);
+      const dst=new Uint32Array(ab,flowOff,sw*rows),src=new Uint32Array(f.flow.buffer,f.flow.byteOffset,bricks);
+      dst.set(src);
+      if(rw!==sw) for(let r=rows-1,s0=r*rw,d0=r*sw;r>0;r--,s0-=rw,d0-=sw) dst.copyWithin(d0,s0,s0+rw);
       new Uint8Array(ab,coeffOff,f.coeff.byteLength).set(f.coeff);
       st.buf.unmap(); st.mapped=false;
       enc.copyBufferToBuffer(st.buf,0,tableB,0,tableBytes);

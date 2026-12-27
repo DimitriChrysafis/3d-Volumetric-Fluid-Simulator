@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261227c';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227c';
-import { renderer } from './gpu.js?v=20261227c';
-import { timeline } from './timeline.js?v=20261227c';
+import { Camera } from '../camera.js?v=20261227d';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227d';
+import { renderer } from './gpu.js?v=20261227d';
+import { timeline } from './timeline.js?v=20261227d';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -34,7 +34,7 @@ let gateTimer,gateDone=false,pendingRestart=false;
 function cancelBoot() {
   clearTimeout(gateTimer); clearTimeout(prefTimer);
   boot.dead=true;boot.chunk0Stop?.abort();
-  const fs=failShapes;onShapes=failShapes=null;fs?.(Error('cancelled'));
+  failShapesOnce(Error('cancelled'));
 }
 function stopRaf() {
   wakeSkip=true;
@@ -46,6 +46,7 @@ function fail(e,{reload=true,trySmall=false}={}) {
   if(failed) return;
   failed=true; closing=true; stopRaf(); cancelBoot();
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
+  cache.clear(); pending.clear();
   worker.terminate();
   if(gpu) {try{gpu.dev.destroy();}catch{} gpu=null;}
   loader.hide();
@@ -60,15 +61,16 @@ addEventListener('pagehide',e=>{stopRaf();if(!e.persisted) {failed=true;closing=
 let onShapes,failShapes;
 let shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;});
 shapesMsg.catch(()=>{});
+function failShapesOnce(e) { const r=failShapes;onShapes=failShapes=null;r?.(e); }
 const onMsg=data=>{
   if(data.part!==undefined) loader.got(data.part,data.got);
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
-  else if('shapesError' in data) {const r=failShapes;onShapes=failShapes=null;r?.(Error(data.shapesError));}
+  else if('shapesError' in data) failShapesOnce(Error(data.shapesError));
   else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; fail(Error(data.error||'Decode failed'));}
   else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);wake();}
 };
 worker.onmessage=({data})=>onMsg(data);
-worker.onerror=ev=>{if(!started&&!ev.message&&boot.reloadOnce()) return;const e=Error('Could not load decode.js');if(failShapes) {const fs=failShapes;onShapes=failShapes=null;fs(e);} else fail(e);};
+worker.onerror=ev=>{if(!started&&!ev.message&&boot.reloadOnce()) return;const e=Error('Could not load decode.js');if(failShapes) failShapesOnce(e);else fail(e);};
 for(const d of boot.msgs) onMsg(d);
 boot.msgs.length=0;
 const ready=boot.metaP.then(m=>{
@@ -79,7 +81,7 @@ const ready=boot.metaP.then(m=>{
   worker.postMessage({preload:warming.k,prefetch:!settings.paused});
   return meta;
 });
-boot.shapesGzP.catch(e=>{const r=failShapes;onShapes=failShapes=null;r?.(e);});
+boot.shapesGzP.catch(failShapesOnce);
 chunk0Gate=boot.chunk0P?Promise.race([
   boot.chunk0P.catch(()=>null),
   ready.then(m=>{
@@ -285,7 +287,7 @@ function stepFrame(now) {
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
   gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved});
   if(autoActive||(!playing&&!waiting.length)) {
-    const subAt=inFlight===0?performance.now():0;
+    const subAt=autoActive&&inFlight===0?performance.now():0;
     const gRef=gpu;
     inFlight++;
     gRef.dev.queue.onSubmittedWorkDone().then(()=>{
@@ -346,7 +348,7 @@ async function recover() {
     s=fetch(new URL('./assets/sky.webp',import.meta.url)).then(r=>{if(!r.ok) throw Error('Could not load sky.webp');return r.blob();}).then(b=>createImageBitmap(b,{colorSpaceConversion:'none'}));
     shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;}); shapesMsg.catch(()=>{});
     worker.postMessage({shapes:new URL('./assets/shapes3.gz',import.meta.url).href});
-    const g=await renderer(canvas,Promise.resolve(meta),s,shapesMsg.then(sh=>sh.shapes));
+    const g=await renderer(canvas,meta,s,shapesMsg.then(sh=>sh.shapes));
     s=shapesMsg=null;
     if(failed) return g.dev.destroy();
     attachGpu(g); lost=false; lastRW=lastRH=0; resize(); seek(t,settings.paused?75:2);
@@ -373,7 +375,7 @@ try {
   sceneId=boot.activeId;
   lowLimits=!!boot.small;
   if(boot.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{reload:false,trySmall:boot.canSmall});throw 0;}
-  const g=await renderer(canvas,ready,s,shapesReady,Promise.resolve(adapter));
+  const g=await renderer(canvas,ready,s,shapesReady,adapter);
   s=shapesReady=shapesMsg=null;
   boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
   if(failed) {g.dev.destroy();throw 0;}

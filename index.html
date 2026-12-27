@@ -447,6 +447,8 @@
             document.getElementById('error-message').style.display = 'block';
             document.getElementById('error-reason').textContent = reason;
         };
+        const smallAdapter = a => !a?.limits || a.limits.maxBufferSize < 536870912 || a.limits.maxStorageBufferBindingSize < 268435456;
+        const phoneScreen = () => matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500;
         if (name) {
             const demos = {
                 dambreak10: { dir: 'dam_10m/', max3d: 296, buf: 64, mb: 263, mb1: 246 },
@@ -455,7 +457,7 @@
                 waves: { dir: 'data/', max3d: 656, buf: 82, mb: 556, mb1: 455 },
             };
             const askSize = params.has('size');
-            const isPhone = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500;
+            const isPhone = phoneScreen();
             let size = askSize ? (['10', '82'].find(v => v === params.get('size')) ?? '40') : (isPhone ? '10' : '40');
             const menu = document.querySelector('#bar details');
             const setCurrent = s => {
@@ -477,7 +479,6 @@
             menu.hidden = false;
             document.addEventListener('pointerdown', e => { if (!e.target.closest('#bar')) menu.open = false; });
             document.addEventListener('keydown', e => { if (e.key === 'Escape') menu.open = false; });
-            const smallAdapter = a => !a?.limits || a.limits.maxBufferSize < 536870912 || a.limits.maxStorageBufferBindingSize < 268435456;
             const hardFits = (a, id) => {
                 const l = a?.limits, d = demos[id], b = (a?.features.has('texture-formats-tier1') ? 64 : d.buf) * 1048576;
                 return !!l && l.maxTextureDimension2D >= 8192 && l.maxTextureDimension3D >= d.max3d
@@ -494,8 +495,8 @@
                 };
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261227c', './wave/gpu.js?v=20261227c', './wave/shaders.js?v=20261227c', './wave/timeline.js?v=20261227c', './camera.js?v=20261227c', './common.js?v=20261227c']);
-                    const worker = new Worker('./wave/decode.js?v=20261227c', { type: 'module' });
+                    preload(['./wave/main.js?v=20261227d', './wave/gpu.js?v=20261227d', './wave/shaders.js?v=20261227d', './wave/timeline.js?v=20261227d', './camera.js?v=20261227d', './common.js?v=20261227d']);
+                    const worker = new Worker('./wave/decode.js?v=20261227d', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, activeId, reloadOnce };
                     worker.onerror = e => { boot.workerError = true; if (!e.message) reloadOnce(); };
                     worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
@@ -540,19 +541,19 @@
                     boot.shapesGzP = retry(() => fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); })).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    load('./wave/main.js?v=20261227c').catch(abort);
+                    load('./wave/main.js?v=20261227d').catch(abort);
                 } catch (e) {
                     abort(e);
                 }
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261227c`).then(r => r.ok ? r.text() : null, () => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261227d`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261227c', './camera.js?v=20261227c', './mls-mpm/mls-mpm.js?v=20261227c',
-                    './render/fluidRender.js?v=20261227c', './common.js?v=20261227c', './scenes.js?v=20261227c',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261227c'] : []),
+                    './main.js?v=20261227d', './camera.js?v=20261227d', './mls-mpm/mls-mpm.js?v=20261227d',
+                    './render/fluidRender.js?v=20261227d', './common.js?v=20261227d', './scenes.js?v=20261227d',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261227d'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -561,7 +562,7 @@
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
                 ]) grab(s);
             }
-            const river = navigator.gpu && load('./main.js?v=20261227c');
+            const river = navigator.gpu && load('./main.js?v=20261227d');
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1
@@ -612,8 +613,8 @@
                 if (hud) window.__loadDat = loadDat;
                 river.then(m => m.main(adapter)).catch(e => fail(e?.message ?? e));
                 if (!navigator.connection?.saveData) setTimeout(async () => {
-                    const data = matchMedia('(pointer:coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 ? 'dam_10m/' : 'dam_40m/';
-                    for (const file of ['main.js?v=20261227c', 'gpu.js?v=20261227c', 'shaders.js?v=20261227c', 'timeline.js?v=20261227c', 'decode.js?v=20261227c', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)])
+                    const data = phoneScreen() || smallAdapter(adapter) ? 'dam_10m/' : 'dam_40m/';
+                    for (const file of ['main.js?v=20261227d', 'gpu.js?v=20261227d', 'shaders.js?v=20261227d', 'timeline.js?v=20261227d', 'decode.js?v=20261227d', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)])
                         await fetch(new URL(file, new URL('./wave/', location.href)), { priority: 'low' }).then(r => r.blob()).catch(() => {});
                 }, 3000);
             }
