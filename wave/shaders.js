@@ -873,18 +873,26 @@ fn noise2(p:vec2f)->f32 {
 }
 fn meadow(p:vec2f,far:f32)->h3 {
   let pr=vec2f(p.x*0.866-p.y*0.5,p.x*0.5+p.y*0.866);
-  let nA=noise2(pr*0.032+11.3);
-  let nB=noise2(vec2f(pr.x*0.072-pr.y*0.052,pr.x*0.052+pr.y*0.072)+19.0);
-  var c=mix(h3(0.060,0.130,0.020),h3(0.108,0.174,0.028),hf(smoothstep(0.20,0.80,0.55*nA+0.45*nB)));
-  c=mix(c,h3(0.194,0.244,0.042),hf(smoothstep(0.50,0.80,0.40*nA+0.60*nB)*0.56));
-  c=mix(c,h3(0.044,0.104,0.016),hf(smoothstep(0.52,0.80,1.0-(0.65*nA+0.35*nB))*0.38));
-  let near=exp(-far*0.014);
-  let fine=exp(-far*0.042);
-  c*=hf(1.0+exp(-far*0.005)*0.24*(noise2(pr*0.38)-0.5)+near*(0.28*(noise2(p*1.9)-0.5)+0.32*(noise2(p*8.5)-0.5))+fine*0.95*(noise2(p*vec2f(37.0,23.0))-0.5));
+  let pixel=far*S.front.w;
+  let span=pixel*far/max(S.eye.y,pixel);
+  let q=p-S.tank.xz*0.5;
+  let scale=1.0/(1.0+0.11*length(q));
+  let footprint=vec4f(0.4,1.6,34.0*scale*(scale+0.09),18.0)*span;
+  let weight=inverseSqrt(vec4f(1.0)+footprint*footprint);
+  let nA=noise2(pr*0.046+11.3);
+  let nB=noise2(vec2f(pr.x-pr.y,pr.x+pr.y)*0.105+19.0);
+  let tufts=(noise2(pr*0.46)-0.5)*weight.x;
+  let grass=(noise2(p*1.8)-0.5)*weight.y;
+  let low=1.0-smoothstep(1.25,11.0,S.eye.y);
+  let blades=(noise2(q*(34.0*scale)+0.7*vec2f(tufts,grass))-0.5)*weight.z;
+  let cover=0.5+(0.28*nA+0.32*nB-0.30+0.32*tufts)*(1.0-0.46*low)+0.26*grass+0.14*low*blades;
+  var c=mix(h3(0.052,0.116,0.019),h3(0.122,0.181,0.029),hf(smoothstep(0.21,0.78,cover)));
+  c=mix(c,h3(0.206,0.228,0.055),hf(smoothstep(0.56,0.85,cover)*0.68));
+  c*=hf(1.0+0.13*tufts+0.25*grass+0.36*low*blades+weight.w*(noise2(p*vec2f(37.0,23.0))-0.5));
   let g=p*2.6;
   let h=hash4(vec4u(vec2u(vec2i(floor(g))+100000),3u,8u));
   let r=length(fract(g)-0.2-0.6*h.xy);
-  let flw=step(0.68,h.z)*smoothstep(0.44,0.62,nB)*(1.0-smoothstep(0.025,0.07,r))*near*0.78;
+  let flw=step(0.68,h.z)*smoothstep(0.44,0.62,nB)*(1.0-smoothstep(0.025,0.07,r))*weight.w*0.78;
   return mix(c,select(select(h3(0.76,0.74,0.64),h3(0.78,0.56,0.08),h.w>0.42),h3(0.36,0.24,0.60),h.w>0.74),hf(flw));
 }
 fn yard(x:vec3f,far:f32)->h3 {
@@ -970,9 +978,10 @@ fn world(o:vec3f,d:vec3f,lod:f32,sharp:f32)->h3 {
   if(d.y<-0.0005) {
     let t=-o.y/d.y;
     let x=o+d*t;
-    let q=vec3f(x.x-S.eye.x,-6.0,x.z-S.eye.z);
+    let lift=clamp(S.eye.y,4.0,18.0);
+    let q=vec3f(x.x-S.eye.x,-lift,x.z-S.eye.z);
     let r=distance(x.xz,S.tank.xz*0.5);
-    let k=smoothstep(100.0,175.0,r);
+    let k=smoothstep(100.0,175.0,r)*smoothstep(9.6,14.0,length(q.xz)/lift);
     var c:h3;
     if(k>=1.0) {c=skyColor(normalize(q),lod);}
     else {

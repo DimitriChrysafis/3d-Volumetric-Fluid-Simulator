@@ -21,26 +21,30 @@ struct Land{
       h+=(n-1.0f)*15*rough;
     }
     h+=smoothstep(200.0f,1200.0f,r)*(fbm(p*.0016f,3)-.42f)*34;
+    if(r<1250) h+=smoothstep(145.0f,350.0f,r)*(1-smoothstep(720.0f,1250.0f,r))*(fbm(p*.0065f+13.5f,4)-.43f)*21;
     return h;}
   float woods(float2 p)const{
     float r=length(p);
-    float m=smoothstep(.46f,.56f,fbm(p*.0042f+31.7f,3)+.13f*smoothstep(900.0f,2600.0f,r)-.02f);
-    return m*smoothstep(380.0f,620.0f,r);}
-  float tree(float2 p,thread float4&id)const{
+    float m=fbm(p*.0042f+31.7f,4)+.16f*(noise(p*.028f)-.5f);
+    float edge=smoothstep(250.0f,920.0f,r);
+    return smoothstep(.59f,.78f,m+.20f*edge)*smoothstep(245.0f,400.0f,r)*(.46f+.54f*edge);}
+  float tree(float2 p,thread float4&id,float height=25)const{
     float best=0;int2 c=int2(floor(p/6.5f));
     for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
       int2 k=c+int2(i,j);float4 r=hash(k,7);
       float2 o=(float2(k)+.15f+.7f*r.xy)*6.5f;
       if(r.z>woods(o)) continue;
-      float t=mix(8.0f,23.0f,r.w*r.w*.7f+.3f*r.x),R=t*mix(.15f,.21f,r.y);
+      float t=mix(3.0f,24.0f,.46f*r.w+.54f*noise(o*.015f))*mix(.69f,1.0f,smoothstep(270.0f,550.0f,length(o)));
+      float R=t*mix(.16f,.27f,r.y);
       float2 d=p-o;float l=length(d);
       if(l>R*1.2f) continue;
+      if(height<3.3f&&l>.23f&&height<t*(.025f+.055f*r.x+.055f*noise(p*1.7f))) continue;
       float ang=atan2(d.y,d.x);
       float edge=1+.20f*sin(ang*5+r.x*40)+.16f*sin(ang*11+r.y*70+l*5);
       float f=1-l/(R*edge);
       if(f<=0) continue;
       float tiers=t*.42f;
-      float y=t*(f+.035f*sin(f*tiers*6.28f)*(1-f));
+      float y=t*(f+(.085f*sin(f*tiers*6.28f)+.23f*(noise(p*2.4f)-.5f))*(1-f));
       if(y>best){best=y;id=float4(r.x,r.w,f,length(d)/R);}
     }
     return best;}
@@ -54,10 +58,10 @@ Hit march(thread const Land&L,float3 o,float3 d,float tmax,float px,float start)
     float g=L.base(p.xz,t<24000?1:0),y=p.y-g;
     bool near=r<3400;float canopy=near?25:0;
     float tr=0;float4 id=float4(0);
-    if(near&&y<canopy&&r>230) tr=L.tree(p.xz,id);
+    if(near&&y<canopy&&r>230) tr=L.tree(p.xz,id,y);
     if(y<tr){
       float a=last,b=t;
-      for(int k=0;k<9;k++){float m=(a+b)*.5f;float3 q=o+d*m;float4 j=float4(0);float v=q.y-L.base(q.xz,1);float w=near&&v<canopy?L.tree(q.xz,j):0;
+      for(int k=0;k<9;k++){float m=(a+b)*.5f;float3 q=o+d*m;float4 j=float4(0);float v=q.y-L.base(q.xz,1);float w=near&&v<canopy?L.tree(q.xz,j,v):0;
         if(v<w){b=m;tr=w;id=j;}else a=m;}
       h.t=b;h.tree=tr;h.id=id;return h;
     }
@@ -73,7 +77,7 @@ float shade(thread const Land&L,float3 p,float far){
   for(int i=0;i<90;i++){
     float3 q=p+SUN*t;if(q.y>2350) break;
     float y=q.y-L.base(q.xz,0);
-    if(length(q.xz)<3400&&y<25){float4 id=float4(0);float w=length(q.xz)>230?L.tree(q.xz,id):0;if(y<w) return 0;}
+    if(length(q.xz)<3400&&y<25){float4 id=float4(0);float w=length(q.xz)>230?L.tree(q.xz,id,y):0;if(y<w) return 0;}
     s=min(s,.5f+18*y/t);if(s<=0) return 0;
     t+=far<3400&&t<40?1.1f:max(8.0f,y*.5f+t*.03f);
   }
@@ -98,11 +102,16 @@ float3 surface(thread const Land&L,float3 p,Hit h,float px){
   float v=fbm(q*.0031f,4),fine=fbm(q*.06f,4);
   float3 meadow=mix(float3(.085f,.150f,.032f),float3(.165f,.190f,.055f),smoothstep(.35f,.75f,v))*(.75f+.5f*fine);
   if(h.tree>0){
-    a=mix(float3(.034f,.082f,.034f),float3(.075f,.120f,.040f),h.id.x)*(.6f+.8f*h.id.z);
-    if(h.id.y>.9f) a=float3(.075f,.115f,.030f);
-    ao=.35f+.65f*h.id.z;
-    sun=sun*.75f+.10f*shade(L,p+float3(0,1,0),r);
-  }else if(r<3400){a=meadow;ao=1-.55f*L.woods(q);}
+    float tint=.45f*h.id.x+.55f*noise(q*.017f);
+    a=mix(float3(.029f,.068f,.047f),float3(.153f,.186f,.051f),smoothstep(.17f,.87f,tint))*(.59f+.54f*h.id.z+.45f*noise(q*1.6f+p.y));
+    if(h.id.w<.15f&&h.tree>p.y-L.base(q,0)+3) a=float3(.063f,.044f,.027f);
+    ao=.53f+.47f*h.id.z;
+    sun=sun*.85f+.10f*shade(L,p+float3(0,1,0),r);
+  }else if(r<3400){
+    float patch=fbm(q*.054f+7.0f,4),tuft=fbm(q*.57f,3);
+    a=mix(float3(.058f,.122f,.018f),float3(.166f,.211f,.044f),smoothstep(.27f,.75f,.32f*v+.68f*patch));
+    a*=1+.40f*(fine-.5f)+.90f*(tuft-.5f);
+    ao=1-.55f*L.woods(q);}
   else{
     float alt=L.at(L.H,L.px(q)),steep=length(float2(hx,hz));
     float wide=fbm(q*.0011f+5.0f,4);
