@@ -29,3 +29,9 @@ build/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Wave data, served from https://fluid-data.pages.dev/
+wave/data/
+wave/dam/
+wave/dam_10m/
+wave/dam_40m/
