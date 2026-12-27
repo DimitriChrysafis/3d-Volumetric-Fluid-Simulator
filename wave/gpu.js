@@ -163,7 +163,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     compute(module(shared,code.photons),'main',[g0,gPhoton],{LX,LZ,GX:G[0],GY:G[1],GZ:G[2]}),
     compute(mSettle,'ground'),compute(mSettle,'volume'),
     draw(mMain,[g0,gMain],mainTargets,'wet',mainDepth),
-    draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one'}}},{format:'r16float',writeMask:0}],
+    draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one-minus-src-alpha'}}},{format:'r16float',writeMask:0}],
       'fs',{depthStencil:{format:'depth32float',depthCompare:'less-equal',depthWriteEnabled:false}}),
     draw(module(shared,code.resolve),[g0,gResolve],[hdr]),
     draw(mBloom,'auto',[bloomFmt],'down'),

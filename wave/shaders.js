@@ -1700,27 +1700,27 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
     air);
   let px=r*S.size.z/c.w;
   if(!air&&px*px*min(1.0,d.life*4.0)<0.014) {return v;}
-  let w=max(px,select(0.68,1.15,mist));
+  let w=select(max(px,0.68),select(max(px,1.35),max(px*1.7,2.5),mist),air);
   let corner=vec2f(f32(j&1u),f32(j>>1u))*4.0-1.0;
-  let blur=c+S.proj*vec4f(d.vel*S.shutter,0);
   let at=c.xy/c.w;
-  var along=(blur.xy/max(blur.w,0.05)-at)*S.size.xy*0.5;
-  let l=length(along);
-  let dir=select(vec2f(1,0),along/max(l,1e-5),l>0.01);
-  let stretch=select(0.0,min(l,select(24.0,5.5,mist))*0.45,air);
-  let off=dir*corner.x*(w+stretch)+vec2f(-dir.y,dir.x)*corner.y*w+vec2f(-S.right.w,S.up.w);
+  let off=corner*w+vec2f(-S.right.w,S.up.w);
   let dp=d.pos-S.eye.xyz;
   let z=length(dp);
   v.p=vec4f(at+off/S.size.xy*2.0,z/16384.0,1);
   v.uv=corner;
-  let cover=min(1.0,px*px/(w*w))*w/(w+stretch);
+  let cover=px*px/(w*w);
   let fade=min(1.0,d.life*3.2);
-  v.a=cover*fade*select(0.58,select(0.92,0.095,mist),air);
+  v.a=cover*fade*select(0.58,select(0.36,0.090,mist),air);
+  if(air) {
+    let gap=min(d.pos.xz-vec2f(S.wall.x,0),S.tank.xz-d.pos.xz);
+    v.a*=smoothstep(0.003,S.dx,min(gap.x,gap.y));
+  }
   let vd=dp/z;
   let bs=max(0.0,dot(vd,S.sun.xyz));
   let back=bs*bs*bs;
   v.lit=(0.82+0.30*fract(k*37.3))*(0.82+0.44*back);
-  let gleam=select(0.0,smoothstep(0.65,2.2,px),air);
+  let gleam=select(0.0,smoothstep(1.5,3.5,px),air);
+  if(air&&!mist) {v.lit*=0.88+1.25*smoothstep(0.82,1.0,fract(k*83.7));}
   v.info=vec4f(select(0.0,1.0,air),back,gleam,select(0.0,1.0,mist));
   v.halfV=normalize(S.sun.xyz-vd);
   return v;
@@ -1743,7 +1743,7 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   let sh=max(0.0,dot(n,v.halfV));
   let s2=sh*sh; let s4=s2*s2; let s16=s4*s4*s4*s4;
   let sp=s16*s16*v.info.z;
-  let c=0.86/PI*(S.power.rgb*(select(0.32+0.64*nl,0.36+0.74*nl+0.52*v.info.y,air))+S.ambient.rgb*(0.46+0.54*up))*v.lit+S.power.rgb*(1.35*sp);
+  let c=0.86/PI*(S.power.rgb*(select(0.32+0.64*nl,0.90+0.62*nl+0.52*v.info.y,air))+S.ambient.rgb*select(0.46+0.54*up,1.2,air))*v.lit+S.power.rgb*(2.6*sp);
   return vec4f(c*a,a);
 }`;
 export const resolve=`
@@ -1776,29 +1776,34 @@ fn expand(c:vec3f)->vec3f {return c/max(1e-4,1.0-max(c.r,max(c.g,c.b)));}
     let total=min(old.a,96.0)+w;
     return vec4f(mix(old.rgb,raw/w,w/total),total);
   }
-  var sum=vec3f(0); var sq=vec3f(0); var mass=0.0;
+  var sum=vec4f(0); var sq=vec3f(0); var mass=0.0;
   for(var y=-1;y<=1;y++) {for(var x=-1;x<=1;x++) {
     let n=clamp(c+vec2i(x,y),vec2i(0),top);
-    let t=textureLoad(now,n,0).rgb;
-    let v=squash(t);
+    let t=textureLoad(now,n,0);
+    let v=squash(t.rgb);
     let e=vec2f(c+vec2i(x,y))+0.5+j-q;
     let g=exp(-1.7*dot(e,e));
-    sum+=v*g; sq+=v*v*g; mass+=g;
+    sum+=vec4f(v,1.0-t.a)*g; sq+=v*v*g; mass+=g;
   }}
   let o=(floor(q-j)+0.5+j-q)*ratio;
   let near=exp(-1.9*dot(o,o))+1e-5;
-  let mean=sum/mass;
+  let mean=sum.rgb/mass;
   let dev=sqrt(max(vec3f(0),sq/mass-mean*mean));
   let r=(uv*2.0-1.0)*vec2f(1,-1);
   let d=normalize(S.front.xyz+r.x*S.right.xyz+r.y*S.up.xyz);
   var x=S.eye.xyz+d*min(textureLoad(depthT,c,0).r,500.0);
-  if(S.size.w!=0.0&&all(x>vec3f(S.wall.x,0,0)+0.01)&&all(x<S.tank.xyz-0.01)) {x-=flow(x)*S.size.w;}
+  let inside=all(x>vec3f(S.wall.x,0,0)+0.01)&&all(x<S.tank.xyz-0.01);
+  if(S.size.w!=0.0&&inside) {x-=flow(x)*S.size.w;}
   let e=S.last*vec4f(x,1);
   let at=e.xy/e.w*vec2f(0.5,-0.5)+0.5;
   if(e.w<=0.0||any(at<vec2f(0))||any(at>vec2f(1))||S.eye.w<0.5) {return vec4f(expand(mean),0.05);}
-  let old=squash(max(textureSampleLevel(before,samp,at,0.0).rgb,vec3f(0)));
+  let prev=textureSampleLevel(before,samp,at,0.0);
+  let old=squash(max(prev.rgb,vec3f(0)));
   let held=clamp(old,mean-1.25*dev,mean+1.25*dev);
-  return vec4f(expand(mix(held,mean,max(S.power.w,clamp(0.24*near,0.05,0.2)))),0.05);
+  let fresh=max(S.power.w,clamp(0.24*near,0.05,0.2));
+  let spray=select(min(1.0,6.0*sum.a/mass),0.0,inside);
+  let weight=max(fresh,0.85*max(spray,1.0-prev.a/0.05));
+  return vec4f(expand(mix(held,mean,weight)),0.05*(1.0-spray));
 }`;
 export const shrink=`
 @group(0) @binding(0) var src:texture_2d<f32>;
