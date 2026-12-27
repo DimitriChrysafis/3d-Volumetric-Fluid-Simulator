@@ -1352,7 +1352,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
         let inGate=!underSlope&&gateIn(o);
         if(e.y==0.0&&o.y<GLASS) {
           let fMul=select(mix(1.70,0.72,c*c),1.70,underSlope||inGate);
-          let w=min(fresnel(c,1.5)*fMul,1.0);
+          let w=min(fresnel(c,1.5)*fMul,select(0.12,0.04,e.x!=0.0));
           ev=3u; wn=select(reflect(d,e.xyz),e.xyz,underSlope||inGate); wMul=thr*hf(w);
           if(underSlope||inGate) {ev|=256u;}
           thr*=hf(1.0-w)*h3(0.985,0.996,0.992);
@@ -1490,7 +1490,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
             }
           } else {
             let cb=dot(d,out.xyz);
-            let f=select(min(1.0,fresnel(cb,1.5)*mix(1.65,0.72,cb*cb)),0.0,open);
+            let f=select(min(select(0.12,0.04,out.x!=0.0),fresnel(cb,1.5)*mix(1.65,0.72,cb*cb)),0.0,open);
             if(open&&first) {if(d.y<0.0) {depth=select(0.0,depth,depth<1e4)-o.y/d.y;} else {depth=1e4;}}
             if(!open&&f32(max(thr.x,max(thr.y,thr.z)))*f>0.08) {
               if(f<1.0) {ev=3u; wn=d; wMul=thr*hf(1.0-f);}

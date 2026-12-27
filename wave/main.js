@@ -7,8 +7,8 @@ const {loader}=window;
 const $=id=>document.getElementById(id);
 const canvas=$('fluidCanvas'),query=new URLSearchParams(location.search),units=20;
 const scene={
-  waves:{far:17.2,target:[8.2,1.4,2.6],tall:[1.58,2.5,.05]},
-  dambreak:{far:31,target:[13.6,3.2,3],tall:[1.42,4.6,.45]},
+  waves:{far:17.2,target:[8.2,1.4,2.6],tall:[.89,.6,1.03]},
+  dambreak:{far:31,target:[13.6,3.2,3],tall:[.86,.25,-1.93]},
 }[query.get('scene')];
 const boot=window.__waveBoot;
 delete window.__waveBoot;
@@ -97,8 +97,9 @@ const viewFov=()=>innerWidth>0&&innerHeight>0&&innerWidth<innerHeight?baseFov+.2
 function home() {
   fov=viewFov();
   const a=innerWidth>0&&innerHeight>0?innerWidth/innerHeight:1.6,tall=a<1?Math.min(1,(1-a)/.5):0,k=Math.sqrt(tall);
-  const far=a<1?((1.75+(scene.tall[0]-1.75)*k)/a)*(Math.tan(baseFov/2)/Math.tan(fov/2)):Math.max(1,1.75/a);
-  camera.reset(canvas,scene.far*far*units,[scene.target[0]+scene.tall[2]*k,scene.target[1]+scene.tall[1]*tall,scene.target[2]].map(v=>v*units),fov,.5,-.1+.03*tall);
+  const short=a>=1&&innerHeight<=500&&(innerWidth<=860||coarse())&&query.get('scene')==='dambreak';
+  const far=a<1?((1.75+(scene.tall[0]-1.75)*tall)/Math.max(.5,a))*(Math.tan(baseFov/2)/Math.tan(fov/2)):Math.max(short?1.15:1,1.75/a);
+  camera.reset(canvas,scene.far*far*units,[scene.target[0],scene.target[1]+(short?2.2:.4*tall),scene.target[2]+scene.tall[1]*tall].map(v=>v*units),fov,.5+scene.tall[2]*k,-.1-.9*k);
   framed=true; lastAspect=a; idle=0; wake();
 }
 function view(dt) {
