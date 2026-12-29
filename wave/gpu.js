@@ -1,4 +1,4 @@
-import * as code from './shaders.js?v=20261227g';
+import * as code from './shaders.js?v=20261229a';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
@@ -57,7 +57,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
 
   const halfUsage=halfStore?T|W:T|D;
   const phiBpr=(field[0]*2+255)&~255,foamBpr=(fine[0]*2+255)&~255;
-  const phiStage=halfStore?null:buffer(phiBpr*field[1]*field[2],STORAGE|COPY_SRC);
+  const phiStage=halfStore?null:buffer(phiBpr*field[1]*field[2],STORAGE|COPY_SRC|COPY_DST);
   const foamStage=halfStore?null:buffer(foamBpr*fine[1]*fine[2],STORAGE|COPY_SRC|COPY_DST);
   const slots=[0,1].map(()=>({
     k:-1,
@@ -65,12 +65,14 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     phi:tex(field,half,halfUsage),
     flow:tex(blocks,'rgba8snorm',T|D),
   }));
-  const fills=halfStore?new Int32Array(bricks+1):null,tableB=buffer((bricks+1)*4,STORAGE|COPY_DST);
-  let dataB=foamStage;
+  const fills=new Int32Array(bricks+1),tableB=buffer((bricks+1)*4,STORAGE|COPY_DST);
   const phi=tex(field,half,halfUsage),far=tex(blocks,'rg8uint',T|D),flow=tex(blocks,'rgba8snorm',T|W);
   const bendT=tex([n3,n3,n3*bodies],f32f?'rgba32float':'rgba16float',T|D);
   const foamT=tex(fine,half,halfUsage);
-  const cells=buffer((fine[0]*fine[1]*fine[2]+(halfStore?bricks:0))*4,STORAGE|COPY_DST);
+  const cellBytes=(fine[0]*fine[1]*fine[2]+(halfStore?bricks:0))*4;
+  const cells=phiStage??buffer(cellBytes,STORAGE|COPY_DST);
+  const coeffStorage=foamStage??cells;
+  let dataB=coeffStorage;
   const tiles=halfStore?buffer((1+2*bricks)*4,STORAGE|COPY_DST):null;
   const gatherArgs=halfStore?buffer(12,STORAGE|COPY_DST|GPUBufferUsage.INDIRECT):null;
   if(gatherArgs) dev.queue.writeBuffer(gatherArgs,0,new Uint32Array([0,32,1]));
@@ -199,10 +201,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const mixU32=new Uint32Array(8),mixF32=new Float32Array(mixU32.buffer);
   mixF32[1]=1/meta.fps; mixF32[2]=meta.voxel;
   const stepU32=new Uint32Array(8),stepF32=new Float32Array(stepU32.buffer);
-  const activeB=buffer((bricks+1)*4,STORAGE|COPY_DST),fillB=buffer((bricks+1)*4,STORAGE|COPY_DST);
-  const activeArr=new Uint32Array(bricks),fillArr=new Uint32Array(bricks);
+  const activeB=buffer((bricks+1)*4,STORAGE|COPY_DST),activeArr=new Uint32Array(bricks);
   const farBuf=new Uint8Array(bricks*2),phiState=new Int8Array(bricks),bfsQ=new Int32Array(bricks);
   const [BX,BY,BZ]=blocks,BXY=BX*BY;
+  const overlap=halfStore?0:Math.ceil(cellBytes/(phiBpr*field[1]*8))*BXY;
   function repairFar2(qLen) {
     for(let dir=0;dir<2;dir++) for(let h=0,t=qLen;h<t;) {
       const u=bfsQ[h++],nd=farBuf[u*2+dir]+1;
@@ -221,7 +223,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const mkStage=sz=>({buf:dev.createBuffer({size:sz,usage:MAP_WRITE|COPY_SRC,mappedAtCreation:true}),size:sz,mapped:true});
   const stageRing=[];
   const blendGroups=[0,1].map(i=>group(gBlend,buf(mixB),linear,slots[i].phi.createView(),slots[i^1].phi.createView(),
-    slots[i].flow.createView(),slots[i^1].flow.createView(),buf(activeB),buf(fillB),halfStore?phi.createView():buf(phiStage),flow.createView()));
+    slots[i].flow.createView(),slots[i^1].flow.createView(),buf(activeB),buf(tableB),halfStore?phi.createView():buf(phiStage),flow.createView()));
   const wet=buffer(4+bricks*4,STORAGE|COPY_DST);
   const foamG=group(gFoam,buf(stepB),buf(drops),buf(births),buf(cells),buf(seen),buf(aliveBits),buf(wet));
   const gatherG=group(pGather.getBindGroupLayout(0),buf(cells),halfStore?foamT.createView():buf(foamStage),...(halfStore?[buf(tiles)]:[]));
@@ -233,7 +235,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const mainG=group(gMain,skyT.createView(),wrap,foamT.createView(),landT.createView(),glowT.createView(),buf(damp));
   const dampG=group(gDamp,buf(damp));
 
-  let size=[0,0],targets,flip=0,head=0,hasLast=false,counter=0,still=0,fresh=4;
+  let size=[0,0],targets,flip=0,head=0,hasLast=false,counter=0,still=0,held=0,fresh=4;
   function resize(w,h,ow,oh) {
     if(canvas.width!==size[2]||canvas.height!==size[3]) still=0;
     if(!(Number.isFinite(w)&&Number.isFinite(h)&&Number.isFinite(ow)&&Number.isFinite(oh)&&w>0&&h>0&&ow>0&&oh>0)) return;
@@ -283,11 +285,11 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     }
     const tableBytes=table.byteLength;
     s.k=f.far2?f.k:-1; s.gen++; s.far2=f.far2; s.flags=f.flags; s.table=f.table; s.frame={pad:f.pad,pose:f.pose,bend:f.bend};
-    if(!dataB||f.coeff.byteLength>dataB.size) {
+    if(f.coeff.byteLength>dataB.size) {
       const old=dataB;
       dataB=buffer(Math.max(4,Math.ceil(f.coeff.byteLength*1.15/4)*4),STORAGE|COPY_DST);
       for(const slot of slots) slot.group=undefined;
-      if(old&&old!==foamStage) dev.queue.onSubmittedWorkDone().then(()=>old.destroy(),()=>{});
+      if(old!==coeffStorage) dev.queue.onSubmittedWorkDone().then(()=>old.destroy(),()=>{});
     }
     s.group??=group(pDecode.getBindGroupLayout(0),buf(wet),buf(tableB),buf(dataB),buf(rank),halfStore?s.phi.createView():buf(phiStage));
     const flowOff=(tableBytes+f.wet.byteLength+255)&~255,coeffOff=flowOff+flowBpr*blocks[1]*blocks[2];
@@ -335,7 +337,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     ?dev.queue.writeTexture({texture:bendT},src,{bytesPerRow:n3*16,rowsPerImage:n3},[n3,n3,n3*bodies])
     :dev.queue.writeTexture({texture:bendT},f32to16(src,bend16),{bytesPerRow:n3*8,rowsPerImage:n3},[n3,n3,n3*bodies]);
   const g=meta.gravity??0;
-  let farKey='',blendKey='',blendState='',lastActive=0,lastBendKey='',poseFullKey='';
+  let farKey='',blendKey='',blendState='',lastActive=0,lastFill=0,lastBendKey='',poseFullKey='';
   function bendMax(frame) {
     if(frame.bounds) return frame.bounds;
     const bounds=new Float32Array(bodies*3),stride=n3**3*4;
@@ -433,7 +435,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       activeGroup0=group0Mix;
       const bk=`${a.k}:${a.gen}:${b.k}:${b.gen}`,fk=`M:${bk}`,bs=`${bk}:${fEff}`;
       const needFar=!isWarm&&farKey!==fk,needBlend=blendState!==bs,needScan=needBlend&&blendKey!==bk;
-      let nFill=0;
+      let nFill=lastFill;
       if(needFar||needScan) {
         const a2=a.far2,b2=b.far2,at=a.table,bt=b.table,fa=a.flags,fb=b.flags;
         let na=0,nf=0,nq=0;
@@ -453,9 +455,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
               const st=at[i];
               if(phiState[i]!==st) {
                 phiState[i]=st;
-                fillArr[nf++]=(i<<1)|(st===-2?1:0);
+                fills[nf++]=(i<<1)|(st===-2?1:0);
               }
             }
+            if(i+1===overlap) lastFill=nf;
           }
         }
         if(needFar) {
@@ -466,7 +469,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         if(needScan) {
           blendKey=bk; lastActive=na; nFill=nf;
           if(na) dev.queue.writeBuffer(activeB,0,activeArr,0,na);
-          if(nf) dev.queue.writeBuffer(fillB,0,fillArr,0,nf);
+          if(nf) dev.queue.writeBuffer(tableB,0,fills,0,nf);
         }
       }
       if(needBlend) {
@@ -495,7 +498,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       dev.queue.writeBuffer(stepB,0,stepU32);
       if(n) dev.queue.writeBuffer(births,0,spawn.born);
       if(visible) {
-        enc.clearBuffer(cells);
+        enc.clearBuffer(cells,0,cellBytes);
         if(halfStore) {
           enc.clearBuffer(tiles,0,4);
           enc.clearBuffer(gatherArgs,0,4);
@@ -579,11 +582,12 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     scene[80]=+on; lastDamp=-1; slice=-1;
     still=0; hasLast=false;
   }
-  function render({k,f,dt,spawn,view,fade,frozen,measure}) {
+  function render({k,f,dt,spawn,view,fade,frozen,holding,measure}) {
     if(!targets||canvas.width<1||canvas.height<1) {still=0;return;}
     counter++;
     still=frozen?still+1:0;
-    if(still>=100) return;
+    held=holding&&hasLast?held+1:0;
+    if(still>=100||held>=100) return;
     const [w,h]=size,j=still>1?(still-2)%96+1:counter%32+1;
     const jx=halton(j,2)-.5,jy=halton(j,3)-.5;
     const tan=Math.tan(view.fov/2),tx=tan*w/h;
@@ -685,5 +689,5 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
       }).catch(()=>{reading=false;});
     }
   }
-  return {dev,errors,halfStore,load,has,reset,warm,resize,render,setUltra,redraw(){if(still>=100) still=98;},scene,get ms(){return ms;},get best(){return best;}};
+  return {dev,errors,halfStore,load,has,reset,warm,resize,render,setUltra,redraw(){held=0;if(still>=100) still=98;},scene,get ms(){return ms;},get best(){return best;}};
 }

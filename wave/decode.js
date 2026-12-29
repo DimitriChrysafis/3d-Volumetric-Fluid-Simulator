@@ -1,5 +1,5 @@
-let meta,gen=0,focus=0,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
-let misses=0;
+let meta,gen=0,focus=0,through=-1,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
+let misses=0,lookahead=5;
 const EMPTY=new Uint8Array(0),AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
 const D=new Int8Array(256*3);
@@ -121,10 +121,11 @@ function ahead(c) {
   more();
 }
 function more() {
-  if(!prefetch) return;
+  const count=prefetch?lookahead:through-focus+1;
+  if(count<=0) return;
   let room=4;
   for(const e of chunks.values()) if(e&&!e.done) room--;
-  for(let i=0;i<AHEAD&&room>0;i++) {
+  for(let i=0;i<count&&room>0;i++) {
     const k=(focus+i)%meta.chunks.length;
     if(chunks.has(k)) continue;
     room--;
@@ -145,11 +146,12 @@ function distances2(table,[X,Y,Z],yMin,yMax) {
   if(layerRow!==row||layer.length!==size) {
     layerRow=row;
     layer=new Uint8Array(size).fill(255);
-    sPrev=new Uint8Array(size);
-    sCur=new Uint8Array(size).fill(255);
+    sPrev=new Uint16Array(size);
+    sCur=new Uint16Array(size).fill(255);
   }
   const out=new Uint8Array(table.length*2).fill(255);
   if(yMin>yMax) return out;
+  sPrev.fill(255);
   for(let y=yMin;y<=yMax;y++) {
     for(let z=0;z<Z;z++) {
       let p=(z+1)*row+1,i=X*(y+Y*z),a=255,b=layer[p-row],left=255;
@@ -159,25 +161,39 @@ function distances2(table,[X,Y,Z],yMin,yMax) {
       }
     }
     for(let z=Z-1;z>=0;z--) {
-      let p=(z+1)*row+X,i=(X*(y+Y*z)+X-1)*2,a=255,b=layer[p+row],right=255;
+      let p=(z+1)*row+X,i=(X*(y+Y*z)+X-1)*2,a=255,b=layer[p+row],right=255,r0=255,r1=255;
       for(let x=X-1;x>=0;x--,p--,i-=2) {
         const c=layer[p-1+row];
-        out[i]=out[i+1]=layer[p]=right=Math.min(layer[p],1+Math.min(a,b,c,right)); a=b; b=c;
+        out[i+1]=layer[p]=right=Math.min(layer[p],1+Math.min(a,b,c,right)); a=b; b=c;
+        const v=Math.min(right,sPrev[p-row],sPrev[p],sPrev[p+row]);
+        out[i]=v;
+        sCur[p+1]=1+Math.min(r0,r1,v); r0=r1; r1=v;
       }
+      sCur[p+1]=1+Math.min(r0,r1);
     }
+    const tmp=sPrev; sPrev=sCur; sCur=tmp;
   }
   for(let dir=0;dir<2;dir++) {
-    sPrev.fill(255);
-    const start=dir?yMax:yMin,end=dir?-1:Y,step=dir?-1:1;
+    if(dir) sPrev.fill(255);
+    const start=dir?yMax:yMax+1,end=dir?-1:Y,step=dir?-1:1;
     for(let y=start;y!==end;y+=step) {
       for(let z=0;z<Z;z++) {
         let p=(z+1)*row+1,i=X*(y+Y*z)*2+dir,a=255,b=255;
-        for(let x=0;x<X;x++,p++,i+=2) {
+        const last=i+2*(X-1);
+        for(;i<last;p+=2,i+=4) {
+          const v=Math.min(out[i],sPrev[p-row],sPrev[p],sPrev[p+row]);
+          const w=Math.min(out[i+2],sPrev[p+1-row],sPrev[p+1],sPrev[p+1+row]);
+          out[i]=v; out[i+2]=w;
+          const m=1+Math.min(b,v);
+          sCur[p-1]=Math.min(m,1+a); sCur[p]=Math.min(m,1+w);
+          a=v; b=w;
+        }
+        if(i===last) {
           const v=Math.min(out[i],sPrev[p-row],sPrev[p],sPrev[p+row]);
           out[i]=v;
-          sCur[p-1]=Math.min(255,1+Math.min(a,b,v)); a=b; b=v;
+          sCur[p-1]=1+Math.min(a,b,v); a=b; b=v; p++;
         }
-        sCur[p-1]=Math.min(255,1+Math.min(a,b));
+        sCur[p-1]=1+Math.min(a,b);
       }
       const tmp=sPrev; sPrev=sCur; sCur=tmp;
     }
@@ -257,20 +273,22 @@ function decodeFrame({k,g,parts,warm}) {
   const signs=new Int8Array(sign.buffer,sign.byteOffset,sign.length),wet=new Uint32Array(nb+1);
   wet[0]=nb;
   const factor=meta.factor,f1=factor-1,wideNb=meta.wide*nb;
-  let yMin=Y,yMax=-1;
+  const rough=new Int32Array(nb);
+  let nr=0,yMin=Y,yMax=-1;
   for(let i=0,j=0;i<bricks;i++) {
     const v=signs[i];
     if(v===1) continue;
     if(v<0) table[i]=-1;
     else if(v===0||v===2) {
-      if(v===2) for(let c=0;c<10;c++) {
-        const l=c*nb+j,h=l+wideNb,u=coeff[l]|coeff[h]<<8,a=Math.imul(factor,u)+(-(u&1)&f1);
-        coeff[l]=a; coeff[h]=a>>8;
-      }
+      if(v===2) rough[nr++]=j;
       table[i]=j; wet[++j]=i;
       const y=((i/X)|0)%Y;
       if(y<yMin) yMin=y; if(y>yMax) yMax=y;
     }
+  }
+  for(let i=0;i<nr;i++) for(let c=0,l=rough[i];c<10;c++,l+=nb) {
+    const h=l+wideNb,u=coeff[l]|coeff[h]<<8,a=Math.imul(factor,u)+(-(u&1)&f1);
+    coeff[l]=a; coeff[h]=a>>8;
   }
   const width=meta.total-meta.wide;
   let cursor=0,j=0;
@@ -368,14 +386,18 @@ onmessage=({data})=>{
     const c=meta.table[data.preload][0];
     chunk(c).catch(()=>{});
     ahead(c);
+  } else if(!data.frames) {
+    if(data.expand) lookahead=AHEAD;
+    if(data.gen===gen) {prefetch=data.prefetch;more();}
   } else {
     if(data.prefetch!==undefined) prefetch=data.prefetch;
+    through=data.warmTo===undefined?-1:meta.table[data.warmTo+1][0];
     if(data.gen!==gen) {
       gen=data.gen; queue.length=0;
       wakeGen?.();
       if(data.frames.length) ahead(meta.table[data.frames[0]][0]);
     }
-    for(const k of data.frames) queue.push({k,warm:data.warm});
+    for(const k of data.frames) queue.push({k,warm:k<data.warmTo});
     drain();
   }
 };

@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261227g';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261227g';
-import { renderer } from './gpu.js?v=20261227g';
-import { timeline } from './timeline.js?v=20261227g';
+import { Camera } from '../camera.js?v=20261229a';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229a';
+import { renderer } from './gpu.js?v=20261229a';
+import { timeline } from './timeline.js?v=20261229a';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -75,10 +75,9 @@ for(const d of boot.msgs) onMsg(d);
 boot.msgs.length=0;
 const ready=boot.metaP.then(m=>{
   meta=m; meta.grain=128; meta.group||=30;
-  seek(Number(query.get('t'))||0);
-  if(pendingRestart) {pendingRestart=false;seek(0);}
-  if(warming.k===warming.to) want(warming.k,false,!settings.paused);
-  worker.postMessage({preload:warming.k,prefetch:!settings.paused});
+  seek(pendingRestart?0:Number(query.get('t'))||0);
+  pendingRestart=false;
+  worker.postMessage({preload:warming.k,prefetch:streaming()});
   return meta;
 });
 boot.shapesGzP.catch(failShapesOnce);
@@ -136,11 +135,15 @@ addEventListener('keydown',e=>{
   if(e.code==='KeyR') {if(meta) seek(0);else pendingRestart=true;}
 });
 
-function want(k,loaded=gpu?.has(k),prefetch=!settings.paused&&!scrub) {
+function streaming() {return !settings.paused&&!scrub&&!document.hidden;}
+function syncStream(expand=false) {
+  if(meta) worker.postMessage({gen,prefetch:streaming(),expand});
+}
+function want(k,loaded=gpu?.has(k)) {
   if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
   pending.add(k);
-  const request={gen,frames:[k],prefetch,warm:k<warming?.to};
-  if(chunk0Gate&&(k===0||pending.has(0))) chunk0Gate.then(()=>{if(!failed&&request.gen===gen&&pending.has(k)) worker.postMessage(request);});
+  const request={gen,frames:[k],prefetch:streaming(),warmTo:warming?.to};
+  if(chunk0Gate&&(k===0||pending.has(0))) chunk0Gate.then(()=>{if(!failed&&request.gen===gen&&pending.has(k)) worker.postMessage({...request,prefetch:streaming()});});
   else worker.postMessage(request);
 }
 function resize() {
@@ -193,6 +196,7 @@ function seek(v,lead=75) {
   gen++;
   cache.clear();
   pending.clear();
+  want(warming.k,false);
   idle=0; gov.reset(false); wake();
 }
 function drag(v) {scrub=true;goal=v;idle=0;wake();}
@@ -202,7 +206,7 @@ function release(v) {
   camera.focusCanvas();
 }
 function setPaused(v) {
-  settings.paused=v; hold();
+  settings.paused=v; hold(); syncStream();
   gui.pause?.updateDisplay();
   gui.time?.updateDisplay();
   if(!v) {frames=0;since=performance.now();gov.reset(false);wake();}
@@ -268,9 +272,9 @@ function stepFrame(now) {
     if(t+step>=duration()) {gpu.reset();t=shown=0;idle=0;}
   }
   const next=t+step,k=frame(next),needNext=(playing&&!firstOnly)||next*meta.fps-k>=1e-5;
-  want(k,undefined,playing);
-  if(playing||needNext) want(k+1,undefined,playing);
-  if(playing) for(let i=2;i<ahead;i++) want((k+i)%meta.frames,undefined,true);
+  want(k);
+  if(playing||needNext) want(k+1);
+  if(playing) for(let i=2;i<ahead;i++) want((k+i)%meta.frames);
   if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {hold();loading(true);return;}
   loading(firstOnly);
   let spawn;
@@ -285,7 +289,7 @@ function stepFrame(now) {
   if(panicNext>=0) applyAuto(panicNext);
   const eye=view(dt);
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
-  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved});
+  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,holding:firstOnly&&!moved});
   if(autoActive||(!playing&&!waiting.length)) {
     const subAt=autoActive&&inFlight===0?performance.now():0;
     const gRef=gpu;
@@ -391,8 +395,10 @@ try {
   const assetsDone=Promise.all([s.then(()=>{}),boot.shapesGzP.then(()=>{})]).catch(()=>{});
   Promise.all([ready,Promise.race([assetsDone,new Promise(r=>{prefTimer=setTimeout(r,1500);})])]).then(()=>{
     clearTimeout(prefTimer);
-    if(!failed&&!settings.paused&&!scrub&&(!warming||warming.k===warming.to)&&t===0) {
-      for(let i=1;i<4;i++) want(i,false,true);
+    if(failed) return;
+    syncStream(true);
+    if(streaming()&&(!warming||warming.k===warming.to)&&t===0) {
+      for(let i=1;i<4;i++) want(i,false);
     }
   }).catch(()=>{});
   const adapter=await boot.adapterP;
@@ -445,6 +451,7 @@ try {
     get fps() {return fps;},get time() {return t;},get size() {return [canvas.width,canvas.height,quality];},
   };
   const onWake=()=>{
+    syncStream();
     frames=0; since=performance.now(); inFlight=0; gov.reset(false);
     if(document.hidden) {stopRaf();return;}
     if(lost) {recover();return;}
@@ -454,5 +461,6 @@ try {
   document.addEventListener('resume',onWake);
   addEventListener('pageshow',e=>{if(e.persisted) onWake();});
   started=true;
-  if(!document.hidden) raf=requestAnimationFrame(now=>{lastTime=since=now;tick(now);});
+  if(document.hidden) syncStream();
+  else raf=requestAnimationFrame(now=>{lastTime=since=now;tick(now);});
 } catch(e) {if(e!==0) fail(e,{trySmall:sceneId!=='dambreak10'&&/memory/i.test(e?.message??'')});}
