@@ -212,12 +212,14 @@ int main(int argc,char** argv) { @autoreleasepool {
         return true;
     };
     const int cores=thread::hardware_concurrency();
-    vector<vector<Water>> parts(lattice.z);
+    vector<vector<Water>> parts(o.resume?0:lattice.z);
+    vector<size_t> sizes(lattice.z);
     {
         vector<thread> pool_;
         atomic<int> next=0;
         for(int t=0;t<cores;t++) pool_.emplace_back([&]{
             for(int k;(k=next++)<lattice.z;) {
+                size_t n=0;
                 mt19937 rng(k*7919+17);
                 uniform_real_distribution<float> r(-.27f,.27f);
                 for(int j=0;j<lattice.y;j++) for(int i=0;i<lattice.x;i++) {
@@ -225,17 +227,26 @@ int main(int argc,char** argv) { @autoreleasepool {
                     float top=level(x);
                     x.y-=gravity/(o.sound*o.sound)*x.y*(top-.5f*x.y);
                     if(!wet(x)) continue;
+                    if(o.resume) {n++;continue;}
                     float J=1-gravity*(top-x.y)/(o.sound*o.sound);
                     float3 c=(x/o.dx+wall)*2097152.f;
                     parts[k].push_back({(unsigned)c.x,(unsigned)c.y,(unsigned)c.z,J});
                 }
+                sizes[k]=o.resume?n:parts[k].size();
             }
         });
         for(auto& t:pool_) t.join();
     }
     size_t count=0;
-    for(auto& a:parts) count+=a.size();
+    for(auto n:sizes) count+=n;
     p.water=(unsigned)count;
+    Buffer pos[2]={alloc(count*sizeof(Water)),nil};
+    size_t at=0;
+    for(auto& a:parts) if(!a.empty()) {
+        memcpy((Water*)pos[0].contents+at,a.data(),a.size()*sizeof(Water));
+        at+=a.size();
+    }
+    vector<vector<Water>>().swap(parts);
     vector<Jelly> body;
     for(auto& b:bodies) {
         b.first=(unsigned)body.size();
@@ -254,9 +265,10 @@ int main(int argc,char** argv) { @autoreleasepool {
             body.push_back(s);
         }
         b.end=(unsigned)body.size();
-        vector<float> height;
-        for(unsigned i=b.first;i<b.end;i++) height.push_back(body[i].rest.y);
         if(b.weight>1) continue;
+        vector<float> height;
+        height.reserve(b.end-b.first);
+        for(unsigned i=b.first;i<b.end;i++) height.push_back(body[i].rest.y);
         auto keel=height.begin()+height.size()*(b.shape==2?15:18)/100;
         nth_element(height.begin(),keel,height.end());
         for(unsigned i=b.first;i<b.end;i++) if(body[i].rest.y<*keel) body[i].v.w=1.5f;
@@ -276,8 +288,11 @@ int main(int argc,char** argv) { @autoreleasepool {
     const size_t jellyCount=body.size();
     Buffer jelly=alloc(jellyCount*sizeof(Jelly));
     if(jellyCount) memcpy(jelly.contents,body.data(),jelly.length);
+    vector<Jelly>().swap(body);
+    auto seed=(const Jelly*)jelly.contents;
     const float knot=1.5f;
-    vector<Tie> tie(jellyCount);
+    Buffer ties=alloc(jellyCount*sizeof(Tie));
+    auto tie=(Tie*)ties.contents;
     vector<float4> still;
     for(size_t k=0;k<bodies.size();k++) {
         auto& b=bodies[k];
@@ -293,11 +308,11 @@ int main(int argc,char** argv) { @autoreleasepool {
                     simd_make_float3(s[x].x*w[y].y*w[z].z,w[x].x*s[y].y*w[z].z,w[x].x*w[y].y*s[z].z));
             }
         };
-        auto cells=[&](unsigned i){return body[i].rest.xyz*b.size/o.dx;};
+        auto cells=[&](unsigned i){return seed[i].rest.xyz*b.size/o.dx;};
         for(unsigned i=b.first;i<b.end;i++) {
             tie[i].at=simd_make_float4((cells(i)+r)/knot+2,.15f);
             tie[i].grid=simd_make_uint4(base,n,n,(unsigned)k);
-            each(i,[&](float4& v,float w,float3){v+=simd_make_float4(cells(i),1)*(w*body[i].v.w);});
+            each(i,[&](float4& v,float w,float3){v+=simd_make_float4(cells(i),1)*(w*seed[i].v.w);});
         }
         for(unsigned i=b.first;i<b.end;i++) {
             float3x3 D=simd_diagonal_matrix(simd_make_float3(.15f,.15f,.15f));
@@ -308,26 +323,21 @@ int main(int argc,char** argv) { @autoreleasepool {
         }
     }
     const size_t knots=max<size_t>(still.size(),1);
-    Buffer ties=alloc(jellyCount*sizeof(Tie)),mean=alloc(knots*16),force=alloc(knots*16),mass=alloc(knots*4),rigid=alloc(bodies.size()*sizeof(Rigid));
+    Buffer mass=alloc(knots*4),rigid=alloc(bodies.size()*sizeof(Rigid));
     const size_t packed=((size_t)p.packs.x*p.packs.y*p.packs.z*p.packs.w+3)/4;
-    Buffer packs=alloc(packed*16),ball=alloc(sizeof(Ball)),sums=alloc(32);
+    Buffer ball=alloc(sizeof(Ball)),sums=alloc(32);
     memset(sums.contents,0,32);
     p.ball=~0u;
     for(auto& b:bodies) if(b.shape==3) {
         p.ball=(unsigned)(&b-&bodies[0]);
-        *(Ball*)ball.contents={.center=simd_make_float4(b.at/o.dx+wall,0),.v=simd_make_float4(b.v*p.dt/o.dx,0),.turn=body[b.first].turn,
+        *(Ball*)ball.contents={.center=simd_make_float4(b.at/o.dx+wall,0),.v=simd_make_float4(b.v*p.dt/o.dx,0),.turn=seed[b.first].turn,
             .radius=.5f*b.size/o.dx,.scale=b.size/o.dx,.mass=float(b.end-b.first),.first=b.first};
     }
-    memcpy(ties.contents,tie.data(),jellyCount*sizeof(Tie));
     for(size_t i=0;i<still.size();i++) ((float*)mass.contents)[i]=still[i].w;
-    vector<Tie>().swap(tie);
     vector<float4>().swap(still);
-    vector<Jelly>().swap(body);
-    Buffer pos[2],motion[2];
-    for(int i=0;i<2;i++) {pos[i]=alloc(count*sizeof(Water));motion[i]=alloc(count*sizeof(Motion));}
-    {
-        size_t at=0;
-        for(auto& a:parts) {memcpy((Water*)pos[0].contents+at,a.data(),a.size()*sizeof(Water));at+=a.size();vector<Water>().swap(a);}
+    pos[1]=alloc(count*sizeof(Water));
+    Buffer motion[2]={alloc(count*sizeof(Motion)),alloc(count*sizeof(Motion))};
+    if(!o.resume) {
         auto m=(Motion*)motion[0].contents;
         for(size_t i=0;i<count;i++) {m[i]={};m[i].c[4]=0x3c000000;}
     }
@@ -341,13 +351,23 @@ int main(int argc,char** argv) { @autoreleasepool {
     const unsigned maxBricks=(unsigned)min<size_t>(bricks,140000),maxBirths=400000;
     static_assert(flowLanes*16<=512*2);
     Slice coeff(grid),low(grid,voxels*2);
-    Buffer bornCount=alloc(16),born=alloc(maxBirths*sizeof(Birth));
+    Buffer bornCount=alloc(16);
+    Buffer packStore=packed*16>motion[0].length?alloc(packed*16):nil;
+    const size_t stride=(knots*16+255)&~size_t(255);
+    Buffer meanStore=2*stride>pos[0].length?alloc(knots*16):nil;
+    Buffer forceStore=meanStore?alloc(knots*16):nil;
+    const unsigned bornCap=o.save?maxBirths:0;
+    const size_t bornBytes=max(1u,bornCap)*sizeof(Birth);
+    Buffer bornStore=bornBytes>pos[0].length?alloc(bornBytes):nil;
 
     printf("water %zu jelly %zu cells %ux%ux%u field %ux%ux%u steps/frame %d dt %.3g cfl %.3f memory %.2f GB\n",count,jellyCount,
         p.cells.x,p.cells.y,p.cells.z,p.field.x,p.field.y,p.field.z,per,p.dt,p.cfl,device.currentAllocatedSize/1e9);
     fflush(stdout);
 
     int cur=0;
+    bool hasPacks=false;
+    auto packs=[&]{return packStore?packStore:motion[1-cur];};
+    auto born=[&]{return bornStore?bornStore:pos[1-cur];};
     unsigned nJobs=0,nWide=0;
     id<MTLCommandBuffer> cmd=nil;
     id<MTLComputeCommandEncoder> enc=nil;
@@ -402,7 +422,7 @@ int main(int argc,char** argv) { @autoreleasepool {
             at+=n;
         }
         auto q=(Jelly*)jelly.contents;
-        auto pack=(float*)packs.contents;
+        auto pack=(float*)packs().contents;
         const size_t hop[3]={p.packs.w,(size_t)p.packs.w*p.packs.x,(size_t)p.packs.w*p.packs.x*p.packs.y};
         for(size_t i=0;i<bodies.size();i++) {
             auto& b=bodies[i];
@@ -414,7 +434,7 @@ int main(int argc,char** argv) { @autoreleasepool {
             unsigned tested=0;
             for(unsigned k=b.first;k<b.end;k+=7) {float w=q[k].v.w;m+=w;x+=w*(q[k].x.xyz-r.anchor.xyz);v+=w*q[k].v.xyz;}
             x=x/m+r.anchor.xyz;v/=m;
-            for(unsigned k=b.first;k<min(b.end,p.jelly);k+=7) {
+            if(hasPacks) for(unsigned k=b.first;k<min(b.end,p.jelly);k+=7) {
                 float3 g=q[k].x.xyz*p.pack+1.5f;
                 float* n=pack+(size_t)(g.x+.5f)*hop[0]+(size_t)(g.y+.5f)*hop[1]+(size_t)(g.z+.5f)*hop[2];
                 auto other=[&](const float* a){return a[p.packs.w-1]-a[i];};
@@ -489,16 +509,18 @@ int main(int argc,char** argv) { @autoreleasepool {
         [enc setThreadgroupMemoryLength:7*tile*4 atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(nJobs,1,1) threadsPerThreadgroup:T];
         if(p.jelly) {
+            Slice mean(meanStore?meanStore:pos[1-cur]),force(forceStore?forceStore:pos[1-cur],forceStore?0:stride);
             bind("knotClear",{mean,force},false);run(knots);
             bind("knotGather",{jelly,ties,mean,rigid},false);run(p.jelly);
             bind("jellyStress",{jelly,ties,mean,mass,force,rigid});run(p.jelly);
-            bind("packClear",{packs},false);run(packed);
-            bind("packJelly",{jelly,ties,packs});run(p.jelly);
-            bind("jellyP2G",{jelly,grid,ties,force,mass,packs});run(p.jelly);
+            bind("packClear",{packs()},false);run(packed);
+            bind("packJelly",{jelly,ties,packs()});run(p.jelly);
+            bind("jellyP2G",{jelly,grid,ties,force,mass,packs()});run(p.jelly);
         }
+        hasPacks=p.jelly>0;
         bind("solve",{grid,wide});
         [enc dispatchThreadgroups:MTLSizeMake(nWide,1,1) threadsPerThreadgroup:B];
-        bind("g2p",{pos[cur],motion[cur],grid,jobs,packs});
+        bind("g2p",{pos[cur],motion[cur],grid,jobs,packs()});
         [enc setThreadgroupMemoryLength:tile*16 atIndex:0];
         [enc setThreadgroupMemoryLength:tile*8 atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(nJobs,1,1) threadsPerThreadgroup:T];
@@ -592,9 +614,9 @@ int main(int argc,char** argv) { @autoreleasepool {
         float4 rate=simd_make_float4(o.spray,o.foam,o.shear,0)*simd_make_float4(powf(.03f/o.dx,-3)*8,powf(.03f/o.dx,-3)*8,1,1);
         rate.x=min(rate.x,1.f);
         p.seed=frame+1;
-        int n=bind("births",{pos[cur],motion[cur],done,bornCount,born});
+        int n=bind("births",{pos[cur],motion[cur],done,bornCount,born()});
         [enc setBytes:&rate length:16 atIndex:n];
-        [enc setBytes:&maxBirths length:4 atIndex:n+1];
+        [enc setBytes:&bornCap length:4 atIndex:n+1];
         run(p.water);
         if(o.save) {
             bind("clearField",{grid},false);run(bricks*flowLanes);
@@ -635,7 +657,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         for(size_t i=0;i<bricks;i++) if(s[i*4]>0) for(int a=0;a<3;a++)
             v[i*3+a]=(int16_t)clamp(lroundf(float(s[i*4+1+a])/s[i*4]/32.f/p.dt*o.dx*1000),-32767l,32767l);
         put(v.data(),v.size()*2);
-        put(born.contents,births*sizeof(Birth));
+        put(born().contents,births*sizeof(Birth));
         for(auto& b:bodies) {
             auto q=(Jelly*)jelly.contents;
             const float count=b.end-b.first;
