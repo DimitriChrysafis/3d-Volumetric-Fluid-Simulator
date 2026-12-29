@@ -92,7 +92,7 @@ def quantize(c, i):
     q = np.rint(r)
     q[4:] = np.sign(r[4:])*np.floor(np.abs(r[4:])+.26)
     q[wide:, np.min(np.abs(phi), axis=1)>.45] = 0
-    q = q.T.copy()
+    q = np.ascontiguousarray(q.T)
     penalty = (.12 if i else .1125)*1.12*step**2
     refine(len(q), total, 4 if i else 2, ctypes.c_float(penalty), *[ctypes.c_void_p(x.ctypes.data) for x in (basis[i], phi, q)])
     if np.abs(q[:, wide:]).max(initial=0) > 127 or np.abs(q[:, :wide]).max(initial=0) > (32767//factor if i else 32767):
@@ -134,13 +134,16 @@ def compress(data):
 
 def roughness(c):
     c[harmonics] -= weights*c[axes]
-    return np.sum(c[4:]**2, axis=0) > 2.8**2
+    c[4:] *= c[4:]
+    return np.sum(c[4:], axis=0) > 2.8**2
 
 
 def pack(k):
     with open(source/'frames.raw', 'rb') as f:
-        f.seek(index[k][0])
-        raw = zlib.decompress(f.read(index[k][1])[8:])
+        offset, length = index[k]
+        f.seek(offset)
+        size = int.from_bytes(f.read(8), 'little')
+        raw = zlib.decompress(f.read(max(0, length-8)), bufsize=min(size, 64 << 20))
     nb, births, bricks, lattice, bodies = struct.unpack('5I', raw[:20])
     at = 24
     sign = np.frombuffer(raw, 'i1', bricks, at).copy(); at += bricks
@@ -156,14 +159,14 @@ def pack(k):
     if not np.array_equal(ids, np.flatnonzero(sign == 0)):
         raise ValueError('Inconsistent brick order')
     c = np.frombuffer(raw, '<i2', nb*512, at).reshape(512, nb)
-    rough = roughness(c[:total].astype('f')*meta['step'])
+    rough = roughness(np.multiply(c[:total], meta['step'], dtype='f'))
     sign[ids[rough]] = 2
     q = np.empty((total, nb), 'i2')
     for i, mask in enumerate((~rough, rough)):
         cols = np.flatnonzero(mask)
         for start in range(0, len(cols), 512):
             batch = cols[start:start+512]
-            q[:, batch] = quantize(c[:, batch].astype('f')*meta['step'], i)
+            q[:, batch] = quantize(np.multiply(c[:, batch], meta['step'], dtype='f'), i)
     runs, high = sparse(q[wide:])
     birth = birth[np.random.default_rng(k).choice(births, min(births, born), replace=False)]
     x = np.clip(birth[:, :3]/span*1024, 0, 1023).astype('u4') & 1022
