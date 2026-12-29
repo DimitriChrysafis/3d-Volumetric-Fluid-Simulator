@@ -14,24 +14,32 @@ async function decodeShapes(gz) {
   const ds=new DecompressionStream('gzip'),w=ds.writable.getWriter();
   w.write(gz).catch(()=>{}); w.close().catch(()=>{});
   const bytes=new Uint8Array(await new Response(ds.readable).arrayBuffer()),row=128;
-  const pad=row+1,slice=pad*pad,vol=row**3,count=bytes.length/vol|0,n=count*vol;
+  const slice=row*row,vol=row**3,count=bytes.length/vol|0,n=count*vol;
   const bad=()=>Error('The shape file is damaged');
   if(!count||((bytes.length-n)&1)) throw bad();
   const deltas=new Int8Array(bytes.buffer,0,n),esc=new Int16Array(bytes.buffer,n);
   const u16=new Uint16Array(n),lut=new Uint16Array(1639);
   for(let v=-819;v<=819;v++) lut[v+819]=f16(v);
-  let prev=new Int16Array(slice),cur=new Int16Array(slice),ep=0;
+  const prev=new Int16Array(slice),above=new Int16Array(row),words=new Uint32Array(bytes.buffer,0,n/4);
+  let ep=0;
   for(let at=0;at<n;prev.fill(0)) for(let z=0;z<row;z++) {
-    const p0=prev,c0=cur;
-    for(let y=1;y<=row;y++) for(let q=y*pad+1,v=0,prevCol=0,x=0;x<row;x++,q++,at++) {
-      const col=c0[q-pad]+p0[q]-p0[q-pad],p=Math.max(-819,Math.min(819,v+col-prevCol));
-      prevCol=col;
-      const d=deltas[at];
-      v=d===-128?(ep<esc.length?p+esc[ep++]:999):p+d;
-      if(v<-819||v>819) throw bad();
-      c0[q]=v; u16[at]=lut[v+819];
+    above.fill(0);
+    let q=0;
+    if(z) {
+      const start=at/4,end=start+slice/4;
+      let i=start;
+      while(i<end&&!(words[i]|words[i+1]|words[i+2]|words[i+3])) i+=4;
+      q=((i-start)*4)&-row;
+      if(q) u16.copyWithin(at,at-slice,at-slice+q);
+      at+=q;
     }
-    prev=c0; cur=p0;
+    for(;q<slice;) for(let x=0,r=0;x<row;x++,q++,at++) {
+      const last=prev[q],col=last+above[x],p=Math.max(-819,Math.min(819,r+col));
+      const d=deltas[at],v=d===-128?(ep<esc.length?p+esc[ep++]:999):p+d;
+      if(v<-819||v>819) throw bad();
+      above[x]=v-last; r=v-col;
+      prev[q]=v; u16[at]=lut[v+819];
+    }
   }
   if(ep!==esc.length) throw bad();
   const reachNorm=Array.from({length:count},(_,s)=>{
@@ -145,23 +153,33 @@ function more(trim=false) {
   if(trim) {
     clearTimeout(retryTimer); retryTimer=0;
     const keep=new Set(queue.map(q=>meta.table[q.k][0]));
+    if(reading!==undefined) keep.add(reading);
     let left=4;
-    for(let i=0;i<count&&left;i++) {
+    if(through>=focus) {
+      const head=[...keep].find(k=>!chunks.get(k)?.done)??focus;
+      if(!chunks.has(head)) left--;
+      for(const [i,e] of chunks) if(e&&!e.done&&(i<0||keep.has(i))) left--;
+      for(let i=focus;i<=through&&left>0;i++) {
+        const e=chunks.get(i);
+        if(e&&!e.done&&!keep.has(i)) {keep.add(i);left--;}
+      }
+    } else for(let i=0;i<count&&left;i++) {
       const k=(focus+i)%n;
       if(!chunks.get(k)?.done) {keep.add(k);left--;}
     }
-    drop((i,e)=>i>=0&&!e.done&&i!==reading&&!keep.has(i));
+    drop((i,e)=>i>=0&&!e.done&&!keep.has(i));
   }
   if(count<=0) return;
+  const g=gen;
   let room=4;
   for(const e of chunks.values()) if(e&&!e.done) room--;
   for(let i=0;i<count&&room>0;i++) {
     const k=(focus+i)%n;
     if(chunks.has(k)) continue;
     room--;
-    chunk(k).then(()=>{misses=0;more();},e=>{
+    chunk(k).then(()=>{if(g===gen) misses=0;more();},e=>{
       if(e?.name==='AbortError') return;
-      if(++misses>5) postMessage({gen,error:e.message});
+      if(g===gen&&++misses>5) postMessage({gen,error:e.message});
       else if(!retryTimer) retryTimer=setTimeout(()=>{retryTimer=0;more();},1000);
     });
   }
@@ -301,14 +319,7 @@ function decodeFrame({k,g,parts,warm}) {
   const [,births,total]=new Uint32Array(head,0,3);
   const pad=new Float32Array(head,12,1)[0],pose=new Float32Array(head,16);
   const bricks=dims[0]*dims[1]*dims[2];
-  const n=meta.bend**3,half=warm?0:s.length/2;
-  const bend=new Float32Array(warm?0:n*4*meta.bodies.length);
-  if(!warm) meta.bodies.forEach((_,b)=>{
-    for(let a=0;a<3;a++) for(let i=0;i<n;i++) {
-      const j=(b*3+a)*n+i;
-      bend[(b*n+i)*4+a]=zig(s[j]|s[half+j]<<8)*40/20000;
-    }
-  });
+  const bend=new Uint8Array(warm?0:s);
   const [X,Y,Z]=dims,stride=X*Y;
   const table=new Int8Array(bricks).fill(-2);
   const signs=new Int8Array(sign.buffer,sign.byteOffset,sign.length),wet=new Uint32Array(nb+1);

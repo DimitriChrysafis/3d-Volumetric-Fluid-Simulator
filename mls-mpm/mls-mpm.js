@@ -1,5 +1,5 @@
-import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261229c';
-import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261229c';
+import { FIXED_POINT_MULTIPLIER, f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261229d';
+import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261229d';
 
 const BRICK_MAP_WORDS = 35964;
 const BRICK_MAX_POOL = 24576;

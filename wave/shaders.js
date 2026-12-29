@@ -670,7 +670,7 @@ export const mark=([x,y,z])=>`
   }
 }`;
 export const gather=(half,fine,stride)=>`
-@group(0) @binding(0) var<storage,read> cells:array<u32>;
+@group(0) @binding(0) var<storage,${half?"read":"read_write"}> cells:array<u32>;
 fn smoothCell(g:vec3u,n:vec3u)->f32 {
   let nx=n.x;
   let nxy=nx*n.y;
@@ -893,23 +893,27 @@ ${!p?`
   let k=select(U.keep,(-U.keep)*(1.0-0.55*smoothstep(0.15,0.55,abs(v-old)/(0.35+max(v,old)))),U.keep<0.0);
   textureStore(glowOut,g,vec4f(mix(v,old,k),0,0,0));
 }`:`
+@group(0) @binding(5) var landPrev:texture_2d<f32>;
+@group(0) @binding(6) var glowPrev:texture_3d<f32>;
 @compute @workgroup_size(8,8) fn ground(@builtin(global_invocation_id) g:vec3u) {
   let n=vec2u(${p.LX}u,${p.LZ}u);
   if(g.x>=${p.LX>>1}u||g.y>=n.y) {return;}
-  let v=vec2f(landAt(vec2u(g.x*2u,g.y),n),landAt(vec2u(g.x*2u+1u,g.y),n));
-  let dst=g.x+g.y*${p.landStride}u;
-  let prev=select(vec2f(0.0),unpack2x16float(landOut[dst]),U.keep!=0.0);
+  let x2=g.x*2u;
+  let v=vec2f(landAt(vec2u(x2,g.y),n),landAt(vec2u(x2+1u,g.y),n));
+  var prev=vec2f(0.0);
+  if(U.keep!=0.0) {prev=vec2f(textureLoad(landPrev,vec2u(x2,g.y),0).r,textureLoad(landPrev,vec2u(x2+1u,g.y),0).r);}
   let k=select(vec2f(U.keep),(-U.keep)*(1.0-0.85*smoothstep(vec2f(0.10),vec2f(0.45),abs(v-prev)/(0.45+max(v,prev)))),U.keep<0.0);
-  landOut[dst]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
+  landOut[g.x+g.y*${p.landStride}u]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
 }
 @compute @workgroup_size(4,4,4) fn volume(@builtin(global_invocation_id) g:vec3u) {
   let n=vec3u(${p.G[0]}u,${p.G[1]}u,${p.G[2]}u);
   if(g.x>=${p.G[0]>>1}u||g.y>=n.y||g.z>=n.z) {return;}
-  let v=vec2f(glowAt(vec3u(g.x*2u,g.y,g.z),n),glowAt(vec3u(g.x*2u+1u,g.y,g.z),n));
-  let dst=g.x+(g.y+n.y*g.z)*${p.glowStride}u;
-  let prev=select(vec2f(0.0),unpack2x16float(glowOut[dst]),U.keep!=0.0);
+  let x2=g.x*2u;
+  let v=vec2f(glowAt(vec3u(x2,g.y,g.z),n),glowAt(vec3u(x2+1u,g.y,g.z),n));
+  var prev=vec2f(0.0);
+  if(U.keep!=0.0) {prev=vec2f(textureLoad(glowPrev,vec3u(x2,g.y,g.z),0).r,textureLoad(glowPrev,vec3u(x2+1u,g.y,g.z),0).r);}
   let k=select(vec2f(U.keep),(-U.keep)*(1.0-0.55*smoothstep(vec2f(0.15),vec2f(0.55),abs(v-prev)/(0.35+max(v,prev)))),U.keep<0.0);
-  glowOut[dst]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
+  glowOut[g.x+(g.y+n.y*g.z)*${p.glowStride}u]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
 }`}`;
 
 const makeShading=fast=>`
