@@ -552,7 +552,7 @@ int main(int argc,char** argv) { @autoreleasepool {
     }
     deque<future<vector<uint8_t>>> writing;
     auto drain=[&](size_t keep) {
-        while(writing.size()>keep) {
+        while(writing.size()>keep||(!writing.empty()&&writing.front().wait_for(chrono::seconds(0))==future_status::ready)) {
             auto data=writing.front().get();
             writing.pop_front();
             file.write((char*)data.data(),data.size());
@@ -562,6 +562,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         }
     };
 
+    const int frames=(int)lround(o.seconds*o.fps);
     const float dctStep=.03125f;
     auto surface=[&](int frame) {
         auto pick=(unsigned*)picked.contents;
@@ -604,7 +605,7 @@ int main(int argc,char** argv) { @autoreleasepool {
             [enc setThreadgroupMemoryLength:2048 atIndex:0];
             [enc dispatchThreadgroupsWithIndirectBuffer:picked indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(512,1,1)];
         }
-        count_();
+        if(frame<frames) count_();
         finish(true);
         unsigned nb=pick[0];
         if(nb>maxBricks) throw runtime_error("Too many surface bricks "+to_string(nb));
@@ -619,10 +620,11 @@ int main(int argc,char** argv) { @autoreleasepool {
     });
     const int L=12;
     auto save=[&](unsigned nb) {
+        drain(cores/2);
         unsigned births=min(((unsigned*)bornCount.contents)[0],maxBirths);
         vector<uint8_t> raw;
         auto put=[&](const void* d,size_t n){raw.insert(raw.end(),(const uint8_t*)d,(const uint8_t*)d+n);};
-        raw.reserve(1030ull*nb+bricks*7+births*32+100000);
+        raw.reserve(24+1028ull*nb+bricks*7+births*sizeof(Birth)+bodies.size()*(60+6*L*L*L));
         unsigned head[5]={nb,births,(unsigned)bricks,(unsigned)L,(unsigned)bodies.size()};
         put(head,20);
         float pad=(p.pad-wall)*o.dx;
@@ -691,9 +693,8 @@ int main(int argc,char** argv) { @autoreleasepool {
         vector<unsigned> list(nb);
         for(unsigned i=0;i<nb;i++) list[i]=keys[i].first;
         put(list.data(),nb*4ull);
-        vector<int16_t> c(nb*512ull);
-        memcpy(c.data(),coeff.data(),c.size()*2);
-        drain(cores/2);
+        auto src=(const int16_t*)coeff.data();
+        vector<int16_t> c(src,src+nb*512ull);
         writing.push_back(async(launch::async,[raw=std::move(raw),keys=std::move(keys),c=std::move(c),&order]() mutable {
             size_t n=keys.size(),at=raw.size();
             raw.resize(at+n*1024);
@@ -718,11 +719,8 @@ int main(int argc,char** argv) { @autoreleasepool {
     };
 
     auto start=Clock::now();
-    const int frames=(int)lround(o.seconds*o.fps);
     const int batch=max(1,min(12,(int)(6.6e8/count)));
-    begin();
-    count_();
-    finish(true);
+    if(first&&first<=frames) {begin();count_();finish(true);}
     for(int frame=first;frame<=frames;frame++) @autoreleasepool {
         if(frame) {
             const int every=o.every;

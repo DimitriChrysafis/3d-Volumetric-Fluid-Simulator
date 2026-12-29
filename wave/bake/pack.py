@@ -101,12 +101,14 @@ def quantize(c, i):
 
 
 def sparse(q):
-    v = q.T.astype('i1', order='C').ravel()
+    v = np.ascontiguousarray(q.T, dtype='i1').ravel()
     i = np.flatnonzero(v)
     gaps = np.diff(i, prepend=-1)-1
-    at = np.arange(len(i))+np.cumsum(gaps//255)
-    runs = np.full(len(i)+(gaps//255).sum(), 255, 'u1')
-    runs[at] = gaps%255
+    runs = gaps.astype('u1')
+    long = np.flatnonzero(gaps >= 255)
+    if long.size:
+        counts, runs[long] = np.divmod(gaps[long], 255)
+        runs = np.insert(runs, np.repeat(long, counts), 255)
     return runs.tobytes(), v[i].tobytes()
 
 
@@ -162,16 +164,21 @@ def pack(k):
     if not np.array_equal(ids, np.flatnonzero(sign == 0)):
         raise ValueError('Inconsistent brick order')
     c = np.frombuffer(raw, '<i2', nb*512, at).reshape(512, nb)
-    rough = roughness(np.multiply(c[:total], meta['step'], dtype='f'))
+    groups = np.array_split(c[:total], max(1, (nb+511)//512), axis=1)
+    rough = np.concatenate([roughness(np.multiply(a, meta['step'], dtype='f')) for a in groups])
     sign[ids[rough]] = 2
-    q = np.empty((total, nb), 'i2')
+    low = np.empty((wide, nb), 'i2')
+    tail = np.empty((total-wide, nb), 'i1', order='F')
     chunk = 224
     for i, mask in enumerate((~rough, rough)):
         cols = np.flatnonzero(mask)
         for start in range(0, len(cols), chunk):
             batch = cols[start:start+chunk]
-            q[:, batch] = quantize(np.multiply(c[:, batch], meta['step'], dtype='f'), i)
-    runs, high = sparse(q[wide:])
+            q = quantize(np.multiply(c[:, batch], meta['step'], dtype='f'), i)
+            low[:, batch] = q[:wide]
+            tail[:, batch] = q[wide:]
+    runs, high = sparse(tail)
+    del tail
     birth = birth[np.random.default_rng(k).choice(births, min(births, born), replace=False)]
     x = np.clip(birth[:, :3]/span*1024, 0, 1023).astype('u4') & 1022
     code = interleave(x[:, 0]) | interleave(x[:, 1]) << 1 | interleave(x[:, 2]) << 2
@@ -183,7 +190,7 @@ def pack(k):
         planes(soft, 2),
         runs,
         planes(np.diff(code[o], prepend=0).astype('u4'), 4)+speed.tobytes()+birth[o, 3].astype('u1').tobytes(),
-        planes(zigzag(q[:wide].astype('i4')), 2),
+        planes(zigzag(low.astype('i4')), 2),
         high,
         spread(vel),
         sign,
