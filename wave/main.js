@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261229a';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229a';
-import { renderer } from './gpu.js?v=20261229a';
-import { timeline } from './timeline.js?v=20261229a';
+import { Camera } from '../camera.js?v=20261229b';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229b';
+import { renderer } from './gpu.js?v=20261229b';
+import { timeline } from './timeline.js?v=20261229b';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -28,11 +28,11 @@ const settings={
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
 let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0,gate=0;
-let line,gui={},moved=true,prefTimer,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
+let line,gui={},moved=true,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
 let gateTimer,gateDone=false,pendingRestart=false;
 function cancelBoot() {
-  clearTimeout(gateTimer); clearTimeout(prefTimer);
+  clearTimeout(gateTimer);
   boot.dead=true;boot.chunk0Stop?.abort();
   failShapesOnce(Error('cancelled'));
 }
@@ -63,7 +63,8 @@ let shapesMsg=new Promise((resolve,reject)=>{onShapes=resolve;failShapes=reject;
 shapesMsg.catch(()=>{});
 function failShapesOnce(e) { const r=failShapes;onShapes=failShapes=null;r?.(e); }
 const onMsg=data=>{
-  if(data.part!==undefined) loader.got(data.part,data.got);
+  if(data.firstReady) boot.chunk0Stop?.abort();
+  else if(data.part!==undefined) loader.got(data.part,data.got);
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
   else if('shapesError' in data) failShapesOnce(Error(data.shapesError));
   else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; fail(Error(data.error||'Decode failed'));}
@@ -77,7 +78,6 @@ const ready=boot.metaP.then(m=>{
   meta=m; meta.grain=128; meta.group||=30;
   seek(pendingRestart?0:Number(query.get('t'))||0);
   pendingRestart=false;
-  worker.postMessage({preload:warming.k,prefetch:streaming()});
   return meta;
 });
 boot.shapesGzP.catch(failShapesOnce);
@@ -142,7 +142,7 @@ function syncStream(expand=false) {
 function want(k,loaded=gpu?.has(k)) {
   if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
   pending.add(k);
-  const request={gen,frames:[k],prefetch:streaming(),warmTo:warming?.to};
+  const request={gen,frames:[k],prefetch:streaming(),warmTo:warming&&warming.k<warming.to?warming.to:undefined};
   if(chunk0Gate&&(k===0||pending.has(0))) chunk0Gate.then(()=>{if(!failed&&request.gen===gen&&pending.has(k)) worker.postMessage({...request,prefetch:streaming()});});
   else worker.postMessage(request);
 }
@@ -392,13 +392,12 @@ try {
   let s=skyP;
   skyP=null;
   let shapesReady=Promise.all([ready,shapesMsg]).then(([m,sh])=>{m.reach=sh.reachNorm.map(r=>r*2*m.half*1.12+.02);return sh.shapes;});
-  const assetsDone=Promise.all([s.then(()=>{}),boot.shapesGzP.then(()=>{})]).catch(()=>{});
-  Promise.all([ready,Promise.race([assetsDone,new Promise(r=>{prefTimer=setTimeout(r,1500);})])]).then(()=>{
-    clearTimeout(prefTimer);
-    if(failed) return;
+  Promise.all([ready,boot.adapterP,boot.skyFile,boot.shapesGzP]).then(([,a])=>{
+    if(!a||failed||boot.hardFail) return;
     syncStream(true);
     if(streaming()&&(!warming||warming.k===warming.to)&&t===0) {
-      for(let i=1;i<4;i++) want(i,false);
+      const ahead=boot.small||pointer.matches?6:14;
+      for(let i=1;i<ahead;i++) want(i,false);
     }
   }).catch(()=>{});
   const adapter=await boot.adapterP;
@@ -407,7 +406,7 @@ try {
   if(boot.hardFail) {s.then(img=>img?.close?.(),()=>{});fail('This device does not support the graphics limits needed for this scene.',{reload:false,trySmall:boot.canSmall});throw 0;}
   const g=await renderer(canvas,ready,s,shapesReady,adapter);
   s=shapesReady=shapesMsg=null;
-  boot.skyP=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
+  boot.skyP=boot.skyFile=boot.shapesGzP=boot.chunk0P=boot.metaP=boot.adapterP=null;
   if(failed) {g.dev.destroy();throw 0;}
   attachGpu(g);
   const untouched=!isCameraMoving(camera)&&!camera.isDragging&&!camera.isPanning&&!camera._touchN&&camera.mode==='orbit';

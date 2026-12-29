@@ -699,7 +699,7 @@ fn smoothCell(g:vec3u,n:vec3u)->f32 {
   textureStore(out,g,vec4f(smoothCell(g,n),0,0,0));
 }`:`
 @group(0) @binding(1) var<storage,read_write> out:array<u32>;
-@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) g:vec3u) {
+@compute @workgroup_size(32,4,1) fn main(@builtin(global_invocation_id) g:vec3u) {
   let n=vec3u(${fine[0]}u,${fine[1]}u,${fine[2]}u);
   if(g.x>=${fine[0]>>1}u||g.y>=n.y||g.z>=n.z) {return;}
   let a=smoothCell(vec3u(g.x*2u,g.y,g.z),n);

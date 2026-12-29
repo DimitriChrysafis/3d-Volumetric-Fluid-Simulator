@@ -1,4 +1,4 @@
-import * as code from './shaders.js?v=20261229a';
+import * as code from './shaders.js?v=20261229b';
 
 const {UNIFORM,STORAGE,COPY_DST,COPY_SRC,MAP_WRITE}=GPUBufferUsage;
 const {TEXTURE_BINDING:T,STORAGE_BINDING:W,RENDER_ATTACHMENT:R,COPY_DST:D}=GPUTextureUsage;
@@ -217,7 +217,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         if(farBuf[vi]>nd) {farBuf[vi]=nd; bfsQ[t++]=v;}
     }
   }
-  const flowWG=blocks.map(v=>Math.ceil(v/4)),fineWG=fine.map(v=>Math.ceil(v/4)),gWG=G.map(v=>v/4);
+  const flowWG=blocks.map(v=>Math.ceil(v/4)),fineWG=[Math.ceil(fine[0]/64),Math.ceil(fine[1]/4),fine[2]],gWG=G.map(v=>v/4);
   const showF32=new Float32Array(8),settleF32=new Float32Array([1/2048,(x1-x0)*(z1-z0)/(LX*LZ*16384)/(L*H*B/(G[0]*G[1]*G[2])),0,0]);
   const flowBpr=(blocks[0]*4+255)&~255;
   const mkStage=sz=>({buf:dev.createBuffer({size:sz,usage:MAP_WRITE|COPY_SRC,mappedAtCreation:true}),size:sz,mapped:true});
@@ -530,7 +530,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         pass.setPipeline(pGather);
         pass.setBindGroup(0,gatherG);
         if(halfStore) pass.dispatchWorkgroupsIndirect(gatherArgs,0);
-        else pass.dispatchWorkgroups(Math.ceil((fine[0]>>1)/4),fineWG[1],fineWG[2]);
+        else pass.dispatchWorkgroups(...fineWG);
       }
       pass.end();
       if(visible&&!halfStore) enc.copyBufferToTexture({buffer:foamStage,bytesPerRow:foamBpr,rowsPerImage:fine[1]},{texture:foamT},fine);

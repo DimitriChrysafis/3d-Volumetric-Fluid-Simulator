@@ -1,5 +1,5 @@
-let meta,gen=0,focus=0,through=-1,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
-let misses=0,lookahead=5;
+let meta,dims,gen=0,focus=0,through=-1,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
+let misses=0,lookahead=0;
 const EMPTY=new Uint8Array(0),AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
 const D=new Int8Array(256*3);
@@ -71,7 +71,7 @@ async function inflate(data,s,i,g) {
   }
   let out=scratch[s][i];
   if(!i) out=new Uint8Array(size);
-  else if(!out||out.length<size) out=scratch[s][i]=new Uint8Array(Math.max(65536,size*2));
+  else if(!out||out.length<size) out=scratch[s][i]=new Uint8Array(Math.ceil(size*1.125/4096)*4096);
   let at=0;
   for(const part of parts) {out.set(part,at);at+=part.length;}
   return i?out.subarray(0,size):out.buffer;
@@ -86,6 +86,7 @@ function initMeta(m) {
     return row;
   });
   meta=m;
+  dims=m.field.map(v=>v/8);
   const vScale=25.4/m.fps/m.voxel;
   vRaw=vScale/127; vLoSq=(7*127/vScale)**2; vHiSq=(16*127/vScale)**2;
 }
@@ -106,7 +107,10 @@ function chunk(i) {
       }}))).arrayBuffer();
     }),stop.signal).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
     const e={data,stop,done:false,got:0};
-    data.then(()=>{e.done=true;},()=>{if(chunks.get(i)===e) {chunks.delete(i);postMessage({part:i,got:0});}});
+    data.then(()=>{
+      e.done=true;
+      if(!gen&&lookahead&&i===0&&e.got===meta.chunks[0]) postMessage({part:i,got:e.got,firstReady:true});
+    },()=>{if(chunks.get(i)===e) {chunks.delete(i);postMessage({part:i,got:0});}});
     chunks.set(i,e);
   }
   return chunks.get(i).data;
@@ -121,7 +125,7 @@ function ahead(c) {
   more();
 }
 function more() {
-  const count=prefetch?lookahead:through-focus+1;
+  const count=Math.max(prefetch?lookahead:0,through-focus+1);
   if(count<=0) return;
   let room=4;
   for(const e of chunks.values()) if(e&&!e.done) room--;
@@ -155,10 +159,14 @@ function distances2(table,[X,Y,Z],yMin,yMax) {
   for(let y=yMin;y<=yMax;y++) {
     for(let z=0;z<Z;z++) {
       let p=(z+1)*row+1,i=X*(y+Y*z),a=255,b=layer[p-row],left=255;
-      for(let x=0;x<X;x++,p++) {
-        const c=layer[p+1-row];
-        layer[p]=left=Math.min((table[i++]>>31)&255,1+Math.min(a,b,c,left)); a=b; b=c;
+      const end=p+X-1;
+      for(;p<end;p+=2,i+=2) {
+        const c=layer[p+1-row],d=layer[p+2-row],m=Math.min(b,c);
+        layer[p]=left=Math.min((table[i]>>31)&255,1+Math.min(a,m,left));
+        layer[p+1]=left=Math.min((table[i+1]>>31)&255,1+Math.min(m,d,left));
+        a=c; b=d;
       }
+      if(p===end) layer[p]=Math.min((table[i]>>31)&255,1+Math.min(a,b,layer[p+1-row],left));
     }
     for(let z=Z-1;z>=0;z--) {
       let p=(z+1)*row+X,i=(X*(y+Y*z)+X-1)*2,a=255,b=layer[p+row],right=255,r0=255,r1=255;
@@ -253,13 +261,18 @@ async function prepare(k,g,s,warm=false) {
 }
 function decodeFrame({k,g,parts,warm}) {
   const [head,s,gaps,q,lowParts,values,motion,sign]=parts;
-  const low=lowParts.reduce((sum,b)=>sum+b.length,0),nb=low/meta.wide/2;
+  let low=0;
+  for(let i=0;i<lowParts.length;i++) low+=lowParts[i].length;
+  const nb=low/meta.wide/2;
   const coeff=new Uint8Array((nb*(meta.wide+meta.total)+3)&~3);
   let offset=0;
-  for(const part of lowParts) {coeff.set(part,offset);offset+=part.length;}
+  for(let i=0;i<lowParts.length;i++) {
+    const part=lowParts[i];
+    coeff.set(part,offset);offset+=part.length;
+  }
   const [,births,total]=new Uint32Array(head,0,3);
   const pad=new Float32Array(head,12,1)[0],pose=new Float32Array(head,16);
-  const dims=meta.field.map(v=>v/8),bricks=dims[0]*dims[1]*dims[2];
+  const bricks=dims[0]*dims[1]*dims[2];
   const n=meta.bend**3,half=warm?0:s.length/2;
   const bend=new Float32Array(warm?0:n*4*meta.bodies.length);
   if(!warm) meta.bodies.forEach((_,b)=>{
@@ -275,7 +288,13 @@ function decodeFrame({k,g,parts,warm}) {
   const factor=meta.factor,f1=factor-1,wideNb=meta.wide*nb;
   const rough=new Int32Array(nb);
   let nr=0,yMin=Y,yMax=-1;
+  const groups=sign.byteOffset%4?null:new Uint32Array(sign.buffer,sign.byteOffset,Math.floor(sign.length/4));
   for(let i=0,j=0;i<bricks;i++) {
+    if(!(i&3)&&groups) {
+      const w=groups[i>>2];
+      if(w===0x01010101) {i+=3;continue;}
+      if(w===0xffffffff) {table[i]=table[i+1]=table[i+2]=table[i+3]=-1;i+=3;continue;}
+    }
     const v=signs[i];
     if(v===1) continue;
     if(v<0) table[i]=-1;
@@ -308,7 +327,11 @@ function decodeFrame({k,g,parts,warm}) {
     let at=X*(y+Y*z),left=0,corner=0;
     const end=idx+X,hasUp=nz;
     nz=0;
-    if(!hasUp) while(idx<end&&!motion[idx]) {idx++;at++;}
+    if(!hasUp) {
+      const stop=end-4;
+      while(idx<=stop&&!(motion[idx]|motion[idx+1]|motion[idx+2]|motion[idx+3])) {idx+=4;at+=4;}
+      while(idx<end&&!motion[idx]) {idx++;at++;}
+    }
     for(;idx<end;idx++,at++) {
       const code=motion[idx],up=hasUp?words[at-stride]:0;
       if(!code) {
@@ -381,14 +404,9 @@ onmessage=({data})=>{
       initMeta({...await r.json(),base:data.base});
       postMessage({meta});
     }).catch(e=>postMessage({error:e?.message||String(e)}));
-  } else if(data.preload!==undefined) {
-    prefetch=data.prefetch;
-    const c=meta.table[data.preload][0];
-    chunk(c).catch(()=>{});
-    ahead(c);
   } else if(!data.frames) {
     if(data.expand) lookahead=AHEAD;
-    if(data.gen===gen) {prefetch=data.prefetch;more();}
+    if(!gen||data.gen===gen) {prefetch=data.prefetch;more();}
   } else {
     if(data.prefetch!==undefined) prefetch=data.prefetch;
     through=data.warmTo===undefined?-1:meta.table[data.warmTo+1][0];
