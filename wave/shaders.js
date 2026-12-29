@@ -276,7 +276,7 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
   return s;
 }
 @compute @workgroup_size(8,8) fn main(@builtin(workgroup_id) w:vec3u,@builtin(local_invocation_id) l:vec3u) {
-  ${half?`let task=w.x+w.y*256u;
+  let task=w.x+w.y*256u;
   let n=wet[0];
   var i=-3;
   var b=0u;
@@ -287,8 +287,7 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
     i=-1-i32(f&1u);
   }
   let q=b/${meta.field[0]/8}u;
-  let g=vec3u(b%${meta.field[0]/8}u,q%${meta.field[1]/8}u,q/${meta.field[1]/8}u);`:`let g=w;
-  let i=table[g.x+${meta.field[0]/8}u*(g.y+${meta.field[1]/8}u*g.z)];`}
+  let g=vec3u(b%${meta.field[0]/8}u,q%${meta.field[1]/8}u,q/${meta.field[1]/8}u);
   var v:array<f32,8>;
   if(i>=0) {
     for(var z=0u;z<8u;z++) {
@@ -315,7 +314,7 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
     for(var x=0u;x<8u;x++) {v[x]=a[x+l.x*8u+l.y*64u];}
     let row=g.x*4u+(g.y*8u+l.x+(g.z*8u+l.y)*${meta.field[1]}u)*${stride}u;
     for(var x=0u;x<4u;x++) {out[row+x]=pack2x16float(vec2f(idct(v,x*2u),idct(v,x*2u+1u)));}
-  } else if(l.x<4u) {
+  } else if(i!=-3&&l.x<4u) {
     let fill=pack2x16float(vec2f(select(8.0,-8.0,i==-1)));
     let base=g.x*4u+l.x+(g.y*8u+l.y+g.z*8u*${meta.field[1]}u)*${stride}u;
     for(var z=0u;z<8u;z++) {out[base+z*${meta.field[1]*stride}u]=fill;}
@@ -741,7 +740,7 @@ fn deposit(o:vec3f,d:vec3f,len:f32,power:f32,r:f32,offset:u32) {
 }
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) g:vec3u) {
   let size=vec2f(f32(LX),f32(LZ));
-  let slot=u32(slice.w)+g.z;
+  let slot=u32(max(slice.w,0.0))+g.z;
   let sub=select(vec2f(0.25),vec2f(0.75),((g.x+g.y+slot)&1u)!=0u);
   let j=vec2f((u32(S.frame)*vec2u(3242174889u,2447445414u))>>vec2u(8u))/16777216.0;
   let uv=(vec2f(g.xy)+select(sub,j,S.size.w==0.0))/size;
@@ -837,10 +836,10 @@ export const settle=p=>`
 @group(0) @binding(1) var<storage,read> glow:array<u32>;
 @group(0) @binding(2) ${p?'var<storage,read_write> landOut:array<u32>':'var landOut:texture_storage_2d<r32float,read_write>'};
 @group(0) @binding(3) ${p?'var<storage,read_write> glowOut:array<u32>':'var glowOut:texture_storage_3d<r32float,read_write>'};
-struct Settle {land:f32,glow:f32,keep:f32,pad:f32}
+struct Settle {land:f32,glow:f32,keep:f32,slot:f32}
 @group(0) @binding(4) var<uniform> U:Settle;
 fn landAt(p:vec2u,n:vec2u)->f32 {
-  let stride=n.x*n.y;
+  let stride=select(n.x*n.y,0u,U.slot<0.0);
   var s=0.0; var sharp=0.0; var total=0.0; var sTot=0.0;
   var hi=0.0;
   for(var y=-1;y<=1;y++) {for(var x=-1;x<=1;x++) {
@@ -859,7 +858,7 @@ fn landAt(p:vec2u,n:vec2u)->f32 {
   return mix(v,vs+max(0.0,vs-v)*0.22,smoothstep(1.04,1.24,hi));
 }
 fn glowAt(g:vec3u,n:vec3u)->f32 {
-  let stride=n.x*n.y*n.z;
+  let stride=select(n.x*n.y*n.z,0u,U.slot<0.0);
   let i=g.x+n.x*(g.y+n.y*g.z);
   let raw=glow[i]+glow[i+stride];
   var v=f32(raw)*U.glow;

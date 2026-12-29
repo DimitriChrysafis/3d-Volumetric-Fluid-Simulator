@@ -1,8 +1,8 @@
 let meta,dims,gen=0,focus=0,through=-1,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
-let misses=0,lookahead=0;
+let misses=0,lookahead=0,retryTimer=0,reading;
 const EMPTY=new Uint8Array(0),AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
-const D=new Int8Array(256*3);
+const D=new Int8Array(256*3),coord=new Float32Array(1024);
 for(let c=0;c<256;c++) for(let a=0,q=c;a<3;a++,q=q/6|0) D[c*3+a]=q%6<5?zig(q%6):127;
 
 function f16(v) {
@@ -87,28 +87,40 @@ function initMeta(m) {
   });
   meta=m;
   dims=m.field.map(v=>v/8);
+  const cell=Math.max(...m.cells)*m.dx/1024;
+  for(let i=0;i<coord.length;i++) coord[i]=(i+.5)*cell-m.lo;
   const vScale=25.4/m.fps/m.voxel;
   vRaw=vScale/127; vLoSq=(7*127/vScale)**2; vHiSq=(16*127/vScale)**2;
 }
 const retry=(get,stop,n=0)=>get().catch(e=>{
   if(stop?.aborted||n>2) throw e instanceof TypeError?Error('Could not load a file. Check your connection and reload.'):e;
-  return new Promise(r=>setTimeout(r,100*4**n)).then(()=>retry(get,stop,n+1));
+  return new Promise((resolve,reject)=>{
+    const abort=()=>{clearTimeout(timer);reject(stop.reason);};
+    const timer=setTimeout(()=>{stop?.removeEventListener('abort',abort);resolve();},100*4**n);
+    stop?.addEventListener('abort',abort,{once:true});
+  }).then(()=>retry(get,stop,n+1));
 });
 function chunk(i) {
   if(!chunks.has(i)) {
     const name=i<0?'first':String(i).padStart(3,'0'),stop=new AbortController();
-    const data=retry(()=>fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'}).then(r=>{
+    const data=retry(async ()=>{
+      const r=await fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'});
       if(!r.ok) throw Error('Could not load wave chunk '+name);
+      if(e.got&&chunks.get(i)===e) postMessage({part:i,got:0});
       e.got=0;
-      return new Response(r.body.pipeThrough(new TransformStream({transform(b,out) {
+      const bytes=await new Response(r.body.pipeThrough(new TransformStream({transform(b,out) {
         e.got+=b.length;
         if(chunks.get(i)===e) postMessage({part:i,got:e.got});
         out.enqueue(b);
       }}))).arrayBuffer();
-    }),stop.signal).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
+      if(i>=0&&bytes.byteLength<meta.chunks[i]) throw Error('A wave chunk is incomplete');
+      return bytes;
+    },stop.signal).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
     const e={data,stop,done:false,got:0};
     data.then(()=>{
+      if(chunks.get(i)!==e) return;
       e.done=true;
+      if(i===0&&chunks.get(-1)?.done) chunks.set(-1,null);
       if(!gen&&lookahead&&i===0&&e.got===meta.chunks[0]) postMessage({part:i,got:e.got,firstReady:true});
     },()=>{if(chunks.get(i)===e) {chunks.delete(i);postMessage({part:i,got:0});}});
     chunks.set(i,e);
@@ -116,26 +128,41 @@ function chunk(i) {
   return chunks.get(i).data;
 }
 function drop(test) {
-  for(const [i,e] of chunks) if(e&&test(i)) {chunks.delete(i);e.stop.abort();postMessage({part:i,got:0});}
+  for(const [i,e] of chunks) if(e&&test(i,e)) {
+    if(i<0) chunks.set(i,null); else chunks.delete(i);
+    e.stop.abort();
+    postMessage({part:i,got:0});
+  }
 }
-function ahead(c) {
+function ahead(c,trim=false) {
   const n=meta.chunks.length;
   focus=c;
-  drop(i=>(i-c+n)%n>=AHEAD&&(c-i+n)%n>2);
-  more();
+  drop(i=>i<0?c>1:(i-c+n)%n>=AHEAD&&(c-i+n)%n>(i>c?4:2));
+  more(trim);
 }
-function more() {
-  const count=Math.max(prefetch?lookahead:0,through-focus+1);
+function more(trim=false) {
+  const n=meta.chunks.length,count=Math.min(n,Math.max(prefetch?lookahead:0,through-focus+1));
+  if(trim) {
+    clearTimeout(retryTimer); retryTimer=0;
+    const keep=new Set(queue.map(q=>meta.table[q.k][0]));
+    let left=4;
+    for(let i=0;i<count&&left;i++) {
+      const k=(focus+i)%n;
+      if(!chunks.get(k)?.done) {keep.add(k);left--;}
+    }
+    drop((i,e)=>i>=0&&!e.done&&i!==reading&&!keep.has(i));
+  }
   if(count<=0) return;
   let room=4;
   for(const e of chunks.values()) if(e&&!e.done) room--;
   for(let i=0;i<count&&room>0;i++) {
-    const k=(focus+i)%meta.chunks.length;
+    const k=(focus+i)%n;
     if(chunks.has(k)) continue;
     room--;
     chunk(k).then(()=>{misses=0;more();},e=>{
       if(e?.name==='AbortError') return;
-      if(++misses>5) postMessage({gen,error:e.message}); else setTimeout(more,1000);
+      if(++misses>5) postMessage({gen,error:e.message});
+      else if(!retryTimer) retryTimer=setTimeout(()=>{retryTimer=0;more();},1000);
     });
   }
 }
@@ -209,7 +236,7 @@ function distances2(table,[X,Y,Z],yMin,yMax) {
   return out;
 }
 function markFlags(table,far2,words,[X,Y,Z]) {
-  const XY=X*Y,bricks=XY*Z,out=new Uint8Array(bricks);
+  const XY=X*Y,bricks=XY*Z,out=[];
   for(let i=0;i<bricks;i++) {
     const w=words[i];
     if(!w) continue;
@@ -222,9 +249,9 @@ function markFlags(table,far2,words,[X,Y,Z]) {
     const px=vx>0?vx:0,nx=vx<0?vx:0,py=vy>0?vy:0,ny=vy<0?vy:0,pz=vz>0?vz:0,nz=vz<0?vz:0;
     const up=hitDiff(table,s0,X,XY,cl(8*gx-px+1.5,X),cl(8*gx+5.5-nx,X),cl(8*gy-py+1.5,Y),cl(8*gy+5.5-ny,Y),cl(8*gz-pz+1.5,Z),cl(8*gz+5.5-nz,Z));
     const dn=hitDiff(table,s0,X,XY,cl(8*gx+nx+1.5,X),cl(8*gx+5.5+px,X),cl(8*gy+ny+1.5,Y),cl(8*gy+5.5+py,Y),cl(8*gz+nz+1.5,Z),cl(8*gz+5.5+pz,Z));
-    if(up||dn) out[i]=(up?1:0)|(dn?2:0)|(sq>=vHiSq?4:0);
+    if(up||dn) out.push((i<<3)|(up?1:0)|(dn?2:0)|(sq>=vHiSq?4:0));
   }
-  return out;
+  return new Uint32Array(out);
 }
 function part3(v) {
   v&=0x09249249; v=(v|v>>>2)&0x030c30c3; v=(v|v>>>4)&0x0300f00f; v=(v|v>>>8)&0x030000ff;
@@ -235,13 +262,14 @@ async function prepare(k,g,s,warm=false) {
   async function unpack(i) {
     let timer,data;
     try {
+      reading=i;
       const pending=chunk(i);
       data=chunks.get(i).done?await pending:await new Promise((resolve,reject)=>{
         wakeGen=resolve;
         if(i<0) timer=setTimeout(reject,500,Error('first.wave is late'));
         pending.then(resolve,reject);
       });
-    } finally {wakeGen=null;clearTimeout(timer);}
+    } finally {reading=undefined;wakeGen=null;clearTimeout(timer);}
     if(g!==gen||!data) return;
     ahead(c);
     if(data.byteLength<offset+need) throw Error('A wave frame is incomplete');
@@ -250,7 +278,7 @@ async function prepare(k,g,s,warm=false) {
     const parts=await Promise.all(tasks).catch(async e=>{await Promise.allSettled(tasks);throw e;});
     if(g===gen) return {k,g,parts,warm};
   }
-  if(k===0&&meta.first&&!chunks.get(0)?.done&&chunks.get(-1)!==null) {
+  if(k===0&&meta.first&&!chunks.get(0)?.done&&chunks.get(-1)!==null&&(chunks.get(-1)?.done||(!warm&&!queue.length&&!chunks.has(0)))) {
     try {return await unpack(-1);} catch(e) {
       if(g!==gen) return;
       chunks.get(-1)?.stop.abort();
@@ -282,7 +310,7 @@ function decodeFrame({k,g,parts,warm}) {
     }
   });
   const [X,Y,Z]=dims,stride=X*Y;
-  const table=new Int32Array(bricks).fill(-2);
+  const table=new Int8Array(bricks).fill(-2);
   const signs=new Int8Array(sign.buffer,sign.byteOffset,sign.length),wet=new Uint32Array(nb+1);
   wet[0]=nb;
   const factor=meta.factor,f1=factor-1,wideNb=meta.wide*nb;
@@ -300,7 +328,7 @@ function decodeFrame({k,g,parts,warm}) {
     if(v<0) table[i]=-1;
     else if(v===0||v===2) {
       if(v===2) rough[nr++]=j;
-      table[i]=j; wet[++j]=i;
+      table[i]=0; wet[++j]=i;
       const y=((i/X)|0)%Y;
       if(y<yMin) yMin=y; if(y>yMax) yMax=y;
     }
@@ -358,16 +386,11 @@ function decodeFrame({k,g,parts,warm}) {
   }
   if(t!==vel.length) throw Error('Invalid wave flow');
   const speed=new Int8Array(q.buffer,q.byteOffset+births*4,births*3),born=new Float32Array(births*8);
-  const velocity=new Int8Array(3);
-  const cell=Math.max(...meta.cells)*meta.dx/1024;
-  for(let i=0,code=0;i<births;i++) {
-    code+=(q[i]|q[births+i]<<8|q[births*2+i]<<16)+q[births*3+i]*16777216;
-    for(let a=0;a<3;a++) {
-      born[i*8+a]=(part3(code>>>a)+.5)*cell-meta.lo;
-      velocity[a]+=speed[a*births+i];
-      born[i*8+4+a]=velocity[a]/4;
-    }
-    born[i*8+7]=q[births*7+i];
+  for(let i=0,j=0,code=0,x=0,y=0,z=0;i<births;i++,j+=8) {
+    code=(code+(q[i]|q[births+i]<<8|q[births*2+i]<<16|q[births*3+i]<<24))|0;
+    born[j]=coord[part3(code)]; born[j+1]=coord[part3(code>>>1)]; born[j+2]=coord[part3(code>>>2)];
+    x=(x+speed[i])<<24>>24; y=(y+speed[births+i])<<24>>24; z=(z+speed[births*2+i])<<24>>24;
+    born[j+4]=x/4; born[j+5]=y/4; born[j+6]=z/4; born[j+7]=q[births*7+i];
   }
   const far2=warm?null:distances2(table,dims,yMin,yMax);
   const flags=warm?null:markFlags(table,far2,words,dims);
@@ -406,16 +429,20 @@ onmessage=({data})=>{
     }).catch(e=>postMessage({error:e?.message||String(e)}));
   } else if(!data.frames) {
     if(data.expand) lookahead=AHEAD;
-    if(!gen||data.gen===gen) {prefetch=data.prefetch;more();}
+    if(!gen||data.gen===gen) {prefetch=data.prefetch;if(meta) more(!prefetch);}
   } else {
     if(data.prefetch!==undefined) prefetch=data.prefetch;
-    through=data.warmTo===undefined?-1:meta.table[data.warmTo+1][0];
-    if(data.gen!==gen) {
-      gen=data.gen; queue.length=0;
+    through=data.warmTo===undefined?-1:meta.table[data.warmEnd??data.warmTo+1][0];
+    const changed=data.gen!==gen;
+    if(changed) {
+      gen=data.gen; queue.length=0; misses=0; reading=undefined;
       wakeGen?.();
-      if(data.frames.length) ahead(meta.table[data.frames[0]][0]);
     }
     for(const k of data.frames) queue.push({k,warm:k<data.warmTo});
+    if(changed) {
+      if(data.frames.length) ahead(meta.table[data.frames[0]][0],true);
+      else more(true);
+    }
     drain();
   }
 };

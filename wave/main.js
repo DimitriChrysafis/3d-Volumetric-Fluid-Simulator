@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261229b';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229b';
-import { renderer } from './gpu.js?v=20261229b';
-import { timeline } from './timeline.js?v=20261229b';
+import { Camera } from '../camera.js?v=20261229c';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229c';
+import { renderer } from './gpu.js?v=20261229c';
+import { timeline } from './timeline.js?v=20261229c';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -27,7 +27,7 @@ const settings={
   camera:'orbit',fly:120,restart:()=>seek(0),view:home,
 };
 const gov=createAutoGovernor({count:LEVELS.length,slowNeed:2,holdMin:8});
-let gpu,meta,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0,gate=0;
+let gpu,meta,nextSpawn,failed=false,t=0,shown=-1,lastTime=0,warming,quality=1,frames=0,fps=0,since=0,manual=0,busy=false,scrub=false,goal,gen=0,gate=0;
 let line,gui={},moved=true,chunk0Gate,skyP,started=false,raf=0,idle=0,inFlight=0,needResize=false,wakeSkip=true,lastRW=0,lastRH=0;
 
 let gateTimer,gateDone=false,pendingRestart=false;
@@ -46,7 +46,7 @@ function fail(e,{reload=true,trySmall=false}={}) {
   if(failed) return;
   failed=true; closing=true; stopRaf(); cancelBoot();
   skyP?.then(s=>s?.close?.(),()=>{}); skyP=null;
-  cache.clear(); pending.clear();
+  cache.clear(); pending.clear(); nextSpawn=null;
   worker.terminate();
   if(gpu) {try{gpu.dev.destroy();}catch{} gpu=null;}
   loader.hide();
@@ -139,11 +139,26 @@ function streaming() {return !settings.paused&&!scrub&&!document.hidden;}
 function syncStream(expand=false) {
   if(meta) worker.postMessage({gen,prefetch:streaming(),expand});
 }
-function want(k,loaded=gpu?.has(k)) {
-  if(k<0||k>=meta.frames||cache.has(k)||pending.has(k)||loaded) return;
-  pending.add(k);
-  const request={gen,frames:[k],prefetch:streaming(),warmTo:warming&&warming.k<warming.to?warming.to:undefined};
-  if(chunk0Gate&&(k===0||pending.has(0))) chunk0Gate.then(()=>{if(!failed&&request.gen===gen&&pending.has(k)) worker.postMessage({...request,prefetch:streaming()});});
+const warmEnd=()=>warming.to+((settings.paused||scrub)&&t*meta.fps-warming.to<1e-5?0:1);
+function want(start,count,force=false) {
+  let frames;
+  const end=Math.min(start+count,meta.frames);
+  for(let k=Math.max(0,start);k<end;k++) {
+    if(cache.has(k)||pending.has(k)||(!force&&gpu?.has(k))) continue;
+    pending.add(k);
+    (frames??=[]).push(k);
+  }
+  if(!frames) return;
+  const request={gen,frames,prefetch:streaming()};
+  if(warming&&warming.k<warming.to) {
+    request.warmTo=warming.to;
+    request.warmEnd=warmEnd();
+  }
+  if(chunk0Gate&&pending.has(0)) chunk0Gate.then(()=>{
+    if(failed||request.gen!==gen) return;
+    const live=frames.filter(k=>pending.has(k));
+    if(live.length) worker.postMessage({...request,frames:live,prefetch:streaming()});
+  });
   else worker.postMessage(request);
 }
 function resize() {
@@ -194,9 +209,10 @@ function seek(v,lead=75) {
   const k=frame(t);
   warming={k:Math.max(0,k-lead),from:Math.max(0,k-lead),to:k,start:true};
   gen++;
+  nextSpawn=null;
   cache.clear();
   pending.clear();
-  want(warming.k,false);
+  want(warming.k,started&&warming.k<k?Math.min(16,warmEnd()+1-warming.k):1,true);
   idle=0; gov.reset(false); wake();
 }
 function drag(v) {scrub=true;goal=v;idle=0;wake();}
@@ -220,16 +236,15 @@ function applyAuto(next) {
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
   const limit=lowLimits||pointer.matches||!gpu.halfStore?8:12;
-  let next=warming.k;
-  for(let n=0;n<limit&&warming.k<warming.to;n++) {
-    const end=Math.min(warming.k+15,warming.to+1);
-    while(next<=end) want(next++,false);
+  let stop=warming.k;
+  const end=Math.min(warming.k+limit,warming.to);
+  while(stop<end&&cache.has(stop)) stop++;
+  if(warming.k<warming.to) want(warming.k,Math.min(warmEnd()+1-warming.k,16+Math.min(stop-warming.k,limit-1)),true);
+  while(warming.k<stop) {
     const f=cache.get(warming.k);
-    if(!f) return false;
     gpu.load(f);
     gpu.warm(f.k,1/meta.fps,f,warming.k===warming.to-1);
-    cache.delete(warming.k);
-    warming.k++;
+    cache.delete(warming.k++);
   }
   if(warming.k<warming.to) return false;
   shown=warming.to;
@@ -242,7 +257,7 @@ function loading(v) {
   busy=v;
   if(!v) return;
   loader.show();
-  const from=warming?warming.k:frame(t),to=Math.min(warming?warming.to+1:from+1,meta.frames-1),{group}=meta;
+  const from=warming?warming.k:frame(t),to=Math.min(warming?warmEnd():from+1,meta.frames-1),{group}=meta;
   for(let i=Math.floor(from/group);i*group<=to;i++) loader.need(i,meta.chunks[i]);
   if(warming) loader.fill((warming.k-warming.from)/(warming.to+1-warming.from));
 }
@@ -269,18 +284,25 @@ function stepFrame(now) {
   const firstOnly=playing&&!manual&&!!gate;
   if(playing&&!firstOnly) {
     step=dt*settings.speed;
-    if(t+step>=duration()) {gpu.reset();t=shown=0;idle=0;}
+    if(t+step>=duration()) {gpu.reset();nextSpawn=null;t=shown=0;idle=0;}
   }
   const next=t+step,k=frame(next),needNext=(playing&&!firstOnly)||next*meta.fps-k>=1e-5;
-  want(k);
-  if(playing||needNext) want(k+1);
-  if(playing) for(let i=2;i<ahead;i++) want((k+i)%meta.frames);
+  want(k,playing?ahead:needNext?2:1);
+  if(playing&&k+ahead>meta.frames) want(0,k+ahead-meta.frames);
   if(!(gpu.has(k)||cache.has(k))||(needNext&&!(gpu.has(k+1)||cache.has(k+1)))) {hold();loading(true);return;}
   loading(firstOnly);
   let spawn;
-  for(let i=shown+1;i<=k;i++) if(cache.has(i)) spawn=cache.get(i);
+  for(let i=shown+1;i<=k;i++) {
+    if(nextSpawn?.k===i) {spawn=nextSpawn;nextSpawn=null;}
+    else if(cache.has(i)) spawn=cache.get(i);
+  }
   if(!gpu.has(k)) gpu.load(cache.get(k));
-  if(needNext&&!gpu.has(k+1)) gpu.load(cache.get(k+1));
+  if(needNext&&!gpu.has(k+1)) {
+    const f=cache.get(k+1);
+    gpu.load(f);
+    nextSpawn={k:k+1,born:f.born,births:f.births,total:f.total};
+    cache.delete(k+1);
+  }
   t=next;
   shown=k;
   for(const i of cache.keys()) if((i<=k||i>k+keep)&&!(i<ahead&&k>meta.frames-keep)) cache.delete(i);
@@ -289,7 +311,8 @@ function stepFrame(now) {
   if(panicNext>=0) applyAuto(panicNext);
   const eye=view(dt);
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
-  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,holding:firstOnly&&!moved});
+  const covered=firstOnly&&!profile&&!waiting.length&&query.get('hud')!=='0'&&!$('loader').className;
+  gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,holding:firstOnly&&!moved,covered});
   if(autoActive||(!playing&&!waiting.length)) {
     const subAt=autoActive&&inFlight===0?performance.now():0;
     const gRef=gpu;
@@ -397,7 +420,7 @@ try {
     syncStream(true);
     if(streaming()&&(!warming||warming.k===warming.to)&&t===0) {
       const ahead=boot.small||pointer.matches?6:14;
-      for(let i=1;i<ahead;i++) want(i,false);
+      want(1,ahead-1,true);
     }
   }).catch(()=>{});
   const adapter=await boot.adapterP;

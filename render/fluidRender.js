@@ -1,4 +1,4 @@
-import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261229b';
+import { f32ToF16Bits, blockRe, compileFirst, loadShader } from '../common.js?v=20261229c';
 
 // brick_mass cells are scaled by fp * particleMass in p2g_1, so rest-density water is REST_DENSITY * fp per cell
 // at every particle count (mirrors mls-mpm.js restDensity)
@@ -33,7 +33,6 @@ export class FluidRenderer {
         this.sceneCacheValid = false;
         this.bgCacheValid = false;
         this.prevDuckCount = 0;
-        this.prevDuckBuffer = null;
         this.cullValid = false;
         this.renderMode = 'particles';
         this.fluidInitialized = false;
@@ -304,7 +303,7 @@ export class FluidRenderer {
             ]);
         };
 
-        const compileSphere = (code) => (label) => draw(label, createModule(label, code, ...splatFns), 'vs', 'fs', {
+        const compileSphere = (code) => (label) => draw(label, code === sphere ? sphereMarkModule : createModule(label, code, ...splatFns), 'vs', 'fs', {
             depthCompare: 'greater', topology: 'triangle-strip', buffers: [rawStream, rectStream],
         });
         const f16SphereCode = () => 'enable f16;\n' + sphere
@@ -577,25 +576,10 @@ export class FluidRenderer {
             }
             if (this.disposed) return;
             [this.smoothClassifyPipeline, this.smoothH2Pipeline, this.smoothV2Pipeline, this.smoothFinalizePipeline, this.smoothHV1Pipeline] = smoothP;
-            let bake;
             [this.prepareFluidPipeline, this.binCullSortPipeline,
                 [this.prepareCoarseFluidPipeline, this.prepareFineFluidPipeline], this.bucketSortPipeline,
-                this.probeCamWaterPipeline, this.finalizeCandPipeline, bake, this.duckRestorePipeline] = prepP;
+                this.probeCamWaterPipeline, this.finalizeCandPipeline, this.bakeFoamPipeline, this.duckRestorePipeline] = prepP;
             [this.fluidDepthPipeline, this.fluidCompositePipeline, this.compositeAboveTilePipeline, this.bgCopyPipeline] = ssfrP;
-            // Bake 512x512 tileable foam noise LUT into staging texture, copy to pure TEXTURE_BINDING for lossless compression
-            this.foamNoiseTex = this._texture('ssfr tileable foam LUT', 512, 512, 'rgba8unorm', GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
-            this.foamNoiseView = this.foamNoiseTex.createView();
-            const tempLutTex = this._texture('ssfr tileable foam LUT staging', 512, 512, 'rgba8unorm', GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
-            const lutBG = this._bindGroup(bake, { 6: tempLutTex.createView() });
-            const enc = this.device.createCommandEncoder();
-            const pass = enc.beginComputePass();
-            pass.setPipeline(bake);
-            pass.setBindGroup(0, lutBG);
-            pass.dispatchWorkgroups(32, 32, 1);
-            pass.end();
-            enc.copyTextureToTexture({ texture: tempLutTex }, { texture: this.foamNoiseTex }, [512, 512, 1]);
-            this.device.queue.submit([enc.finish()]);
-            tempLutTex.destroy();
             this.smoothFinalizeBG = this._bindGroup(this.smoothFinalizePipeline, {
                 7: this.smoothTileIndirectBuf, 15: this.camWaterBuffer, 16: this.smoothCompArgsBuf,
             });
@@ -668,10 +652,13 @@ export class FluidRenderer {
     // Exact upper bound: sum ceil(c_i / 256) <= floor(particleCapacity / 256) + maxActiveBins
     _createChunkBuffers() {
         const chunkBytes = 8 * (1 + Math.floor(this.particleCapacity / 256) + this.maxActiveBins);
-        this.survivingBuffer = this._buffer('surviving bin sub-chunks buffer', chunkBytes, GPUBufferUsage.STORAGE);
-        this.survSortedBuffer = null;
+        const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+        this.survivingBuffer = this._buffer('surviving bin sub-chunks buffer', chunkBytes, usage);
+        this.sortedScratch = null;
+        this.survSortedBufs = null;
         const visBytes = 4 * Math.ceil(this.particleCapacity / 32);
-        this.visBitsBufs = [0, 1, 2].map((i) => this._buffer(`visibility bitset ${i}`, visBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST));
+        this.visBitsBufs = [0, 1, 2].map((i) => i === 2 && chunkBytes >= visBytes
+            ? this.survivingBuffer : this._buffer(`visibility bitset ${i}`, visBytes, usage));
         this.visIdx = 0;
         this.visMarkIdx = 0;
         this.visValid = false;
@@ -687,14 +674,16 @@ export class FluidRenderer {
         };
         this.finalizeBucketsBindGroup = this._bindGroup(this.finalizeBucketsPipeline, bucketEntries);
         if (this.prepareCoarseFluidPipeline && this.binCullSortPipeline && this.bucketSortPipeline) {
-            this.survSortedBuffer ??= this._buffer('depth-bucketed surviving sub-chunks buffer', this.survivingBuffer.size, GPUBufferUsage.STORAGE);
-            this.finalizeCandBindGroup = this._bindGroup(this.finalizeCandPipeline, {
-                12: this.candCountBuffer, 13: this.rectBuffer, 14: this.candArgsBuffer,
-                21: this.survSortedBuffer,
-            });
-            this.bucketSortBindGroup = this._bindGroup(this.bucketSortPipeline, {
-                ...bucketEntries, 21: this.survSortedBuffer,
-            });
+            if (this.posBufs[0].size < this.survivingBuffer.size) {
+                this.sortedScratch ??= this._buffer('depth-bucketed surviving sub-chunks buffer', this.survivingBuffer.size, GPUBufferUsage.STORAGE);
+            }
+            this.survSortedBufs = [0, 1].map((idx) => this.sortedScratch ?? this.posBufs[idx ^ 1]);
+            this.finalizeCandBindGroups = this.survSortedBufs.map((buffer) => this._bindGroup(this.finalizeCandPipeline, {
+                12: this.candCountBuffer, 13: this.rectBuffer, 14: this.candArgsBuffer, 21: buffer,
+            }));
+            this.bucketSortBindGroups = this.survSortedBufs.map((buffer) => this._bindGroup(this.bucketSortPipeline, {
+                ...bucketEntries, 21: buffer,
+            }));
         }
     }
 
@@ -706,9 +695,10 @@ export class FluidRenderer {
     }
 
     _rebuildDuckRestoreBindGroup() {
-        if (!this.cachedDepthView || !this.cachedColorView || !this.prevDuckBuffer) return;
+        if (!this.duckRestorePipeline || !this.simulator.duckSnapshot) return;
+        this.restoreSnapshot = this.simulator.duckSnapshot;
         this.duckRestoreBindGroup = this._bindGroup(this.duckRestorePipeline, {
-            0: this.renderUniformBuffer, 1: this.prevDuckBuffer, 2: this.cachedDepthView,
+            0: this.renderUniformBuffer, 1: this.restoreSnapshot, 2: this.cachedDepthView,
             3: this.cachedColorView,
         });
     }
@@ -728,13 +718,21 @@ export class FluidRenderer {
 
     // Called after the simulator grew its particle capacity
     setParticleBuffers() {
-        const old = [this.survivingBuffer, ...(this.survSortedBuffer ? [this.survSortedBuffer] : []), ...this.visBitsBufs];
+        const old = new Set([this.survivingBuffer, ...this.visBitsBufs]);
+        const borrowedSpeed = this.fluidSpeedBufB === this.rectBuffer;
+        if (this.sortedScratch) old.add(this.sortedScratch);
         this._readSimulatorBuffers();
         this._createChunkBuffers();
         this._rebuildCullBindGroups();
         this._rebuildParticleRenderBindGroups();
         this._rebuildHiZBindGroups();
-        if (this.fluidTargetsAllocated) this._rebuildCompositeBindGroups();
+        if (this.fluidTargetsAllocated) {
+            if (borrowedSpeed) {
+                this.fluidSpeedBufB = this.rectBuffer;
+                this._rebuildSpeedBindGroups();
+            }
+            this._rebuildCompositeBindGroups();
+        }
         this.lastCullPosIdx = 0;
         this.invalidateCull();
         this.device.queue.onSubmittedWorkDone().then(() => {
@@ -756,13 +754,33 @@ export class FluidRenderer {
         if (!this.fluidTargetsAllocated) return;
         for (const r of [
             this.bgColorTex, this.bgDepthZTex, this.fluidZTex, this.fluidDepthA, this.fluidDepthB,
-            this.fluidSpeedA, this.fluidSpeedBufA, this.fluidSpeedBufB, this.smoothTileMaskBuf, this.smoothActiveTilesBuf,
+            this.fluidSpeedA, this.fluidSpeedBufA, this.smoothTileMaskBuf, this.smoothActiveTilesBuf,
         ]) r.destroy();
+        if (this.fluidSpeedBufB !== this.rectBuffer) this.fluidSpeedBufB.destroy();
+        this.fluidSpeedBufB = null;
         this.fluidTargetsAllocated = false;
         this.bgCacheValid = false;
     }
 
+    _bakeFoam() {
+        this.foamNoiseTex = this._texture('ssfr tileable foam LUT', 512, 512, 'rgba8unorm', GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
+        this.foamNoiseView = this.foamNoiseTex.createView();
+        const tempLutTex = this._texture('ssfr tileable foam LUT staging', 512, 512, 'rgba8unorm', GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+        const lutBG = this._bindGroup(this.bakeFoamPipeline, { 6: tempLutTex.createView() });
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.bakeFoamPipeline);
+        pass.setBindGroup(0, lutBG);
+        pass.dispatchWorkgroups(32, 32, 1);
+        pass.end();
+        enc.copyTextureToTexture({ texture: tempLutTex }, { texture: this.foamNoiseTex }, [512, 512, 1]);
+        this.device.queue.submit([enc.finish()]);
+        tempLutTex.destroy();
+        this.bakeFoamPipeline = null;
+    }
+
     allocateFluidTargets(w, h) {
+        if (!this.foamNoiseView) this._bakeFoam();
         this.destroyFluidTargets();
         const tilesX = Math.ceil(w / 16);
         const tilesY = Math.ceil(h / 16);
@@ -782,7 +800,8 @@ export class FluidRenderer {
         this.fluidDepthB = this._texture('ssfr fluid linear depth B', w, h, 'r32float', storageUsage);
         this.fluidSpeedA = this._texture('ssfr fluid speed A', w, h, 'r8unorm', renderUsage);
         const speedBufBytes = Math.max(4, speedRowWords * Math.ceil(h / 2) * 4);
-        this.fluidSpeedBufB = this._buffer('ssfr fluid speed packed buffer B', speedBufBytes, GPUBufferUsage.STORAGE);
+        this.fluidSpeedBufB = this.rectBuffer.size >= speedBufBytes ? this.rectBuffer
+            : this._buffer('ssfr fluid speed packed buffer B', speedBufBytes, GPUBufferUsage.STORAGE);
         this.fluidSpeedBufA = this._buffer('ssfr fluid speed packed buffer A', speedBufBytes, GPUBufferUsage.STORAGE);
         const tileBufBytes = Math.max(4, numTiles * 4);
         this.smoothTileMaskBuf = this._buffer('ssfr smooth tile mask buffer', tileBufBytes, GPUBufferUsage.STORAGE);
@@ -800,16 +819,7 @@ export class FluidRenderer {
             6: this.smoothActiveTilesBuf, 7: this.smoothTileIndirectBuf, 13: this.fluidZView,
             14: bgDepthView, 17: this.nearestSampler,
         }));
-        this.smoothH2BG = bgDepthViews.map((bgDepthView) => this._bindGroup(this.smoothH2Pipeline, {
-            0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 3: this.fluidSpeedAView,
-            4: this.fluidDepthBView, 9: this.smoothActiveTilesBuf, 11: this.fluidSpeedBufB,
-            12: this.smoothTileIndirectBuf, 13: this.fluidZView, 14: bgDepthView,
-        }));
-        this.smoothV2BG = this._bindGroup(this.smoothV2Pipeline, {
-            0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 2: this.fluidDepthBView,
-            4: this.fluidDepthAView, 8: this.smoothTileMaskBuf, 9: this.smoothActiveTilesBuf,
-            10: this.fluidSpeedBufB, 11: this.fluidSpeedBufA, 12: this.smoothTileIndirectBuf,
-        });
+        this._rebuildSpeedBindGroups();
         this.smoothHV1BG = this._bindGroup(this.smoothHV1Pipeline, {
             0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 2: this.fluidDepthAView,
             4: this.fluidDepthBView, 8: this.smoothTileMaskBuf, 9: this.smoothActiveTilesBuf,
@@ -826,6 +836,20 @@ export class FluidRenderer {
         this.fluidTargetsAllocated = true;
         this.bgCacheValid = false;
         this._rebuildCompositeBindGroups();
+    }
+
+    _rebuildSpeedBindGroups() {
+        const bgDepthViews = [this.cachedDepthView, this.bgDepthZView];
+        this.smoothH2BG = bgDepthViews.map((bgDepthView) => this._bindGroup(this.smoothH2Pipeline, {
+            0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 3: this.fluidSpeedAView,
+            4: this.fluidDepthBView, 9: this.smoothActiveTilesBuf, 11: this.fluidSpeedBufB,
+            12: this.smoothTileIndirectBuf, 13: this.fluidZView, 14: bgDepthView,
+        }));
+        this.smoothV2BG = this._bindGroup(this.smoothV2Pipeline, {
+            0: this.renderUniformBuffer, 1: this.smoothParamsBuf, 2: this.fluidDepthBView,
+            4: this.fluidDepthAView, 8: this.smoothTileMaskBuf, 9: this.smoothActiveTilesBuf,
+            10: this.fluidSpeedBufB, 11: this.fluidSpeedBufA, 12: this.smoothTileIndirectBuf,
+        });
     }
 
     _rebuildCompositeBindGroups() {
@@ -867,10 +891,10 @@ export class FluidRenderer {
             7: this.rectBuffer, 8: this.hiZParamsBuffer, 9: this.camWaterBuffer,
             10: this.cellMassBuffer, 11: this.visBitsBufs[vi], 12: this.bucketArgsBuffer,
         })));
-        if (this.survSortedBuffer) {
+        if (this.survSortedBufs) {
             this.prepareCoarseFluidBGs = [0, 1].map((idx) => this._bindGroup(this.prepareCoarseFluidPipeline, {
                 0: this.posBufs[idx], 1: this.renderUniformBuffer, 2: this.cullParamsBuffer,
-                3: this.hiZPyramidBuffer, 6: this.survSortedBuffer, 7: this.rectBuffer,
+                3: this.hiZPyramidBuffer, 6: this.survSortedBufs[idx], 7: this.rectBuffer,
                 8: this.hiZParamsBuffer, 9: this.camWaterBuffer, 10: this.cellMassBuffer,
                 12: this.candCountBuffer,
             }));
@@ -995,7 +1019,6 @@ export class FluidRenderer {
         }
     }
 
-    // Bake cached static scene + staticCoverBuffer BEFORE simulator/cull when camera, slope, or planks changed!
     prepareSceneCache(commandEncoder, sceneDirty) {
         if (this.canvas.width !== this.texW || this.canvas.height !== this.texH) {
             this.allocateTargets(this.canvas.width, this.canvas.height);
@@ -1007,19 +1030,14 @@ export class FluidRenderer {
             cPass.draw(3);
             cPass.end();
 
-            const bakePass = commandEncoder.beginComputePass();
-            bakePass.setPipeline(this.bakeStaticCoverPipeline);
-            bakePass.setBindGroup(0, this.bakeStaticCoverBindGroup);
-            bakePass.dispatchWorkgroups(Math.ceil((this.hiZPadW >> 1) / 16), Math.ceil((this.hiZPadH >> 1) / 16), 1);
-            bakePass.end();
-
+            this.coverDirty = true;
             this.sceneCacheValid = true;
             this.bgCacheValid = false;
         }
     }
 
     _useTwoStageFluid() {
-        return this.renderMode === 'fluid' && !!this.survSortedBuffer && this.texW <= 4096 && this.texH <= 4096;
+        return this.renderMode === 'fluid' && !!this.survSortedBufs && this.texW <= 4096 && this.texH <= 4096;
     }
 
     // Hoisted into the simulator's single pre-pass blit batch!
@@ -1037,7 +1055,7 @@ export class FluidRenderer {
             this.visMarkIdx = carryVis ? 2 : this.visIdx;
             commandEncoder.clearBuffer(this.visBitsBufs[this.visIdx ^ 1]);
             if (carryVis) {
-                commandEncoder.clearBuffer(this.visBitsBufs[2]);
+                commandEncoder.clearBuffer(this.visBitsBufs[2], 0, this.visBitsBufs[0].size);
             }
             this.hiZGen++;
             if (this.hiZGen > 255 || this.hiZNeedsClear) {
@@ -1065,6 +1083,13 @@ export class FluidRenderer {
     // Appended directly into the simulator's single mega compute pass
     appendCull(computePass, numParticles, posIdx, commandEncoder = null, profiler = null) {
         if (numParticles <= 0) return computePass;
+        if (this.coverDirty) {
+            if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_static_cover');
+            computePass.setPipeline(this.bakeStaticCoverPipeline);
+            computePass.setBindGroup(0, this.bakeStaticCoverBindGroup);
+            computePass.dispatchWorkgroups(Math.ceil((this.hiZPadW >> 1) / 16), Math.ceil((this.hiZPadH >> 1) / 16), 1);
+            this.coverDirty = false;
+        }
         if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_mark');
         computePass.setPipeline(this.markBinsPipeline);
         computePass.setBindGroup(0, this.markBinsBindGroups[posIdx][this.visMarkIdx]);
@@ -1081,14 +1106,14 @@ export class FluidRenderer {
         computePass.dispatchWorkgroupsIndirect(this.b6IndirectBuffer, 0);
         if (useTwoStageFluid) {
             computePass.setPipeline(this.bucketSortPipeline);
-            computePass.setBindGroup(0, this.bucketSortBindGroup);
+            computePass.setBindGroup(0, this.bucketSortBindGroups[posIdx]);
             computePass.dispatchWorkgroups(1);
             if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare_coarse');
             computePass.setPipeline(this.prepareCoarseFluidPipeline);
             computePass.setBindGroup(0, this.prepareCoarseFluidBGs[posIdx]);
             computePass.dispatchWorkgroupsIndirect(this.survArgsBuffer, 0);
             computePass.setPipeline(this.finalizeCandPipeline);
-            computePass.setBindGroup(0, this.finalizeCandBindGroup);
+            computePass.setBindGroup(0, this.finalizeCandBindGroups[posIdx]);
             computePass.dispatchWorkgroups(1);
             if (profiler) computePass = profiler.nextCompute(commandEncoder, computePass, 'cull_prepare_fine');
             computePass.setPipeline(this.prepareFineFluidPipeline);
@@ -1137,15 +1162,12 @@ export class FluidRenderer {
             const bgIdx = duckCount > 0 ? 1 : 0;
 
             // 1A. Offscreen BG + Ducks pass (skipped completely when duckCount === 0)
-            if (duckCount > 0) {
-                if (!this.prevDuckBuffer || this.prevDuckBuffer.size < this.duckBuffer.size) {
-                    this.prevDuckBuffer?.destroy();
-                    this.prevDuckBuffer = this._buffer('previous frame ducks buffer', this.duckBuffer.size, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-                    this._rebuildDuckRestoreBindGroup();
-                    this.bgCacheValid = false;
-                    this.prevDuckCount = 0;
-                }
-                const fullBlit = !this.bgCacheValid;
+            const { frameCounter, duckSpawnEpoch, duckSnapshot } = this.simulator;
+            const sameFlock = this.bgCacheValid && duckCount === this.prevDuckCount && duckSpawnEpoch === this.duckEpoch;
+            if (!duckCount) this.invalidateDucks();
+            else if (!sameFlock || this.duckFrame !== frameCounter) {
+                if (this.restoreSnapshot !== duckSnapshot) this._rebuildDuckRestoreBindGroup();
+                const fullBlit = !sameFlock || frameCounter !== this.duckFrame + 1;
                 const bgDesc = fullBlit ? this._bgDucksPassDesc : this._bgDucksPassDescLoad;
                 const bgPass = commandEncoder.beginRenderPass(
                     this._renderPassDesc(bgDesc, profiler, 'render_bgDucks')
@@ -1155,7 +1177,7 @@ export class FluidRenderer {
                     bgPass.setBindGroup(0, this.blitBindGroup);
                     bgPass.draw(3);
                     this.bgCacheValid = true;
-                } else if (this.prevDuckCount > 0) {
+                } else {
                     bgPass.setPipeline(this.duckRestorePipeline);
                     bgPass.setBindGroup(0, this.duckRestoreBindGroup);
                     bgPass.draw(36, this.prevDuckCount);
@@ -1165,9 +1187,8 @@ export class FluidRenderer {
                 bgPass.draw(36, duckCount);
                 bgPass.end();
                 this.prevDuckCount = duckCount;
-            } else {
-                this.bgCacheValid = false;
-                this.prevDuckCount = 0;
+                this.duckFrame = frameCounter;
+                this.duckEpoch = duckSpawnEpoch;
             }
 
             // 1B. Minimal-MRT 5 B/px Fluid Surface Depth + Speed Splat (r8unorm + depth32float)
@@ -1182,7 +1203,6 @@ export class FluidRenderer {
             }
             depthPass.end();
             commandEncoder.clearBuffer(this.smoothTileIndirectBuf, 0, 4);
-            if (duckCount > 0) commandEncoder.copyBufferToBuffer(this.duckBuffer, 0, this.prevDuckBuffer, 0, duckCount * 48);
 
             // 3. Single-Pass Tiled Compute Narrow-Range Filter (classify -> H2 -> V2 -> fused H1+V1 when !fastSmooth)
             let sPass = profiler

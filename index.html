@@ -495,8 +495,8 @@
                 };
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261229b', './wave/gpu.js?v=20261229b', './wave/shaders.js?v=20261229b', './wave/timeline.js?v=20261229b', './camera.js?v=20261229b', './common.js?v=20261229b']);
-                    const worker = new Worker('./wave/decode.js?v=20261229b', { type: 'module' });
+                    preload(['./wave/main.js?v=20261229c', './wave/gpu.js?v=20261229c', './wave/shaders.js?v=20261229c', './wave/timeline.js?v=20261229c', './camera.js?v=20261229c', './common.js?v=20261229c']);
+                    const worker = new Worker('./wave/decode.js?v=20261229c', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, activeId, reloadOnce };
                     worker.onerror = e => { boot.workerError = true; if (!e.message) reloadOnce(); };
                     worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
@@ -526,7 +526,7 @@
                         }
                         return a;
                     });
-                    if (name === 'waves' || askSize || isPhone) {
+                    if (name === 'waves' || askSize || isPhone || params.get('data')) {
                         const base = baseOf(size);
                         boot.metaP = loadMeta(base);
                         boot.chunk0P = needT0 ? loadChunk0(base) : null;
@@ -542,28 +542,29 @@
                     boot.shapesGzP = retry(() => fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); })).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    load('./wave/main.js?v=20261229b').catch(abort);
+                    load('./wave/main.js?v=20261229c').catch(abort);
                 } catch (e) {
                     abort(e);
                 }
             }
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261229b`).then(r => r.ok ? r.text() : null, () => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261229c`).then(r => r.ok ? r.text() : null, () => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261229b', './camera.js?v=20261229b', './mls-mpm/mls-mpm.js?v=20261229b',
-                    './render/fluidRender.js?v=20261229b', './common.js?v=20261229b', './scenes.js?v=20261229b',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261229b'] : []),
+                    './main.js?v=20261229c', './camera.js?v=20261229c', './mls-mpm/mls-mpm.js?v=20261229c',
+                    './render/fluidRender.js?v=20261229c', './common.js?v=20261229c', './scenes.js?v=20261229c',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261229c'] : []),
                 ]);
                 for (const s of [
-                    'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
+                    'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/sortB6', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
                     'mls-mpm/p2g_1', 'mls-mpm/p2g_2', 'mls-mpm/updateGrid', 'mls-mpm/g2p', 'mls-mpm/ducks',
                     'render/common', 'render/submerge', 'render/scene', 'render/duck', 'render/sphere',
                     'render/spherePrepare', 'render/hiZBuild', 'render/binCull',
+                    ...(params.get('mode') === 'fluid' ? ['render/ssfr', 'render/ssfrSmooth'] : []),
                 ]) grab(s);
             }
-            const river = navigator.gpu && load('./main.js?v=20261229b');
+            const river = navigator.gpu && load('./main.js?v=20261229c');
             const gridBytes = (35964 + 2 * 10240 * 512) * 4;
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
@@ -608,15 +609,12 @@
                 const sg = params.get('subgroups') !== '0' && adapter.features.has('subgroups');
                 const sgMin = adapter.info?.subgroupMinSize ?? 0;
                 const sgMax = adapter.info?.subgroupMaxSize ?? 0;
-                grab('mls-mpm/sortB6');
-                if (params.get('mode') === 'fluid') {
-                    for (const s of ['render/ssfr', 'render/ssfrSmooth', ...(sg && sgMin === 32 && sgMax === 32 ? ['render/spherePrepareFluid'] : [])]) grab(s);
-                }
+                if (params.get('mode') === 'fluid' && sg && sgMin === 32 && sgMax === 32) grab('render/spherePrepareFluid');
                 if (hud) window.__loadDat = loadDat;
                 river.then(m => m.main(adapter)).catch(e => fail(e?.message ?? e));
                 if (!navigator.connection?.saveData) setTimeout(async () => {
                     const data = phoneScreen() || smallAdapter(adapter) ? 'dam_10m/' : 'dam_40m/';
-                    for (const file of ['main.js?v=20261229b', 'gpu.js?v=20261229b', 'shaders.js?v=20261229b', 'timeline.js?v=20261229b', 'decode.js?v=20261229b', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)])
+                    for (const file of ['main.js?v=20261229c', 'gpu.js?v=20261229c', 'shaders.js?v=20261229c', 'timeline.js?v=20261229c', 'decode.js?v=20261229c', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)])
                         await fetch(new URL(file, new URL('./wave/', location.href)), { priority: 'low' }).then(r => r.blob()).catch(() => {});
                 }, 3000);
             }
