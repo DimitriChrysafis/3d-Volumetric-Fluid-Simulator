@@ -25,6 +25,12 @@ using simd::float3;using simd::float4;using simd::int3;using simd::float3x3;
 using Buffer=id<MTLBuffer>;
 using Clock=chrono::steady_clock;
 
+struct Slice {
+    Buffer b;
+    size_t offset;
+    Slice(Buffer b,size_t offset=0):b(b),offset(offset){}
+    void* data() const {return (uint8_t*)b.contents+offset;}
+};
 struct Job { unsigned start,end,block,pad; };
 struct Body { int shape; float size,yaw,start,stiff,weight; float3 at,v,color; unsigned first,end; };
 struct Gate { float from,to,top,start,time,low,high; };
@@ -329,10 +335,13 @@ int main(int argc,char** argv) { @autoreleasepool {
     const size_t voxels=(size_t)p.field.x*p.field.y*p.field.z,bricks=voxels/512;
     Buffer grid=alloc(max(cells*32,voxels*16));
     Buffer counts=alloc(blocks*4),spare=alloc(blocks*4),jobs=alloc(blocks*16*2),wide=alloc(blocks*4);
-    Buffer f0=alloc(voxels*4),f1=alloc(voxels*4),f2=alloc(voxels*4);
+    Slice f0=grid.length>=voxels*20?Slice(grid,voxels*16):Slice(alloc(voxels*4));
+    Slice f1(grid,voxels*4),f2(grid,voxels*8);
     Buffer picked=alloc(16),ids=alloc(bricks*4),sign=alloc(bricks);
     const unsigned maxBricks=(unsigned)min<size_t>(bricks,140000),maxBirths=400000;
-    Buffer coeff=alloc((size_t)maxBricks*1024),low=alloc(bricks*16),bornCount=alloc(16),born=alloc(maxBirths*sizeof(Birth));
+    static_assert(flowLanes*16<=512*2);
+    Slice coeff(grid),low(grid,voxels*2);
+    Buffer bornCount=alloc(16),born=alloc(maxBirths*sizeof(Birth));
 
     printf("water %zu jelly %zu cells %ux%ux%u field %ux%ux%u steps/frame %d dt %.3g cfl %.3f memory %.2f GB\n",count,jellyCount,
         p.cells.x,p.cells.y,p.cells.z,p.field.x,p.field.y,p.field.z,per,p.dt,p.cfl,device.currentAllocatedSize/1e9);
@@ -352,11 +361,11 @@ int main(int argc,char** argv) { @autoreleasepool {
         }
         enc=nil;
     };
-    auto bind=[&](const char* name,initializer_list<Buffer> buffers,bool params=true) {
+    auto bind=[&](const char* name,initializer_list<Slice> buffers,bool params=true) {
         [enc setComputePipelineState:pipes.at(name)];
         int i=0;
         if(params) [enc setBytes:&p length:sizeof p atIndex:i++];
-        for(auto b:buffers) [enc setBuffer:b offset:0 atIndex:i++];
+        for(const auto& s:buffers) [enc setBuffer:s.b offset:s.offset atIndex:i++];
         return i;
     };
     auto run=[&](size_t n,unsigned w=256){[enc dispatchThreads:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(w,1,1)];};
@@ -569,11 +578,11 @@ int main(int argc,char** argv) { @autoreleasepool {
         bind("blur",{f1,f0,f2});run(voxels);
         bind("blur",{f2,f0,f1});run(voxels);
         bind("extend",{f1,f0});run(voxels);
-        Buffer phi=f0,c=f1,d=f2;
+        Slice phi=f0,c=f1,d=f2;
         bind("nearest",{phi,c});run(voxels);
         for(int i=0;i<14;i++) {bind("eikonal",{phi,c,d});run(voxels);swap(c,d);}
         bind("polish",{c,d});run(voxels);
-        Buffer done=d;
+        Slice done=d;
         finish(false);
         begin();
         bind("pickBricks",{done,picked,ids,sign});
@@ -619,7 +628,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         float pad=(p.pad-wall)*o.dx;
         put(&pad,4);
         put(sign.contents,bricks);
-        auto s=(int*)low.contents;
+        auto s=(int*)low.data();
         vector<int16_t> v(bricks*3);
         for(size_t i=0;i<bricks;i++) if(s[i*4]>0) for(int a=0;a<3;a++)
             v[i*3+a]=(int16_t)clamp(lroundf(float(s[i*4+1+a])/s[i*4]/32.f/p.dt*o.dx*1000),-32767l,32767l);
@@ -682,7 +691,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         for(unsigned i=0;i<nb;i++) list[i]=keys[i].first;
         put(list.data(),nb*4ull);
         vector<int16_t> c(nb*512ull);
-        memcpy(c.data(),coeff.contents,c.size()*2);
+        memcpy(c.data(),coeff.data(),c.size()*2);
         drain(cores/2);
         writing.push_back(async(launch::async,[raw=std::move(raw),keys=std::move(keys),c=std::move(c),&order]() mutable {
             size_t n=keys.size(),at=raw.size();
