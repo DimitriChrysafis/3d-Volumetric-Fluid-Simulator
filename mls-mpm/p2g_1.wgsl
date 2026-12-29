@@ -5,6 +5,11 @@ struct BrickMassP2G1 {
     cells: array<atomic<i32>>,
 }
 
+struct MomentumXY {
+    map: array<u32, 35964>,
+    cells: array<vec4u>,
+}
+
 override fixed_point_multiplier: f32 = 1048576.0;
 override box_x: i32 = 228;
 override box_y: i32 = 246;
@@ -15,6 +20,7 @@ override blocks_z: u32 = 40u;
 
 @group(0) @binding(0) var<storage, read> pos_buf: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read_write> brick_mass: BrickMassP2G1;
+@group(0) @binding(2) var<storage, read_write> momentum_xy: MomentumXY;
 @group(0) @binding(4) var<storage, read_write> active_bins: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read_write> group_perm: array<u32>;
 @group(0) @binding(6) var<uniform> b6_indirect: vec4<u32>;
@@ -136,6 +142,13 @@ fn massRow(row: u32, k: P1V3) {
     atomicAdd(&s_mass[row], f2iS(k.x));
     atomicAdd(&s_mass[row + 1u], f2iS(k.y));
     atomicAdd(&s_mass[row + 2u], f2iS(k.z));
+}
+
+fn clearMomentum(e: u32, lid: u32) {
+    let n = min(brick_mass.hdr[0], arrayLength(&momentum_xy.cells) >> 8u);
+    for (var slot = b6_indirect.w - 1u - e; slot < n; slot += b6_indirect.w) {
+        momentum_xy.cells[(slot << 8u) + lid] = vec4u(0u);
+    }
 }
 
 fn massRowGlobal(gx: i32, gy: i32, gz0: i32, k: vec3f) {
@@ -339,6 +352,7 @@ fn p2g_1_sub0(
     let e = wg.x + wg.y * 32768u;
     if (e >= b6_indirect.w) { return; }
     /*P2G1_LID_INIT*/let lid = lid_v.x;/*END_P2G1_LID_INIT*/
+    clearMomentum(e, lid);
     let ab = active_bins[e];
     let start = ab.y;
     let end = ab.z;
@@ -457,6 +471,7 @@ fn p2g_1_sub1(
     let e = wg.x + wg.y * 32768u;
     if (e >= b6_indirect.w) { return; }
     /*P2G1_LID_INIT*/let lid = lid_v.x;/*END_P2G1_LID_INIT*/
+    clearMomentum(e, lid);
     let ab = active_bins[e];
     let start = ab.y;
     let end = ab.z;

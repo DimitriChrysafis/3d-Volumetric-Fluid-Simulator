@@ -1,15 +1,5 @@
 // Prepended with sceneSdf.wgsl at pipeline creation.
 
-struct BrickVelBlock {
-    vx: array<i32, 512>,
-    vy: array<i32, 512>,
-    vz: array<i32, 512>,
-}
-
-struct BrickVel {
-    bricks: array<BrickVelBlock>,
-}
-
 struct BrickVelF16 {
     map: array<u32, 35964>,
     cells: array<vec2<u32>>,
@@ -49,7 +39,7 @@ struct DuckSimParams {
     mother_bounce: f32,
 }
 
-@group(0) @binding(0) var<storage, read_write> brick_vel: BrickVel;
+@group(0) @binding(0) var<storage, read_write> momentum_z: array<i32>;
 @group(0) @binding(1) var<storage, read_write> brick_mass: BrickMass;
 @group(0) @binding(2) var<storage, read_write> brick_vel_f16: BrickVelF16;
 @group(0) @binding(3) var<uniform> blocks: BlockUniforms;
@@ -131,11 +121,10 @@ fn applyDuckFluidCoupling(p: vec3f, v_in: vec3f, nd: u32, ts: f32) -> vec3f {
 
 fn processCellCore(ci: u32, mass: i32, grav: f32) -> vec3f {
     let inv_mass = 1.0 / f32(mass);
-    let bslot = ci >> 9u;
-    let bloc = ci & 511u;
-    let vx = f32(brick_vel.bricks[bslot].vx[bloc]) * inv_mass;
-    let vy = f32(brick_vel.bricks[bslot].vy[bloc]) * inv_mass - grav;
-    let vz = f32(brick_vel.bricks[bslot].vz[bloc]) * inv_mass;
+    let xy = bitcast<vec2i>(brick_vel_f16.cells[ci]);
+    let vx = f32(xy.x) * inv_mass;
+    let vy = f32(xy.y) * inv_mass - grav;
+    let vz = f32(momentum_z[ci]) * inv_mass;
     return vec3f(vx, vy, vz);
 }
 
@@ -183,29 +172,29 @@ fn processCell(ci: u32, mass: i32, ix: i32, iy: i32, iz: i32, sdf_flags: u32, nd
     return clampAndPack(v, mass);
 }
 
-fn clearCell(slot: u32, loc: u32, ci: u32) {
-    brick_vel.bricks[slot].vx[loc] = 0;
-    brick_vel.bricks[slot].vy[loc] = 0;
-    brick_vel.bricks[slot].vz[loc] = 0;
+fn clearCell(ci: u32) {
+    momentum_z[ci] = 0;
     brick_mass.cells[ci] = 0;
 }
 
-fn updateInteriorCell(slot: u32, loc: u32, ci: u32, m: i32, grav: f32) {
+fn updateInteriorCell(ci: u32, m: i32, grav: f32) {
+    if (m == 0) { return; }
     if (m > 0) {
         brick_vel_f16.cells[ci] = clampAndPack(processCellCore(ci, m, grav), m);
     } else {
         brick_vel_f16.cells[ci] = vec2<u32>(0u);
     }
-    if (m != 0) { clearCell(slot, loc, ci); }
+    clearCell(ci);
 }
 
-fn updateBoundaryCell(slot: u32, loc: u32, ci: u32, m: i32, x: i32, y: i32, z: i32, sdf_flags: u32, nd: u32, ts: f32, grav: f32) {
+fn updateBoundaryCell(ci: u32, m: i32, x: i32, y: i32, z: i32, sdf_flags: u32, nd: u32, ts: f32, grav: f32) {
+    if (m == 0) { return; }
     if (m > 0) {
         brick_vel_f16.cells[ci] = processCell(ci, m, x, y, z, sdf_flags, nd, ts, grav);
     } else {
         brick_vel_f16.cells[ci] = vec2<u32>(0u);
     }
-    if (m != 0) { clearCell(slot, loc, ci); }
+    clearCell(ci);
 }
 
 @compute @workgroup_size(8, 4, 8)
@@ -218,7 +207,6 @@ fn updateGrid(
     let base = slot << 9u;
     let loc0 = (local_id.z << 6u) | (local_id.y << 3u) | local_id.x;
     let i0 = base | loc0;
-    let loc1 = loc0 + 32u;
     let i1 = i0 + 32u;
     let m0 = brick_mass.cells[i0];
     let m1 = brick_mass.cells[i1];
@@ -279,8 +267,8 @@ fn updateGrid(
         && bz_i >= 2 && bz_i + 7 <= max_z;
 
     if (interior) {
-        updateInteriorCell(slot, loc0, i0, m0, grav);
-        updateInteriorCell(slot, loc1, i1, m1, grav);
+        updateInteriorCell(i0, m0, grav);
+        updateInteriorCell(i1, m1, grav);
         return;
     }
 
@@ -290,10 +278,10 @@ fn updateGrid(
 
     let y0 = by_i + i32(local_id.y);
     if (xz_in && y0 < box_y) {
-        updateBoundaryCell(slot, loc0, i0, m0, x, y0, z, sdf_flags, nd, ts, grav);
+        updateBoundaryCell(i0, m0, x, y0, z, sdf_flags, nd, ts, grav);
     }
     let y1 = y0 + 4;
     if (xz_in && y1 < box_y) {
-        updateBoundaryCell(slot, loc1, i1, m1, x, y1, z, sdf_flags, nd, ts, grav);
+        updateBoundaryCell(i1, m1, x, y1, z, sdf_flags, nd, ts, grav);
     }
 }

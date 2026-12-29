@@ -563,6 +563,7 @@
                 ]) grab(s);
             }
             const river = navigator.gpu && load('./main.js?v=20261227g');
+            const gridBytes = (35964 + 2 * 10240 * 512) * 4;
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
                 && (l.maxStorageBuffersInVertexStage ?? 8) >= 1
@@ -572,8 +573,8 @@
                 && l.maxComputeInvocationsPerWorkgroup >= 256
                 && l.maxComputeWorkgroupSizeX >= 256
                 && l.maxComputeWorkgroupsPerDimension >= 32768
-                && l.maxBufferSize >= 63058416
-                && l.maxStorageBufferBindingSize >= 63058416;
+                && l.maxBufferSize >= gridBytes
+                && l.maxStorageBufferBindingSize >= gridBytes;
             let adapter = null;
             let fallbackReason = '';
             if (!navigator.gpu) {

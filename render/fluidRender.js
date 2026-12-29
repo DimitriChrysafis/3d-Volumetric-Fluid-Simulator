@@ -54,8 +54,7 @@ export class FluidRenderer {
         this.b6IndirectBuffer = sim.b6IndirectBuffer;
         this.maxActiveBins = sim.maxActiveBins;
         this.particleCapacity = sim.particleCapacity;
-        // Per-visible-splat open-tile quad rect (unorm8x4), reusing groupPermBuffer, which is dead once the solver is done
-        this.rectBuffer = sim.groupPermBuffer;
+        this.rectBuffer = sim.sortedPidBuffer;
     }
 
     _buffer(label, size, usage) {
@@ -823,6 +822,7 @@ export class FluidRenderer {
         this._bgDucksPassDescLoad.depthStencilAttachment.view = this.bgDepthZView;
         this._fluidDepthPassDesc.colorAttachments[0].view = this.fluidSpeedAView;
         this._fluidDepthPassDesc.depthStencilAttachment.view = this.fluidZView;
+        this._mainPassDesc.depthStencilAttachment.view = this.fluidZView;
         this.fluidTargetsAllocated = true;
         this.bgCacheValid = false;
         this._rebuildCompositeBindGroups();

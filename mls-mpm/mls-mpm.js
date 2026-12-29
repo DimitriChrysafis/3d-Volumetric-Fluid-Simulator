@@ -140,15 +140,14 @@ export class MLSMPMSimulator {
         this.duckStatsReadbackBuffer = this._buffer('duck alive stats readback', 4, COPY_DST | MAP_READ);
     }
 
-    // cellVelF16Buffer payload doubles as SortPidScratch.pid (scatter -> p2g_2_sub0); every pool cap covers 4 B per particle
     _createBrickBuffers(poolCap) {
         const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
         const cells = poolCap * 512;
         this.brickPoolCap = poolCap;
         this.bricksDirty = false;
         this.cellMassBuffer = this._buffer(`sparse brick mass buffer (${poolCap} cap)`, (BRICK_MAP_WORDS + BRICK_MAX_POOL + 4 + cells) * 4, usage);
-        this.cellVelBuffer = this._buffer(`sparse brick momentum buffer (${poolCap} cap)`, cells * 12, usage);
-        this.cellVelF16Buffer = this._buffer(`sparse brick vel f16 buffer (${poolCap} cap)`, BRICK_MAP_WORDS * 4 + cells * 8, usage);
+        this.momentumZBuffer = this._buffer(`sparse brick z momentum buffer (${poolCap} cap)`, cells * 4, usage);
+        this.cellVelF16Buffer = this._buffer(`sparse brick xy momentum and vel f16 buffer (${poolCap} cap)`, BRICK_MAP_WORDS * 4 + cells * 8, usage);
     }
 
     _createParticleBuffers() {
@@ -158,7 +157,7 @@ export class MLSMPMSimulator {
         this.maxActiveBins = this.b6X * this.b6Y * this.b6Z + Math.ceil(n / this.maxChunkParticles) + 1024;
         this.posBufs = [0, 1].map((idx) => this._buffer(`position + speed buffer ${idx} (${n})`, 8 * n, usage | VERTEX));
         this.velCmatBuffer = this._buffer(`unified packed vel + APIC C buffer (${n})`, 16 * n, usage);
-        this.groupPermBuffer = this._buffer(`cell-grouped pair permutation (${n})`, 4 * n, STORAGE | VERTEX);
+        this.sortedPidBuffer = this._buffer(`sorted particle indices (${n})`, 4 * n, STORAGE | VERTEX);
         this.activeBinsBuffer = this._buffer('packed active b6 bins vec4 buffer', this.maxActiveBins * 16, usage);
         this.renderBinBoundsBuffer = this._buffer('exact per-bin render bounds vec2<u32> sidecar', this.maxActiveBins * 8, usage);
     }
@@ -544,18 +543,18 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         }));
 
         const makeP2G1BG = (pipeline, idx) => this._bindGroup(pipeline, {
-            0: this.posBufs[idx], 1: this.cellMassBuffer, 4: this.activeBinsBuffer,
-            5: this.groupPermBuffer, 6: this.b6IndirectBuffer,
+            0: this.posBufs[idx], 1: this.cellMassBuffer, 2: this.cellVelF16Buffer, 4: this.activeBinsBuffer,
+            5: this.posBufs[idx ^ 1], 6: this.b6IndirectBuffer,
         });
         this.p2g1Sub0BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub0Pipeline, idx));
         this.p2g1Sub1BindGroups = [0, 1].map((idx) => makeP2G1BG(this.p2g1Sub1Pipeline, idx));
 
         const p2g2Base = (idx) => ({
-            0: this.posBufs[idx], 1: this.velCmatBuffer, 2: this.cellVelBuffer,
+            0: this.posBufs[idx], 1: this.velCmatBuffer, 2: this.momentumZBuffer,
             3: this.cellMassBuffer, 4: this.activeBinsBuffer, 6: this.simUniformsBuffer,
-            8: this.groupPermBuffer, 9: this.b6IndirectBuffer,
+            8: this.posBufs[idx ^ 1], 9: this.b6IndirectBuffer, 10: this.cellVelF16Buffer,
         });
-        this.p2g2Sub0BindGroups = [0, 1].map((idx) => this._bindGroup(this.p2g2Sub0Pipeline, { ...p2g2Base(idx), 7: this.cellVelF16Buffer }));
+        this.p2g2Sub0BindGroups = [0, 1].map((idx) => this._bindGroup(this.p2g2Sub0Pipeline, { ...p2g2Base(idx), 7: this.sortedPidBuffer }));
         this.p2g2Sub1BindGroups = [0, 1].map((idx) => this._bindGroup(this.p2g2Sub1Pipeline, { ...p2g2Base(idx), 5: this.renderBinBoundsBuffer }));
 
         this._rebuildDuckBoundGroups();
@@ -563,7 +562,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
 
     _updateGridBindGroup(pipeline) {
         return this._bindGroup(pipeline, {
-            0: this.cellVelBuffer, 1: this.cellMassBuffer, 2: this.cellVelF16Buffer,
+            0: this.momentumZBuffer, 1: this.cellMassBuffer, 2: this.cellVelF16Buffer,
             3: this.obstacleBuffer, 4: this.duckBuffer, 5: this.duckParamsBuffer,
         });
     }
@@ -610,21 +609,21 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         if (!this.scatterPipeline || !this.visBitsBufs) return;
         this.scatterBindGroups = [0, 1].map((idx) => [0, 1].map((vi) => this._bindGroup(this.scatterPipeline, {
             0: this.posBufs[idx], 2: this.posBufs[idx ^ 1], 4: this.b6CountsBuffer, 9: this.sortParamsBuffer,
-            13: this.cellVelF16Buffer, 14: this.visBitsBufs[vi], 15: this.visBitsBufs[2],
+            13: this.sortedPidBuffer, 14: this.visBitsBufs[vi], 15: this.visBitsBufs[2],
         })));
     }
 
     growCapacity(newCapacity) {
         if (newCapacity <= this.particleCapacity) return;
-        const { posBufs, bufIdx, velCmatBuffer, groupPermBuffer, activeBinsBuffer, renderBinBoundsBuffer, maxActiveBins } = this;
+        const { posBufs, bufIdx, velCmatBuffer, sortedPidBuffer, activeBinsBuffer, renderBinBoundsBuffer, maxActiveBins } = this;
         const copiedOld = [posBufs[bufIdx], velCmatBuffer, activeBinsBuffer, renderBinBoundsBuffer];
         const poolCap = this._chooseBrickPoolCap(newCapacity);
         const growBricks = poolCap > this.brickPoolCap;
         posBufs[bufIdx ^ 1].destroy();
-        groupPermBuffer.destroy();
+        sortedPidBuffer.destroy();
         if (growBricks) {
             this.cellMassBuffer.destroy();
-            this.cellVelBuffer.destroy();
+            this.momentumZBuffer.destroy();
             this.cellVelF16Buffer.destroy();
         }
         this.particleCapacity = newCapacity;

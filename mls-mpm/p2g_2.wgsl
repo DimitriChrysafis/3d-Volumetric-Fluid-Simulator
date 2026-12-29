@@ -1,11 +1,11 @@
-struct BrickVelBlockAtomic {
-    vx: array<atomic<i32>, 512>,
-    vy: array<atomic<i32>, 512>,
-    vz: array<atomic<i32>, 512>,
+struct MomentumXY {
+    x: atomic<i32>,
+    y: atomic<i32>,
 }
 
 struct BrickVelAtomic {
-    bricks: array<BrickVelBlockAtomic>,
+    map: array<u32, 35964>,
+    cells: array<MomentumXY>,
 }
 
 struct BrickMass {
@@ -40,11 +40,7 @@ const P2G2_WG: u32 = 128u;
 const STRIDE_Y: u32 = 9u;
 const STRIDE_X: u32 = 71u;
 const TILE_N: u32 = 568u;
-struct SortPidScratch {
-    map: array<u32, 35964>,
-    pid: array<u32>,
-}
-@group(0) @binding(7) var<storage, read> original_pid: SortPidScratch;
+@group(0) @binding(7) var<storage, read> original_pid: array<u32>;
 var<workgroup> s_bbase8: array<i32, 8>;
 /*END_SUB0*/
 /*SUB1*/
@@ -57,7 +53,8 @@ var<workgroup> s_bbase27: array<i32, 27>;
 /*END_SUB1*/
 @group(0) @binding(0) var<storage, read> pos_buf: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read> vel_cmat_buf: array<vec4<u32>>;
-@group(0) @binding(2) var<storage, read_write> brick_vel: BrickVelAtomic;
+@group(0) @binding(2) var<storage, read_write> momentum_z: array<atomic<i32>>;
+@group(0) @binding(10) var<storage, read_write> momentum_xy: BrickVelAtomic;
 @group(0) @binding(3) var<storage, read> brick_mass: BrickMass;
 @group(0) @binding(4) var<storage, read> active_bins: array<vec4<u32>>;
 @group(0) @binding(6) var<uniform> sim_state: SimUniforms;
@@ -87,7 +84,7 @@ fn loadFrac(p: u32) -> P2V3 {
     return P2V3(vec3f(f) * (1.0 / 1024.0));
 }
 /*SUB0*/
-fn velPid(p: u32) -> u32 { return original_pid.pid[p]; }
+fn velPid(p: u32) -> u32 { return original_pid[p]; }
 fn localBase(cell: vec3i, o: vec3i) -> u32 {
     let l = vec3u(cell - o);
     return l.x * STRIDE_X + l.y * STRIDE_Y + l.z;
@@ -447,13 +444,12 @@ fn p2gGlobal(pos: vec3f, data: VelCData, inv_fp: f32, inv_rest: P2T, four_dt_vis
                 let nbz = uz >> 3u;
                 if (nbz != bz) { bz = nbz; s1 = brick_mass.map[bxy + bz]; }
                 if (s1 > 0) {
-                    let bslot = u32(s1) - 1u;
-                    let loc = lxy | (uz & 7u);
-                    if (brick_mass.cells[(bslot << 9u) | loc] > 0) {
+                    let ci = ((u32(s1) - 1u) << 9u) | lxy | (uz & 7u);
+                    if (brick_mass.cells[ci] > 0) {
                         let m = (txy + f32(dz - 1) * a_t2) * (wxy * f32(w.z[dz]) * fp_momentum);
-                        atomicAdd(&brick_vel.bricks[bslot].vx[loc], i32(m.x));
-                        atomicAdd(&brick_vel.bricks[bslot].vy[loc], i32(m.y));
-                        atomicAdd(&brick_vel.bricks[bslot].vz[loc], i32(m.z));
+                        atomicAdd(&momentum_xy.cells[ci].x, i32(m.x));
+                        atomicAdd(&momentum_xy.cells[ci].y, i32(m.y));
+                        atomicAdd(&momentum_z[ci], i32(m.z));
                     }
                 }
             }
@@ -534,11 +530,10 @@ fn p2g_2_sub0(
             if ((vx | vy | vz) != 0) {
                 let ugx = u32(ox + i32(tx) - 1);
                 let bbase = s_bbase8[(((ugx >> 3u) - bx0) << 2u) | dbyz];
-                let bslot = u32(bbase) >> 9u;
-                let loc = ((ugx & 7u) << 6u) | lyz;
-                if (vx != 0) { atomicAdd(&brick_vel.bricks[bslot].vx[loc], vx); }
-                if (vy != 0) { atomicAdd(&brick_vel.bricks[bslot].vy[loc], vy); }
-                if (vz != 0) { atomicAdd(&brick_vel.bricks[bslot].vz[loc], vz); }
+                let ci = u32(bbase) | ((ugx & 7u) << 6u) | lyz;
+                if (vx != 0) { atomicAdd(&momentum_xy.cells[ci].x, vx); }
+                if (vy != 0) { atomicAdd(&momentum_xy.cells[ci].y, vy); }
+                if (vz != 0) { atomicAdd(&momentum_z[ci], vz); }
             }
         }
     }
@@ -687,11 +682,10 @@ fn p2g_2_sub1(
                     if ((vx | vy | vz) != 0) {
                         let ugx = u32(c.gx0 + i32(dx));
                         let bbase = s_bbase27[((ugx >> 3u) - bx0) * 9u + c.dbyz];
-                        let bslot = u32(bbase) >> 9u;
-                        let loc = ((ugx & 7u) << 6u) | c.lyz;
-                        atomicAdd(&brick_vel.bricks[bslot].vx[loc], vx);
-                        atomicAdd(&brick_vel.bricks[bslot].vy[loc], vy);
-                        atomicAdd(&brick_vel.bricks[bslot].vz[loc], vz);
+                        let ci = u32(bbase) | ((ugx & 7u) << 6u) | c.lyz;
+                        atomicAdd(&momentum_xy.cells[ci].x, vx);
+                        atomicAdd(&momentum_xy.cells[ci].y, vy);
+                        atomicAdd(&momentum_z[ci], vz);
                     }
                 }
                 si += STRIDE_X;

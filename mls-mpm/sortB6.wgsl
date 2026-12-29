@@ -39,13 +39,9 @@ fn storeEmitPos(idx: u32, pos: vec3f, v_len: f32) -> vec3f {
     return vec3f(q) * (1.0 / 1024.0);
 }
 
-struct SortPidScratch {
-    map: array<u32, 35964>,
-    pid: array<u32>,
-}
 @group(0) @binding(0) var<storage, read> pos_in: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read_write> pos_out: array<vec2<u32>>;
-@group(0) @binding(13) var<storage, read_write> sort_pid: SortPidScratch;
+@group(0) @binding(13) var<storage, read_write> sort_pid: array<u32>;
 @group(0) @binding(3) var<storage, read_write> vel_cmat_out: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> group_sums: array<vec4<u32>>;
@@ -878,7 +874,7 @@ fn scatter(
     if (in_range) {
         let dst = select(sub_rank, wg_off[wslot] + sub_rank, in_nb);
         pos_out[dst] = pv;
-        sort_pid.pid[dst] = pid;
+        sort_pid[dst] = pid;
         if (params._pad != 0u && ((vis_in[pid >> 5u] >> (pid & 31u)) & 1u) != 0u) {
             atomicOr(&vis_out[dst >> 5u], 1u << (dst & 31u));
         }
