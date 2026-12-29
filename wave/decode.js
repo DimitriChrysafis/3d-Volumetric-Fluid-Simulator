@@ -148,13 +148,14 @@ function ahead(c,trim=false) {
   drop(i=>i<0?c>1:(i-c+n)%n>=AHEAD&&(c-i+n)%n>(i>c?4:2));
   more(trim);
 }
+const fetchLimit=i=>i<=through?4:(meta.prefetchSlots??4);
 function more(trim=false) {
   const n=meta.chunks.length,count=Math.min(n,Math.max(prefetch?lookahead:0,through-focus+1));
   if(trim) {
     clearTimeout(retryTimer); retryTimer=0;
     const keep=new Set(queue.map(q=>meta.table[q.k][0]));
     if(reading!==undefined) keep.add(reading);
-    let left=4;
+    let left=fetchLimit(focus);
     if(through>=focus) {
       const head=[...keep].find(k=>!chunks.get(k)?.done)??focus;
       if(!chunks.has(head)) left--;
@@ -171,12 +172,12 @@ function more(trim=false) {
   }
   if(count<=0) return;
   const g=gen;
-  let room=4;
-  for(const e of chunks.values()) if(e&&!e.done) room--;
-  for(let i=0;i<count&&room>0;i++) {
+  let active=0;
+  for(const e of chunks.values()) if(e&&!e.done) active++;
+  for(let i=0;i<count&&active<fetchLimit(focus+i);i++) {
     const k=(focus+i)%n;
     if(chunks.has(k)) continue;
-    room--;
+    active++;
     chunk(k).then(()=>{if(g===gen) misses=0;more();},e=>{
       if(e?.name==='AbortError') return;
       if(g===gen&&++misses>5) postMessage({gen,error:e.message});

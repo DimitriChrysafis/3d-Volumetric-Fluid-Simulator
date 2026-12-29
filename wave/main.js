@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261229d';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229d';
-import { renderer } from './gpu.js?v=20261229d';
-import { timeline } from './timeline.js?v=20261229d';
+import { Camera } from '../camera.js?v=20261229e';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229e';
+import { renderer } from './gpu.js?v=20261229e';
+import { timeline } from './timeline.js?v=20261229e';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -16,7 +16,7 @@ let sceneId=boot.activeId;
 const pointer=matchMedia('(pointer:coarse)');
 let lowLimits=false,closing=false,lost=false,recovering=false,restarts=0,lastRestart=0;
 const worker=boot.worker;
-const profile=query.get('profile')==='1';
+const profile=query.get('profile')==='1',showHud=query.get('hud')!=='0';
 const cache=new Map(),pending=new Set(),waiting=[];
 const scales={'Auto':0,'1.0x':1,'0.75x':.75,'0.5x':.5};
 const LEVELS=[1,.88,.75,.65,.55,.45];
@@ -188,13 +188,14 @@ const hold=()=>{gate||=performance.now();};
 loader.wait=()=>{
   if(!meta||settings.paused||!gate) return 0;
   const c=Math.floor(frame(t)/meta.group),miss=i=>i<meta.chunks.length?Math.max(0,meta.chunks[i]-loader.have(i)):0,most=gate+12000-performance.now();
-  const speed=loader.speed();
+  const speed=loader.speed(),slots=meta.prefetchSlots??4;
   let left=0,wait=0;
   for(let i=c;i<meta.chunks.length;i++) {
     const n=miss(i);
     if(!n) continue;
     left+=n;
-    const beside=Math.min(n,miss(i+1))+Math.min(n,miss(i+2))+Math.min(n,miss(i+3));
+    let beside=0;
+    for(let j=1;j<slots;j++) beside+=Math.min(n,miss(i+j));
     const late=1.05*(left+beside)/speed+800-(i*meta.group/meta.fps-t)/settings.speed*1000;
     wait=Math.max(wait,i<c+3?late:Math.min(late,most));
     if(i>=c+2&&wait>=most) break;
@@ -222,6 +223,7 @@ function release(v) {
   camera.focusCanvas();
 }
 function setPaused(v) {
+  if(!v&&sceneId==='waves') loader.resumeTiming();
   settings.paused=v; hold(); syncStream();
   gui.pause?.updateDisplay();
   gui.time?.updateDisplay();
@@ -311,7 +313,7 @@ function stepFrame(now) {
   if(panicNext>=0) applyAuto(panicNext);
   const eye=view(dt);
   const fade=playing?Math.min(1,.25+t/.4,.25+(duration()-t)/.4):1;
-  const covered=firstOnly&&!profile&&!waiting.length&&query.get('hud')!=='0'&&!$('loader').className;
+  const covered=firstOnly&&!profile&&!waiting.length&&showHud&&!$('loader').className;
   gpu.render({measure:profile,k,f:t*meta.fps-k,dt:step,spawn,view:eye,fade,frozen:!playing&&!moved,holding:firstOnly&&!moved,covered});
   if(autoActive||(!playing&&!waiting.length)) {
     const subAt=autoActive&&inFlight===0?performance.now():0;
@@ -415,7 +417,8 @@ try {
   let s=skyP;
   skyP=null;
   let shapesReady=Promise.all([ready,shapesMsg]).then(([m,sh])=>{m.reach=sh.reachNorm.map(r=>r*2*m.half*1.12+.02);return sh.shapes;});
-  Promise.all([ready,boot.adapterP,boot.skyFile,boot.shapesGzP]).then(([,a])=>{
+  const assets=[boot.skyFile,boot.shapesGzP];
+  Promise.all([ready,boot.adapterP,sceneId==='waves'&&showHud?Promise.race(assets):Promise.all(assets)]).then(([,a])=>{
     if(!a||failed||boot.hardFail) return;
     syncStream(true);
     if(streaming()&&(!warming||warming.k===warming.to)&&t===0) {
@@ -443,7 +446,7 @@ try {
   addEventListener('mousemove',()=>{if(camera.dirty||camera.isLocked||camera.isDragging||camera.isPanning) wake();});
   for(const ev of ['mousedown','wheel','touchstart']) canvas.addEventListener(ev,()=>{framed=false;wake();},{passive:true});
   canvas.addEventListener('touchmove',wake,{passive:true});
-  if(query.get('hud')!=='0') {
+  if(showHud) {
     if(meta.gates.length) line=timeline($('timeline'),meta.gates,duration(),drag,release);
     Promise.resolve(window.__datReady).then(()=>{if(!failed&&window.dat) panel();});
   }
