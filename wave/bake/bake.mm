@@ -662,8 +662,9 @@ int main(int argc,char** argv) { @autoreleasepool {
             }
             vector<bool> set(node.size());
             for(size_t i=0;i<node.size();i++) if(node[i].w>1) {node[i]/=node[i].w;set[i]=true;} else node[i]=0;
+            auto old=node;
             for(int pass=0;pass<40;pass++) {
-                auto old=node;
+                old.swap(node);
                 for(int z=0;z<L;z++) for(int y=0;y<L;y++) for(int x=0;x<L;x++) {
                     size_t i=x+L*(y+L*z);
                     if(set[i]) continue;
@@ -672,7 +673,7 @@ int main(int argc,char** argv) { @autoreleasepool {
                         if(a>=0&&b>=0&&c>=0&&a<L&&b<L&&c<L&&old[a+L*(b+L*c)].w>0) sum+=simd_make_float4(old[a+L*(b+L*c)].xyz,1);
                     };
                     add(x-1,y,z);add(x+1,y,z);add(x,y-1,z);add(x,y+1,z);add(x,y,z-1);add(x,y,z+1);
-                    if(sum.w>0) node[i]=sum/sum.w;
+                    node[i]=sum.w>0?sum/sum.w:old[i];
                 }
             }
             float3 c=(mx-wall)*o.dx;
@@ -696,8 +697,16 @@ int main(int argc,char** argv) { @autoreleasepool {
         writing.push_back(async(launch::async,[raw=std::move(raw),keys=std::move(keys),c=std::move(c),&order]() mutable {
             size_t n=keys.size(),at=raw.size();
             raw.resize(at+n*1024);
-            auto dst=(int16_t*)(raw.data()+at);
-            for(int k=0;k<512;k++) for(size_t i=0;i<n;i++) *dst++=c[keys[i].second*512ull+order[k]];
+            constexpr size_t tile=64;
+            for(size_t i=0;i<n;i+=tile) {
+                size_t count=min(tile,n-i);
+                for(int k=0;k<512;k++) {
+                    int16_t row[tile];
+                    for(size_t j=0;j<count;j++) row[j]=c[keys[i+j].second*512ull+order[k]];
+                    memcpy(raw.data()+at+2*(k*n+i),row,2*count);
+                }
+            }
+            vector<int16_t>().swap(c);
             uLongf size=compressBound(raw.size());
             vector<uint8_t> out(size+8);
             uint64_t full=raw.size();

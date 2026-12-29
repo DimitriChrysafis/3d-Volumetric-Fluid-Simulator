@@ -125,11 +125,14 @@ def interleave(v):
     return v
 
 
-def compress(data):
+def compress(data, mem=6):
     def encode(strategy):
-        z = zlib.compressobj(9, zlib.DEFLATED, 15, 6, strategy)
+        z = zlib.compressobj(9, zlib.DEFLATED, 15, mem, strategy)
         return z.compress(data)+z.flush()
-    return min(encode(zlib.Z_FILTERED), encode(zlib.Z_RLE), zlib.compress(data, 9), key=len)
+    best = min(encode(zlib.Z_FILTERED), encode(zlib.Z_RLE), key=len)
+    if len(data) < 24*1024:
+        best = min(best, zlib.compress(data, 9), key=len)
+    return best
 
 
 def roughness(c):
@@ -162,10 +165,11 @@ def pack(k):
     rough = roughness(np.multiply(c[:total], meta['step'], dtype='f'))
     sign[ids[rough]] = 2
     q = np.empty((total, nb), 'i2')
+    chunk = 224
     for i, mask in enumerate((~rough, rough)):
         cols = np.flatnonzero(mask)
-        for start in range(0, len(cols), 512):
-            batch = cols[start:start+512]
+        for start in range(0, len(cols), chunk):
+            batch = cols[start:start+chunk]
             q[:, batch] = quantize(np.multiply(c[:, batch], meta['step'], dtype='f'), i)
     runs, high = sparse(q[wide:])
     birth = birth[np.random.default_rng(k).choice(births, min(births, born), replace=False)]
@@ -184,7 +188,7 @@ def pack(k):
         spread(vel),
         sign,
     ]
-    return [compress(p) for p in parts], nb
+    return [compress(p, 8 if i in (2, 5) else 6) for i, p in enumerate(parts)], nb
 
 
 def build(lib):
