@@ -1,6 +1,6 @@
 let meta,dims,gen=0,focus=0,through=-1,prefetch=true,decoding=false,sPrev,sCur,vRaw=0,vLoSq=0,vHiSq=0,wakeGen;
 let misses=0,lookahead=0,retryTimer=0,reading;
-const EMPTY=new Uint8Array(0),AHEAD=96,chunks=new Map(),queue=[],scratch=[Array(8),Array(8)];
+const EMPTY=new Uint8Array(0),AHEAD=96,chunks=new Map(),downloaded=new Set(),queue=[],scratch=[Array(8),Array(8)];
 const zig=v=>(v>>>1)^-(v&1),med=(l,u,c)=>Math.max(Math.min(l,u),Math.min(Math.max(l,u),l+u-c));
 const D=new Int8Array(256*3),coord=new Float32Array(1024);
 for(let c=0;c<256;c++) for(let a=0,q=c;a<3;a++,q=q/6|0) D[c*3+a]=q%6<5?zig(q%6):127;
@@ -100,7 +100,7 @@ function initMeta(m) {
   const vScale=25.4/m.fps/m.voxel;
   vRaw=vScale/127; vLoSq=(7*127/vScale)**2; vHiSq=(16*127/vScale)**2;
 }
-const retry=(get,stop,n=0)=>get().catch(e=>{
+const retry=(get,stop,n=0)=>get(n).catch(e=>{
   if(stop?.aborted||n>2) throw e instanceof TypeError?Error('Could not load a file. Check your connection and reload.'):e;
   return new Promise((resolve,reject)=>{
     const abort=()=>{clearTimeout(timer);reject(stop.reason);};
@@ -111,8 +111,9 @@ const retry=(get,stop,n=0)=>get().catch(e=>{
 function chunk(i) {
   if(!chunks.has(i)) {
     const name=i<0?'first':String(i).padStart(3,'0'),stop=new AbortController();
-    const data=retry(async ()=>{
-      const r=await fetch(meta.base+name+'.wave',{signal:stop.signal,cache:'no-cache'});
+    const repeat=downloaded.delete(i);
+    const data=retry(async attempt=>{
+      const r=await fetch(meta.base+name+'.wave',{signal:stop.signal,cache:attempt?'reload':repeat?'default':'no-cache'});
       if(!r.ok) throw Error('Could not load wave chunk '+name);
       if(e.got&&chunks.get(i)===e) postMessage({part:i,got:0});
       e.got=0;
@@ -122,6 +123,7 @@ function chunk(i) {
         out.enqueue(b);
       }}))).arrayBuffer();
       if(i>=0&&bytes.byteLength<meta.chunks[i]) throw Error('A wave chunk is incomplete');
+      if(meta.cacheChunks&&i>=0&&r.status===200&&bytes.byteLength===meta.chunks[i]&&chunks.get(i)===e) downloaded.add(i);
       return bytes;
     },stop.signal).catch(e=>{throw stop.signal.aborted?stop.signal.reason:e;});
     const e={data,stop,done:false,got:0};

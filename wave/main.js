@@ -1,7 +1,7 @@
-import { Camera } from '../camera.js?v=20261229e';
-import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229e';
-import { renderer } from './gpu.js?v=20261229e';
-import { timeline } from './timeline.js?v=20261229e';
+import { Camera } from '../camera.js?v=20261229f';
+import { createAutoGovernor, isCameraMoving } from '../common.js?v=20261229f';
+import { renderer } from './gpu.js?v=20261229f';
+import { timeline } from './timeline.js?v=20261229f';
 
 const {loader}=window;
 const $=id=>document.getElementById(id);
@@ -68,7 +68,11 @@ const onMsg=data=>{
   else if(data.shapes) {const r=onShapes;onShapes=failShapes=null;r?.(data);}
   else if('shapesError' in data) failShapesOnce(Error(data.shapesError));
   else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; fail(Error(data.error||'Decode failed'));}
-  else if(data.gen===gen) {pending.delete(data.k);cache.set(data.k,data);wake();}
+  else if(data.gen===gen) {
+    pending.delete(data.k); cache.set(data.k,data);
+    if(warming&&sceneId!=='waves'&&data.k<warming.to) queueWarm(warming);
+    wake();
+  }
 };
 worker.onmessage=({data})=>onMsg(data);
 worker.onerror=ev=>{if(!started&&!ev.message&&boot.reloadOnce()) return;const e=Error('Could not load decode.js');if(failShapes) failShapesOnce(e);else fail(e);};
@@ -234,6 +238,17 @@ function applyAuto(next) {
   quality=LEVELS[next];
   needResize=true;
   wake();
+}
+function queueWarm(w) {
+  const k=w.k;
+  if(w.queued||!started||!gpu||failed||lost||scrub||document.hidden||!cache.has(Math.min(k+5,w.to-1))) return;
+  const current=gpu;
+  w.queued=true;
+  current.dev.queue.onSubmittedWorkDone().then(()=>{
+    w.queued=false;
+    if(warming!==w||k!==w.k||gpu!==current||failed||lost||scrub||document.hidden) return;
+    try {warm();wake();} catch(e) {console.error(e);onLost();}
+  },()=>{w.queued=false;});
 }
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
