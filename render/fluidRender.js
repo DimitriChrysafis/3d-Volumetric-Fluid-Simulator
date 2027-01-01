@@ -626,7 +626,7 @@ export class FluidRenderer {
         if (next === 'fluid') this._wakeFluid?.();
         if (next === 'fluid' && !this.fluidInitialized) {
             this.modeReady = this.ensureFluid().then(
-                () => { if (this.wantMode === 'fluid') { this.setRenderMode('fluid'); onReady?.(); } },
+                () => { if (this.wantMode === 'fluid' && !this.disposed) { this.setRenderMode('fluid'); onReady?.(); } },
                 (e) => { if (this.wantMode === 'fluid') { this.wantMode = this.renderMode; onReady?.(e); } },
             );
             return;
