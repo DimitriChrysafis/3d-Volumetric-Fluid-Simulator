@@ -496,8 +496,8 @@
                 };
                 try {
                     if (hud) window.__datReady = loadDat();
-                    preload(['./wave/main.js?v=20261229f', './wave/gpu.js?v=20261229f', './wave/shaders.js?v=20261229f', './wave/timeline.js?v=20261229f', './camera.js?v=20261229f', './common.js?v=20261229f']);
-                    const worker = new Worker('./wave/decode.js?v=20261229f', { type: 'module' });
+                    preload(['./wave/main.js?v=20261231a', './wave/gpu.js?v=20261231a', './wave/shaders.js?v=20261231a', './wave/timeline.js?v=20261231a', './camera.js?v=20261231a', './common.js?v=20261231a']);
+                    const worker = new Worker('./wave/decode.js?v=20261231a', { type: 'module' });
                     boot = { worker, msgs: [], workerError: false, dead: false, activeId, reloadOnce };
                     worker.onerror = e => { boot.workerError = true; if (!e.message) reloadOnce(); };
                     worker.onmessage = ({ data }) => data.part === undefined ? boot.msgs.push(data) : loader.got(data.part, data.got);
@@ -551,7 +551,7 @@
                     boot.shapesGzP = retry(() => fetch('./wave/assets/shapes3.gz').then(r => { if (!r.ok) throw Error('Could not load shapes3.gz'); return loader.read('shapes', r).arrayBuffer(); })).then(b => { if (!boot.dead) worker.postMessage({ shapesGz: b }, [b]); });
                     for (const p of [boot.metaP, boot.skyP, boot.shapesGzP, boot.chunk0P]) if (p) loader.track('files', p);
                     window.__waveBoot = boot;
-                    load('./wave/main.js?v=20261229f').catch(abort);
+                    load('./wave/main.js?v=20261231a').catch(abort);
                 } catch (e) {
                     abort(e);
                 }
@@ -559,12 +559,12 @@
         } else {
             const pref = navigator.gpu && (window.__wgsl = new Map());
             const shaderStop = pref && new AbortController();
-            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261229f`, { signal: shaderStop.signal }).then(r => r.ok ? r.text() : null).catch(() => null)));
+            const grab = p => pref.set(p, loader.track('files', fetch(`./${p}.wgsl?v=20261231a`, { signal: shaderStop.signal }).then(r => r.ok ? r.text() : null).catch(() => null)));
             if (pref) {
                 preload([
-                    './main.js?v=20261229f', './camera.js?v=20261229f', './mls-mpm/mls-mpm.js?v=20261229f',
-                    './render/fluidRender.js?v=20261229f', './common.js?v=20261229f', './scenes.js?v=20261229f',
-                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261229f'] : []),
+                    './main.js?v=20261231a', './camera.js?v=20261231a', './mls-mpm/mls-mpm.js?v=20261231a',
+                    './render/fluidRender.js?v=20261231a', './common.js?v=20261231a', './scenes.js?v=20261231a',
+                    ...(params.get('profile') === '1' ? ['./profiler.js?v=20261231a'] : []),
                 ]);
                 for (const s of [
                     'mls-mpm/sceneSdf', 'mls-mpm/particlePos', 'mls-mpm/sortB6', 'mls-mpm/clearGrid', 'mls-mpm/allocBricks',
@@ -574,7 +574,7 @@
                     ...(params.get('mode') === 'fluid' ? ['render/ssfr', 'render/ssfrSmooth'] : []),
                 ]) grab(s);
             }
-            const river = navigator.gpu && load('./main.js?v=20261229f');
+            const river = navigator.gpu && load('./main.js?v=20261231a');
             const gridBytes = (35964 + 2 * 10240 * 512) * 4;
             const hasCoreLimits = l => l
                 && l.maxStorageBuffersPerShaderStage >= 8
@@ -628,7 +628,7 @@
                     await ready;
                     const data = phoneScreen() || smallAdapter(adapter) ? 'dam_10m/' : 'dam_40m/';
                     const wave = new URL('./wave/', location.href);
-                    for (const file of ['main.js?v=20261229f', 'gpu.js?v=20261229f', 'shaders.js?v=20261229f', 'timeline.js?v=20261229f', 'decode.js?v=20261229f', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)]) {
+                    for (const file of ['main.js?v=20261231a', 'gpu.js?v=20261231a', 'shaders.js?v=20261231a', 'timeline.js?v=20261231a', 'decode.js?v=20261231a', 'assets/sky.webp', 'assets/shapes3.gz', ...['frames.json', 'first.wave', '000.wave', '001.wave', '002.wave'].map(f => dataHost + data + f)]) {
                         if (document.hidden) await new Promise(r => document.addEventListener('visibilitychange', r, { once: true }));
                         if (document.getElementById('error-message').style.display === 'block') return;
                         await fetch(new URL(file, wave), { priority: 'low' }).then(r => r.blob()).catch(() => {});
