@@ -70,7 +70,7 @@ const onMsg=data=>{
   else if('error' in data) {if(data.gen!==undefined&&data.gen!==gen) return; fail(Error(data.error||'Decode failed'));}
   else if(data.gen===gen) {
     pending.delete(data.k); cache.set(data.k,data);
-    if(warming&&sceneId!=='waves'&&data.k<warming.to) queueWarm(warming);
+    if(warming&&data.k<warming.to) queueWarm(warming);
     wake();
   }
 };
@@ -217,7 +217,7 @@ function seek(v,lead=75) {
   nextSpawn=null;
   cache.clear();
   pending.clear();
-  want(warming.k,started&&warming.k<k?Math.min(16,warmEnd()+1-warming.k):1,true);
+  want(warming.k,started&&warming.k<k?Math.min(80,warmEnd()+1-warming.k):1,true);
   idle=0; gov.reset(false); wake();
 }
 function drag(v) {scrub=true;goal=v;idle=0;wake();}
@@ -240,15 +240,26 @@ function applyAuto(next) {
   wake();
 }
 function queueWarm(w) {
-  const k=w.k;
-  if(w.queued||!started||!gpu||failed||lost||scrub||document.hidden||!cache.has(Math.min(k+5,w.to-1))) return;
+  if(w.sched||!started||!gpu||failed||lost||scrub||document.hidden||!cache.has(w.k)) return;
+  if((w.inFlight||0)>=2) return;
   const current=gpu;
-  w.queued=true;
-  current.dev.queue.onSubmittedWorkDone().then(()=>{
-    w.queued=false;
-    if(warming!==w||k!==w.k||gpu!==current||failed||lost||scrub||document.hidden) return;
-    try {warm();wake();} catch(e) {console.error(e);onLost();}
-  },()=>{w.queued=false;});
+  w.sched=true;
+  Promise.resolve().then(()=>{
+    w.sched=false;
+    if(warming!==w||gpu!==current||failed||lost||scrub||document.hidden||!cache.has(w.k)) return;
+    try {
+      const done=warm();
+      if(done) {wake();return;}
+      w.inFlight=(w.inFlight||0)+1;
+      current.dev.queue.onSubmittedWorkDone().then(()=>{
+        w.inFlight=Math.max(0,(w.inFlight||1)-1);
+        if(warming===w&&gpu===current&&!failed&&!lost&&!scrub&&!document.hidden) {
+          if(cache.has(w.k)) queueWarm(w); else wake();
+        }
+      },()=>{w.inFlight=0;});
+      if(cache.has(w.k)&&w.inFlight<2) queueWarm(w);
+    } catch(e) {console.error(e);onLost();}
+  });
 }
 function warm() {
   if(warming.start) {gpu.reset();warming.start=false;}
@@ -256,11 +267,10 @@ function warm() {
   let stop=warming.k;
   const end=Math.min(warming.k+limit,warming.to);
   while(stop<end&&cache.has(stop)) stop++;
-  if(warming.k<warming.to) want(warming.k,Math.min(warmEnd()+1-warming.k,16+Math.min(stop-warming.k,limit-1)),true);
+  if(warming.k<warming.to) want(warming.k,Math.min(warmEnd()+1-warming.k,80),true);
   while(warming.k<stop) {
     const f=cache.get(warming.k);
-    gpu.load(f);
-    gpu.warm(f.k,1/meta.fps,f,warming.k===warming.to-1);
+    gpu.warmFrame(f,1/meta.fps,warming.k===warming.to-1);
     cache.delete(warming.k++);
   }
   if(warming.k<warming.to) return false;

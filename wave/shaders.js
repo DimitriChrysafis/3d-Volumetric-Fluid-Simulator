@@ -16,7 +16,12 @@ const INV_2HALF=${f(0.5/meta.half)};
 const TWO_HALF=${f(2*meta.half)};
 const FOAM_SCALE=${f(16/(2*meta.voxel)**3)};
 struct Body {m0:vec4f,m1:vec4f,m2:vec4f,center:vec4f,rest:vec4f,color:vec4f}
-struct Drop {pos:vec3f,life:f32,vel:vec3f,kind:f32}
+struct Drop {px:f32,py:f32,pz:f32,vxy:u32,vzl:u32,kind:f32}
+struct Birth {pos:vec3f,life:f32,vel:vec3f,kind:f32}
+fn dropPos(d:Drop)->vec3f {return vec3f(d.px,d.py,d.pz);}
+fn dropVel(d:Drop)->vec3f {let xy=unpack2x16float(d.vxy); let zl=unpack2x16float(d.vzl); return vec3f(xy,zl.x);}
+fn dropLife(d:Drop)->f32 {return unpack2x16float(d.vzl).y;}
+fn makeDrop(pos:vec3f,life:f32,vel:vec3f,kind:f32)->Drop {return Drop(pos.x,pos.y,pos.z,pack2x16float(vel.xy),pack2x16float(vec2f(vel.z,life)),kind);}
 struct Step {dt:f32,births:u32,copies:u32,head:u32,capacity:u32,visible:u32,pad1:u32,weight:f32}
 struct Scene {
   eye:vec4f, right:vec4f, up:vec4f, front:vec4f,
@@ -321,16 +326,201 @@ fn idct(v:array<f32,8>,x:u32)->f32 {
   }`}
 }`;
 
-export const blend=(half,stride)=>`
-struct Mix {f:f32,dt:f32,voxel:f32,nActive:u32,nFill:u32}
+export const far=(meta,farStride)=>`
+const BX=${meta.field[0]/8}u;
+const BY=${meta.field[1]/8}u;
+const BZ=${meta.field[2]/8}u;
+const BXY=${(meta.field[0]/8)*(meta.field[1]/8)}u;
+const BRICKS=${(meta.field[0]/8)*(meta.field[1]/8)*(meta.field[2]/8)}u;
+const FAR_STRIDE=${farStride}u;
+const V_SCALE=${(25.4/meta.fps/meta.voxel).toFixed(8)};
+struct FarU {mode:u32,needScan:u32,overlap:u32,pad:u32}
+@group(0) @binding(0) var<uniform> U:FarU;
+@group(0) @binding(1) var<storage,read> tabA:array<u32>;
+@group(0) @binding(2) var<storage,read> tabB:array<u32>;
+@group(0) @binding(3) var va:texture_3d<f32>;
+@group(0) @binding(4) var vb:texture_3d<f32>;
+@group(0) @binding(5) var<storage,read_write> farTmpA:array<u32>;
+fn getTabA(i:u32)->i32 {return bitcast<i32>(tabA[i>>2u]<<((3u-(i&3u))*8u))>>24u;}
+fn getTabB(i:u32)->i32 {return bitcast<i32>(tabB[i>>2u]<<((3u-(i&3u))*8u))>>24u;}
+fn clI(v:f32,m:i32)->i32 {return clamp(i32(floor(v*0.125)),0,m-1);}
+fn hitDiffA(s0:i32,x0:i32,x1:i32,y0:i32,y1:i32,z0:i32,z1:i32)->bool {
+  for(var cz=z0;cz<=z1;cz++) {for(var cy=y0;cy<=y1;cy++) {
+    let yo=u32(cz)*BXY+u32(cy)*BX;
+    for(var cx=x0;cx<=x1;cx++) {if(getTabA(yo+u32(cx))!=s0) {return true;}}
+  }}
+  return false;
+}
+fn hitDiffB(s0:i32,x0:i32,x1:i32,y0:i32,y1:i32,z0:i32,z1:i32)->bool {
+  for(var cz=z0;cz<=z1;cz++) {for(var cy=y0;cy<=y1;cy++) {
+    let yo=u32(cz)*BXY+u32(cy)*BX;
+    for(var cx=x0;cx<=x1;cx++) {if(getTabB(yo+u32(cx))!=s0) {return true;}}
+  }}
+  return false;
+}
+@compute @workgroup_size(64) fn farX(@builtin(global_invocation_id) gid:vec3u) {
+  let row=gid.x;
+  if(row>=BY*BZ) {return;}
+  let y=row%BY; let z=row/BY;
+  let base=z*BXY+y*BX;
+  var d=255u;
+  for(var x=0u;x<BX;x++) {
+    let idx=base+x;
+    let tA=getTabA(idx);
+    var seed=tA==0;
+    if(U.mode!=0u&&!seed) {
+      let tB=getTabB(idx);
+      if(tB==0||tA!=tB) {seed=true;}
+      else {
+        let g=vec3u(x,y,z);
+        let vaV=textureLoad(va,g,0).xyz*V_SCALE;
+        let vbV=textureLoad(vb,g,0).xyz*V_SCALE;
+        let sqA=dot(vaV,vaV); let sqB=dot(vbV,vbV);
+        if(sqA>=49.0||sqB>=49.0) {
+          var adj=false;
+          let x0=select(0u,x-1u,x>0u); let x1=min(BX-1u,x+1u);
+          let y0=select(0u,y-1u,y>0u); let y1=min(BY-1u,y+1u);
+          let z0=select(0u,z-1u,z>0u); let z1=min(BZ-1u,z+1u);
+          for(var cz=z0;cz<=z1&&!adj;cz++) {for(var cy=y0;cy<=y1&&!adj;cy++) {
+            let zo=cz*BXY+cy*BX;
+            for(var cx=x0;cx<=x1;cx++) {if(getTabA(zo+cx)==0||getTabB(zo+cx)==0) {adj=true;break;}}
+          }}
+          if(adj) {
+            var mf=0u;
+            let gx=f32(x)*8.0; let gy=f32(y)*8.0; let gz=f32(z)*8.0;
+            if(sqA>=49.0) {
+              let px=max(vaV.x,0.0); let nx=min(vaV.x,0.0);
+              let py=max(vaV.y,0.0); let ny=min(vaV.y,0.0);
+              let pz=max(vaV.z,0.0); let nz=min(vaV.z,0.0);
+              let up=hitDiffA(tA,clI(gx-px+1.5,i32(BX)),clI(gx+5.5-nx,i32(BX)),clI(gy-py+1.5,i32(BY)),clI(gy+5.5-ny,i32(BY)),clI(gz-pz+1.5,i32(BZ)),clI(gz+5.5-nz,i32(BZ)));
+              let dn=hitDiffA(tA,clI(gx+nx+1.5,i32(BX)),clI(gx+5.5+px,i32(BX)),clI(gy+ny+1.5,i32(BY)),clI(gy+5.5+py,i32(BY)),clI(gz+nz+1.5,i32(BZ)),clI(gz+5.5+pz,i32(BZ)));
+              if(up||dn) {mf|=select(0u,1u,up)|select(0u,4u,sqA>=256.0);}
+            }
+            if(sqB>=49.0) {
+              let px=max(vbV.x,0.0); let nx=min(vbV.x,0.0);
+              let py=max(vbV.y,0.0); let ny=min(vbV.y,0.0);
+              let pz=max(vbV.z,0.0); let nz=min(vbV.z,0.0);
+              let up=hitDiffB(tB,clI(gx-px+1.5,i32(BX)),clI(gx+5.5-nx,i32(BX)),clI(gy-py+1.5,i32(BY)),clI(gy+5.5-ny,i32(BY)),clI(gz-pz+1.5,i32(BZ)),clI(gz+5.5-nz,i32(BZ)));
+              let dn=hitDiffB(tB,clI(gx+nx+1.5,i32(BX)),clI(gx+5.5+px,i32(BX)),clI(gy+ny+1.5,i32(BY)),clI(gy+5.5+py,i32(BY)),clI(gz+nz+1.5,i32(BZ)),clI(gz+5.5+pz,i32(BZ)));
+              if(up||dn) {mf|=select(0u,2u,dn)|select(0u,4u,sqB>=256.0);}
+            }
+            if(mf>=3u) {seed=true;}
+          }
+        }
+      }
+    }
+    d=select(min(d+1u,255u),0u,seed);
+    farTmpA[idx]=d;
+  }
+  d=255u;
+  for(var xi=i32(BX)-1;xi>=0;xi--) {
+    let idx=base+u32(xi);
+    let cur=farTmpA[idx];
+    d=select(min(d+1u,255u),0u,cur==0u);
+    farTmpA[idx]=min(cur,d);
+  }
+}
+`;
+export const farZ=meta=>`
+const BX=${meta.field[0]/8}u;
+const BY=${meta.field[1]/8}u;
+const BZ=${meta.field[2]/8}u;
+const BXY=${(meta.field[0]/8)*(meta.field[1]/8)}u;
+@group(0) @binding(0) var<storage,read> farTmpA:array<u32>;
+@group(0) @binding(1) var<storage,read_write> farTmpB:array<u32>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3u) {
+  let x=gid.x; let y=gid.y;
+  if(x>=BX||y>=BY) {return;}
+  var col:array<u32,${meta.field[2]/8}>;
+  let off=y*BX+x;
+  for(var z=0u;z<BZ;z++) {col[z]=farTmpA[z*BXY+off];}
+  for(var z=0u;z<BZ;z++) {
+    var best=255u;
+    for(var z2=0u;z2<BZ;z2++) {
+      let dz=select(z2-z,z-z2,z>z2);
+      best=min(best,max(col[z2],dz));
+    }
+    farTmpB[z*BXY+off]=best;
+  }
+}
+`;
+export const farY=(meta,farStride)=>`
+const BX=${meta.field[0]/8}u;
+const BY=${meta.field[1]/8}u;
+const BZ=${meta.field[2]/8}u;
+const BXY=${(meta.field[0]/8)*(meta.field[1]/8)}u;
+const BRICKS=${(meta.field[0]/8)*(meta.field[1]/8)*(meta.field[2]/8)}u;
+const FAR_STRIDE=${farStride}u;
+struct FarU {mode:u32,needScan:u32,overlap:u32,pad:u32}
+@group(0) @binding(0) var<uniform> U:FarU;
+@group(0) @binding(1) var<storage,read> tabA:array<u32>;
+@group(0) @binding(2) var<storage,read> farTmpB:array<u32>;
+@group(0) @binding(3) var<storage,read_write> farStage:array<u32>;
+@group(0) @binding(4) var<storage,read_write> phiState:array<i32>;
+@group(0) @binding(5) var<storage,read_write> lists:array<u32>;
+@group(0) @binding(6) var<storage,read_write> blendArgs:array<atomic<u32>>;
+fn getTabA(i:u32)->i32 {return bitcast<i32>(tabA[i>>2u]<<((3u-(i&3u))*8u))>>24u;}
+fn emitBrick(idx:u32,d:u32) {
+  if(d<=2u) {
+    let k=atomicAdd(&blendArgs[3],1u);
+    lists[k]=idx;
+    if((k&63u)==0u) {atomicAdd(&blendArgs[0],1u);}
+    phiState[idx]=0;
+  } else {
+    let st=getTabA(idx);
+    let prev=select(phiState[idx],0,idx<U.overlap);
+    if(prev!=st) {
+      phiState[idx]=st;
+      let k=atomicAdd(&blendArgs[7],1u);
+      lists[BRICKS+k]=(idx<<1u)|select(0u,1u,st==-2);
+      if((k&63u)==0u) {atomicAdd(&blendArgs[4],1u);}
+    }
+  }
+}
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3u) {
+  let hx=gid.x; let z=gid.y;
+  let x0=hx*2u;
+  if(x0>=BX||z>=BZ) {return;}
+  let has1=x0+1u<BX;
+  let zOff=z*BXY;
+  var c0:array<u32,${meta.field[1]/8}>;
+  var c1:array<u32,${meta.field[1]/8}>;
+  for(var y=0u;y<BY;y++) {
+    c0[y]=farTmpB[zOff+y*BX+x0];
+    if(has1) {c1[y]=farTmpB[zOff+y*BX+x0+1u];}
+  }
+  for(var y=0u;y<BY;y++) {
+    var d0_0=255u; var d1_0=255u;
+    var d0_1=255u; var d1_1=255u;
+    for(var y2=0u;y2<=y;y2++) {
+      let dy=y-y2;
+      d0_0=min(d0_0,max(c0[y2],dy));
+      if(has1) {d0_1=min(d0_1,max(c1[y2],dy));}
+    }
+    for(var y2=y;y2<BY;y2++) {
+      let dy=y2-y;
+      d1_0=min(d1_0,max(c0[y2],dy));
+      if(has1) {d1_1=min(d1_1,max(c1[y2],dy));}
+    }
+    farStage[(z*BY+y)*FAR_STRIDE+hx]=(d0_0|(d1_0<<8u))|((d0_1|(d1_1<<8u))<<16u);
+    if(U.needScan!=0u) {
+      let idx0=zOff+y*BX+x0;
+      emitBrick(idx0,min(d0_0,d1_0));
+      if(has1) {emitBrick(idx0+1u,min(d0_1,d1_1));}
+    }
+  }
+}
+`;
+export const blend=(half,stride,bricks)=>`
+struct Mix {f:f32,dt:f32,voxel:f32,pad:u32}
 @group(0) @binding(0) var<uniform> m:Mix;
 @group(0) @binding(1) var samp:sampler;
 @group(0) @binding(2) var A:texture_3d<f32>;
 @group(0) @binding(3) var B:texture_3d<f32>;
 @group(0) @binding(4) var va:texture_3d<f32>;
 @group(0) @binding(5) var vb:texture_3d<f32>;
-@group(0) @binding(6) var<storage,read> activeList:array<u32>;
-@group(0) @binding(7) var<storage,read> fillList:array<u32>;
+@group(0) @binding(6) var<storage,read> lists:array<u32>;
+@group(0) @binding(7) var<storage,read> blendArgs:array<u32>;
 @group(0) @binding(8) ${half?`var out:texture_storage_3d<${half},write>`:`var<storage,read_write> out:array<u32>`};
 @group(0) @binding(9) var flowOut:texture_storage_3d<rgba8snorm,write>;
 var<workgroup> vf:array<vec3f,27>;
@@ -339,9 +529,9 @@ var<workgroup> vf:array<vec3f,27>;
   textureStore(flowOut,g,mix(textureLoad(va,g,0),textureLoad(vb,g,0),m.f));
 }
 @compute @workgroup_size(${half?'8,8,1':'4,8,1'}) fn fill(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_id) l:vec3u) {
-  let w=wg.x+wg.y*256u;
-  if(w>=m.nFill) {return;}
-  let packed=fillList[w];
+  let w=wg.x*64u+wg.y;
+  if(w>=blendArgs[7]) {return;}
+  let packed=lists[${bricks}u+w];
   let idx=packed>>1u;
   let b=textureDimensions(va);
   let t=idx/b.x;
@@ -397,9 +587,9 @@ fn col(g:vec3u,lx:u32,ly:u32,invN:vec3f)${half?'':'->array<f32,8>'} {
 }
 @compute @workgroup_size(${half?'8,8,1':'4,8,1'}) fn main(@builtin(workgroup_id) wg:vec3u,
     @builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) j:u32) {
-  let w=wg.x+wg.y*256u;
-  if(w>=m.nActive) {return;}
-  let idx=activeList[w];
+  let w=wg.x*64u+wg.y;
+  if(w>=blendArgs[3]) {return;}
+  let idx=lists[w];
   let b=textureDimensions(va);
   let t=idx/b.x;
   let g=vec3u(idx%b.x,t%b.y,t/b.y);
@@ -420,7 +610,7 @@ fn col(g:vec3u,lx:u32,ly:u32,invN:vec3f)${half?'':'->array<f32,8>'} {
 export const foam=halfStore=>`
 @group(1) @binding(0) var<uniform> T:Step;
 @group(1) @binding(1) var<storage,read_write> drops:array<Drop>;
-@group(1) @binding(2) var<storage,read> births:array<Drop>;
+@group(1) @binding(2) var<storage,read> births:array<Birth>;
 @group(1) @binding(3) var<storage,read_write> cells:array<atomic<u32>>;
 struct Visible {vertices:atomic<u32>,count:u32,first:u32,base:u32,ids:array<u32>}
 @group(1) @binding(4) var<storage,read_write> seen:Visible;
@@ -465,35 +655,35 @@ fn fastNormal(x:vec3f)->vec3f {
       bub=true;
     }
   }
-  var d:Drop;
+  var pos:vec3f; var vel:vec3f;
   let wide=select(2.4,3.2,air||bub)*S.dx;
-  d.pos=b.pos+r.xyz*wide+b.vel*(q.y-0.5)*max(T.dt,STEP);
+  pos=b.pos+r.xyz*wide+b.vel*(q.y-0.5)*max(T.dt,STEP);
   if(bub) {
-    d.pos-=n0*h*(1.4+3.6*j.x);
+    pos-=n0*h*(1.4+3.6*j.x);
   } else if(air&&b.kind<=0.5) {
-    d.pos+=n0*h*(0.5+1.2*j.x);
+    pos+=n0*h*(0.5+1.2*j.x);
   }
-  d.pos=clamp(d.pos,vec3f(S.wall.x,0,0)+0.004,S.tank.xyz-0.004);
-  d.pos.y+=max(0.0,0.004-slope(d.pos));
+  pos=clamp(pos,vec3f(S.wall.x,0,0)+0.004,S.tank.xyz-0.004);
+  pos.y+=max(0.0,0.004-slope(pos));
   for(var gi=0u;gi<GATES;gi++) {
     let gg=S.gates[gi];
-    if(gg.z>0.0&&min(b.pos.y,d.pos.y)<gg.z) {
-      if(b.pos.x<=gg.x&&d.pos.x>gg.x-0.004) {d.pos.x=gg.x-0.004;}
-      else if(b.pos.x>=gg.y&&d.pos.x<gg.y+0.004) {d.pos.x=gg.y+0.004;}
+    if(gg.z>0.0&&min(b.pos.y,pos.y)<gg.z) {
+      if(b.pos.x<=gg.x&&pos.x>gg.x-0.004) {pos.x=gg.x-0.004;}
+      else if(b.pos.x>=gg.y&&pos.x<gg.y+0.004) {pos.x=gg.y+0.004;}
     }
   }
-  d.pos=gateOut(d.pos,0.004);
-  d.vel=b.vel*(1.0+0.20*r.w)+(j.xyz-0.5)*(0.35*PACE+0.24*bSpd);
+  pos=gateOut(pos,0.004);
+  vel=b.vel*(1.0+0.20*r.w)+(j.xyz-0.5)*(0.35*PACE+0.24*bSpd);
   if(air&&b.kind<=0.5) {
-    d.vel+=n0*(0.4+0.95*q.z)*PACE+vec3f(0.0,(0.25+0.75*j.y)*PACE,0.0);
+    vel+=n0*(0.4+0.95*q.z)*PACE+vec3f(0.0,(0.25+0.75*j.y)*PACE,0.0);
   } else if(bub) {
-    d.vel-=n0*(0.3+0.75*q.z)*PACE;
+    vel-=n0*(0.3+0.75*q.z)*PACE;
   }
-  d.life=select(0.45+0.55*j.w,0.48+0.47*j.w,bub);
+  let life=select(0.45+0.55*j.w,0.48+0.47*j.w,bub);
   let wt=max(1.0,floor(T.weight+q.z));
-  d.kind=packKind(wt,0.002+0.996*q.w,air,bub);
+  let kind=packKind(wt,0.002+0.996*q.w,air,bub);
   let dst=(T.head+i)%T.capacity;
-  drops[dst]=d;
+  drops[dst]=makeDrop(pos,life,vel,kind);
   atomicOr(&aliveBits[dst>>5u],1u<<(dst&31u));
 }
 @compute @workgroup_size(64) fn emit(@builtin(global_invocation_id) g:vec3u) {
@@ -536,108 +726,110 @@ fn fastNormal(x:vec3f)->vec3f {
   if(score<=0.15+j.x*0.95) {return;}
   let air=j.y<clamp((spd-1.6)*0.12+max(0.0,curv-0.30)*0.22+solidProx*0.20,0.0,0.35)&&(n0.y>0.0||solidProx>0.22||curv>0.35);
   let bub=!air&&j.y<0.48&&(conv>0.30||solidProx>0.28||turb>1.0);
-  var d:Drop;
-  d.pos=x+select(n0*(0.003),select(-n0*h*(1.5+3.6*j.z),n0*h*(0.5+1.2*j.z),air),air||bub);
-  d.pos=clamp(d.pos,low,high);
-  d.pos.y+=max(0.0,0.004-slope(d.pos));
-  d.pos=gateOut(d.pos,0.004);
-  d.vel=u+(j.xyz-0.5)*(0.50*PACE+0.28*uSpd)+select(vec3f(0),n0*(0.75*PACE)+vec3f(0,0.65*PACE,0),air);
-  d.life=0.52+0.55*j.w;
+  var pos=x+select(n0*(0.003),select(-n0*h*(1.5+3.6*j.z),n0*h*(0.5+1.2*j.z),air),air||bub);
+  pos=clamp(pos,low,high);
+  pos.y+=max(0.0,0.004-slope(pos));
+  pos=gateOut(pos,0.004);
+  let vel=u+(j.xyz-0.5)*(0.50*PACE+0.28*uSpd)+select(vec3f(0),n0*(0.75*PACE)+vec3f(0,0.65*PACE,0),air);
+  let life=0.52+0.55*j.w;
   let areaW=f32(nb)*(64.0*h*h)*(1.0/2560.0)*6.8;
   let wt=max(1.0,floor(areaW+j.z));
-  d.kind=packKind(wt,0.002+0.996*fract(j.w*17.3+q.x),air,bub);
+  let kind=packKind(wt,0.002+0.996*fract(j.w*17.3+q.x),air,bub);
   let dst=(T.head+T.births*T.copies+i)%T.capacity;
-  drops[dst]=d;
+  drops[dst]=makeDrop(pos,life,vel,kind);
   atomicOr(&aliveBits[dst>>5u],1u<<(dst&31u));
 }
 @compute @workgroup_size(256) fn advance(@builtin(global_invocation_id) g:vec3u) {
   let i=g.x;
   if(i>=T.capacity) {return;}
   if((atomicLoad(&aliveBits[i>>5u])&(1u<<(i&31u)))==0u) {return;}
-  var d=drops[i];
+  let dr=drops[i];
+  var pos=dropPos(dr);
+  var vel=dropVel(dr);
+  var life=dropLife(dr);
   let h=S.field.w;
-  let s=sd(d.pos);
+  let s=sd(pos);
   let dt=T.dt;
-  let ak=abs(d.kind);
-  var air=d.kind<0.0;
+  let ak=abs(dr.kind);
+  var air=dr.kind<0.0;
   var bub=!air&&ak>=128.0;
   let baseK=select(ak,ak-128.0,bub);
   let fk=floor(baseK);
   let wt=max(1.0,fk);
   let r=baseK-fk;
-  if(air&&(s<-0.8*h||(s<-0.3*h&&d.vel.y<=0.0))) {
+  if(air&&(s<-0.8*h||(s<-0.3*h&&vel.y<=0.0))) {
     air=false;
     bub=false;
-    d.life*=select(0.72,0.35,r<0.38);
+    life*=select(0.72,0.35,r<0.38);
   }
   if(!air&&!bub&&s<-2.2*h) {bub=true;}
   if(bub&&s>-0.45*h) {bub=false;}
   var fade=0.0;
   if(bub) {
-    let u=flow(d.pos);
+    let u=flow(pos);
     let rise=vec3f(0.0,PACE*(0.16+0.52*r*r),0.0);
-    d.vel=mix(u+rise,d.vel,exp(-10.0*dt));
+    vel=mix(u+rise,vel,exp(-10.0*dt));
     fade=0.30+0.18*r;
   } else if(!air) {
     if(s>clamp(2.4*h,0.07,0.18)) {
       air=true;
     } else {
-      let u=flow(d.pos);
-      let n=fastNormal(d.pos);
-      air=s>0.35*h&&dot(d.vel-u,n)>0.62*PACE&&length(d.vel)>2.1*PACE;
+      let u=flow(pos);
+      let n=fastNormal(pos);
+      air=s>0.35*h&&dot(vel-u,n)>0.62*PACE&&length(vel)>2.1*PACE;
       if(!air) {
-        d.vel=mix(u,d.vel,exp(-12.0*dt));
-        d.pos-=n*(s-0.002)*(1.0-exp(-45.0*dt));
+        vel=mix(u,vel,exp(-12.0*dt));
+        pos-=n*(s-0.002)*(1.0-exp(-45.0*dt));
         let calm=1.0-smoothstep(0.15*PACE,0.65*PACE,length(u));
         fade=0.16+0.52*r*r+0.36*calm;
       }
     }
   }
   if(air) {
-    d.vel.y-=G*dt;
+    vel.y-=G*dt;
     let m=1.0-r;
-    let drag=0.10+1.65*m*m+(0.06+0.42*m*m)*length(d.vel)/PACE;
-    d.vel*=exp(-drag*dt);
+    let drag=0.10+1.65*m*m+(0.06+0.42*m*m)*length(vel)/PACE;
+    vel*=exp(-drag*dt);
     fade=0.30+0.42*m*m;
   }
-  let oldPos=d.pos;
-  d.pos+=d.vel*dt;
+  let oldPos=pos;
+  pos+=vel*dt;
   let low=vec3f(S.wall.x+0.003,0.003,0.003);
   let high=S.tank.xyz-0.003;
-  let wall=(d.pos<low)|((d.pos>high)&vec3<bool>(true,false,true));
-  d.vel=select(d.vel,vec3f(0),wall);
-  d.pos=clamp(d.pos,low,high+vec3f(0,9,0));
-  let sunk=0.003-slope(d.pos);
-  if(sunk>0.0) {d.pos.y+=sunk;d.vel.y=max(d.vel.y,S.wall.z*d.vel.x);}
+  let wall=(pos<low)|((pos>high)&vec3<bool>(true,false,true));
+  vel=select(vel,vec3f(0),wall);
+  pos=clamp(pos,low,high+vec3f(0,9,0));
+  let sunk=0.003-slope(pos);
+  if(sunk>0.0) {pos.y+=sunk;vel.y=max(vel.y,S.wall.z*vel.x);}
   var hitGate=false;
   for(var gi=0u;gi<GATES;gi++) {
     let gg=S.gates[gi];
-    if(gg.z>0.0&&min(oldPos.y,d.pos.y)<gg.z) {
-      if(oldPos.x<=gg.x&&d.pos.x>gg.x-0.003) {d.pos.x=gg.x-0.003;d.vel.x=0.0;hitGate=true;}
-      else if(oldPos.x>=gg.y&&d.pos.x<gg.y+0.003) {d.pos.x=gg.y+0.003;d.vel.x=0.0;hitGate=true;}
+    if(gg.z>0.0&&min(oldPos.y,pos.y)<gg.z) {
+      if(oldPos.x<=gg.x&&pos.x>gg.x-0.003) {pos.x=gg.x-0.003;vel.x=0.0;hitGate=true;}
+      else if(oldPos.x>=gg.y&&pos.x<gg.y+0.003) {pos.x=gg.y+0.003;vel.x=0.0;hitGate=true;}
     }
   }
-  let free=gateOut(d.pos,0.003);
-  let outGate=free!=d.pos;
-  d.vel=select(d.vel,vec3f(0),outGate);
+  let free=gateOut(pos,0.003);
+  let outGate=free!=pos;
+  vel=select(vel,vec3f(0),outGate);
   if(air&&(any(wall)||sunk>0.0||hitGate||any(outGate))) {
     air=false;
     bub=false;
-    d.vel*=0.35;
-    d.life*=0.55;
+    vel*=0.35;
+    life*=0.55;
   }
-  d.pos=free;
-  d.life-=dt*fade;
-  if(d.life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
-  d.kind=packKind(wt,r,air,bub);
-  drops[i]=d;
+  pos=free;
+  life-=dt*fade;
+  if(life<=0.0) {atomicAnd(&aliveBits[i>>5u],~(1u<<(i&31u)));return;}
+  let kind=packKind(wt,r,air,bub);
+  drops[i]=makeDrop(pos,life,vel,kind);
   if(T.visible==0u) {return;}
-  if(air||(!bub&&r>0.84&&d.life>0.25&&s>-1.5*h)) {seen.ids[atomicAdd(&seen.vertices,3u)/3u]=i;}
+  if(air||(!bub&&r>0.84&&life>0.25&&s>-1.5*h)) {seen.ids[atomicAdd(&seen.vertices,3u)/3u]=i;}
   let n=vec3i(vec3u(S.field.xyz)/2u);
   let jit=hash4(vec4u(i,3u,17u,5u)).xyz;
-  let c=vec3i(floor(grid(d.pos)/2.0-0.25+jit));
+  let c=vec3i(floor(grid(pos)/2.0-0.25+jit));
   if(all(c>=vec3i(0))&&all(c<n)) {
-    let age=min(1.0,d.life*2.8);
+    let age=min(1.0,life*2.8);
     let roleW=select(select(1.0,0.85,bub),select(0.55,1.25,r<0.22),air);
     let val=u32(age*wt*roleW*256.0);
     if(val>0u) {
@@ -1953,7 +2145,9 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   var v:V;
   v.p=vec4f(0,0,-1,1);
   let d=drops[seen.ids[i]];
-  let c=S.proj*vec4f(d.pos,1);
+  let dPos=dropPos(d);
+  let dLife=dropLife(d);
+  let c=S.proj*vec4f(dPos,1);
   if(c.w<0.05) {return v;}
   let air=d.kind<0.0;
   let ak=abs(d.kind);
@@ -1968,14 +2162,14 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
     select(mix(0.0024,0.0118,pow(max(0.0,(k-0.18)/0.82),2.2))*sc,mix(0.016,0.038,1.0-k/0.18)*sc,mist),
     air);
   let px=r*S.size.z/c.w;
-  if(!air&&px*px*min(1.0,d.life*4.0)<0.014) {return v;}
+  if(!air&&px*px*min(1.0,dLife*4.0)<0.014) {return v;}
   let w=select(max(px,0.68),select(max(px,1.35),max(px*1.7,2.5),mist),air);
   let corner=vec2f(f32(j&1u),f32(j>>1u))*4.0-1.0;
   let at=c.xy/c.w;
   var delta=corner*w;
   var stretch=1.0;
   if(ultra()&&air) {
-    let cv=S.proj*vec4f(d.vel,0.0);
+    let cv=S.proj*vec4f(dropVel(d),0.0);
     let vPx=(cv.xy-at*cv.w)*S.size.xy*(0.0028/(c.w*PACE));
     let speed=length(vPx);
     let dir=vPx/max(speed,1e-5);
@@ -1983,15 +2177,15 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
     delta+=dir*(dot(dir,delta)*(stretch-1.0));
   }
   let off=delta+vec2f(-S.right.w,S.up.w);
-  let dp=d.pos-S.eye.xyz;
+  let dp=dPos-S.eye.xyz;
   let z=length(dp);
   v.p=vec4f(at+off/S.size.xy*2.0,z/16384.0,1);
   v.uv=corner;
   let cover=px*px/(w*w);
-  let fade=min(1.0,d.life*3.2);
+  let fade=min(1.0,dLife*3.2);
   v.a=cover*fade*select(0.58,select(0.36,0.090,mist),air);
   if(air) {
-    let gap=min(d.pos.xz-vec2f(S.wall.x,0),S.tank.xz-d.pos.xz);
+    let gap=min(dPos.xz-vec2f(S.wall.x,0),S.tank.xz-dPos.xz);
     v.a*=smoothstep(0.003,S.dx,min(gap.x,gap.y));
     if(ultra()) {
       let sizeFade=1.0-smoothstep(0.018,0.06,px/S.size.y);
