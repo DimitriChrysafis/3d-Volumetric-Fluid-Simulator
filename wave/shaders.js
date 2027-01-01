@@ -75,12 +75,13 @@ const INV_BRICK=${f(1/(8*meta.voxel))};
 const BRICK_OFF=${f(meta.lo/(8*meta.voxel)+0.0625)};
 const INV_BLOCKS=vec3f(${meta.field.map(n=>f(8/n)).join(',')});
 const FAR_TOP=vec3i(${meta.field.map(n=>n/8-1).join(',')});
-fn crossing(o:vec3f,d:vec3f,end:f32,side:f32)->vec2f {
+fn crossing(o:vec3f,d:vec3f,end:f32,side:f32)->vec2f {return crossingFrom(o,d,end,side,0.0);}
+fn crossingFrom(o:vec3f,d:vec3f,end:f32,side:f32,t0:f32)->vec2f {
   let g=o*INV_BRICK+BRICK_OFF;
   let q=d*INV_BRICK;
   let inv=1.0/max(abs(q),vec3f(1e-9));
   let hs=H*side;
-  var t=0.0;
+  var t=t0;
   for(var i=0;i<150;i++) {
     if(t>=end) {return vec2f(-1.0,end);}
     let p=g+q*t;
@@ -124,10 +125,12 @@ fn bodyRest(i:u32,x:vec3f)->vec3f {
   let v=x-b.center.xyz;
   return vec3f(dot(b.m0.xyz,v),dot(b.m1.xyz,v),dot(b.m2.xyz,v))+b.rest.xyz;
 }
-fn bodyMarch(o:vec3f,d:vec3f,end:f32)->f32 {
+fn bodyMarchMask(o:vec3f,d:vec3f,end:f32,mask:u32)->f32 {
+  if(mask==0u) {return -1.0;}
   var best=end;
   var found=-1.0;
   for(var k=0u;k<BODIES;k++) {
+    if((mask&(1u<<k))==0u) {continue;}
     let b=S.bodies[k];
     let v=b.center.xyz-o;
     let c=dot(v,d);
@@ -157,6 +160,7 @@ fn bodyMarch(o:vec3f,d:vec3f,end:f32)->f32 {
   }
   return found;
 }
+fn bodyMarch(o:vec3f,d:vec3f,end:f32)->f32 {return bodyMarchMask(o,d,end,~0u);}
 fn bodyNormal(i:u32,x:vec3f)->vec4f {
   if(S.bodies[i].color.w<2.0) {
     let h=vec2f(0.008*S.bodies[i].center.w,0);
@@ -1108,6 +1112,58 @@ ${!p?`
   glowOut[g.x+(g.y+n.y*g.z)*${p.glowStride}u]=pack2x16float(min(mix(v,prev,k),vec2f(65504.0)));
 }`}`;
 
+export const tileClassify=`
+@group(1) @binding(0) var<storage,read_write> tileInfo:array<vec2u>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3u) {
+  let tx=gid.x; let ty=gid.y;
+  let nT=(vec2u(S.size.xy)+7u)>>vec2u(3u);
+  if(tx>=nT.x||ty>=nT.y) {return;}
+  let pc=vec2f(f32(tx*8u)+4.0,f32(ty*8u)+4.0);
+  let uv=(pc/S.size.xy*2.0-1.0)*vec2f(1.0,-1.0);
+  let d=normalize(S.front.xyz+uv.x*S.right.xyz+uv.y*S.up.xyz);
+  let rSlope=6.2*S.front.w;
+  let eye=S.eye.xyz;
+  let bLo=vec3f(S.wall.x-select(0.0,0.12,PADDLE>0.0),0.0,0.0);
+  let bHi=S.tank.xyz;
+  let pad=vec3f(rSlope*(distance(eye,0.5*(bLo+bHi))+length(0.5*(bHi-bLo)))+0.02);
+  let inv=1.0/select(d,vec3f(1e-9),abs(d)<vec3f(1e-9));
+  let a=(bLo-pad-eye)*inv; let b=(bHi+pad-eye)*inv;
+  let lo=min(a,b); let hi=max(a,b);
+  let t0=max(0.0,max(lo.x,max(lo.y,lo.z)));
+  let t1=min(hi.x,min(hi.y,hi.z));
+  let hitBox=t0<=t1;
+  var bMask=0u;
+  for(var k=0u;k<BODIES;k++) {
+    let bd=S.bodies[k];
+    if(bd.rest.w<=0.0) {continue;}
+    let v=bd.center.xyz-eye;
+    let c=dot(v,d);
+    let rad=bd.rest.w+rSlope*(max(0.0,c)+bd.rest.w)+0.02;
+    if(c+rad<0.0) {continue;}
+    if(dot(v,v)-max(0.0,c)*max(0.0,c)<=rad*rad) {bMask|=1u<<k;}
+  }
+  var tWater=1e4;
+  if(hitBox) {
+    var t=t0;
+    let brickSize=8.0*H;
+    let invSlope=1.0/(1.0+rSlope);
+    let tLo=vec3f(S.wall.x,0.0,0.0);
+    for(var i=0;i<48;i++) {
+      if(t>=t1) {break;}
+      let P=fma(d,vec3f(t),eye);
+      let rCone=rSlope*t;
+      let pC=clamp(P,tLo,bHi);
+      let dTank=length(P-pC);
+      let f2=textureLoad(farT,clamp(vec3i(floor(pC*INV_BRICK+BRICK_OFF)),vec3i(0),FAR_TOP),0).rg;
+      let dSafe=max(dTank,(f32(min(f2.x,f2.y))-1.25)*brickSize);
+      if(dSafe<=rCone+0.15*H) {tWater=max(0.0,t-0.15*H);break;}
+      t+=(dSafe-rCone)*invSlope;
+      if(i==47) {tWater=max(0.0,t-0.15*H);}
+    }
+  }
+  tileInfo[ty*nT.x+tx]=vec2u(select(0u,0x80000000u,hitBox)|bMask,bitcast<u32>(tWater));
+}
+`;
 const makeShading=fast=>`
 @group(1) @binding(0) var sky:texture_2d<f32>;
 @group(1) @binding(1) var skySamp:sampler;
@@ -1663,6 +1719,8 @@ fn surfaceY(p:vec3f)->f32 {
   }
   return mix(lo,hi,slo/(slo-shi));
 }
+var<private> tWater:f32;
+var<private> tileBodyMask:u32;
 fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
   ${fast?'var s0=vec3u(0u); var u=fract(seed+0.75487767);':'var s0=vec3u(0u); var s1=vec3u(0u); var s2=vec3u(0u); var s3=vec3u(0u);'}
   var o=eye;
@@ -1671,6 +1729,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
   var color=h3(0);
   var depth=1e4;
   var st=4u;
+  var priAir=true;
   if(all(eye>vec3f(S.wall.x,0,0))&&all(eye<S.tank.xyz)&&slope(eye)>0.0) {st=4u|select(1u,2u,sd(eye)<0.0);}
   var alive=true;
   for(var i=0;i<13;i++) {
@@ -1684,7 +1743,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
       let e=boxIn(o,d);
       let w=paddle(o,d);
       var tb=-1.0;
-      if(S.ambient.w>0.0) {tb=bodyMarch(o,d,select(60.0,e.w,e.w>=0.0));}
+      if(S.ambient.w>0.0) {tb=bodyMarchMask(o,d,select(60.0,e.w,e.w>=0.0),select(~0u,tileBodyMask,i==0));}
       if(tb>=0.0) {
         ev=8u|(hit<<9u); o+=d*tb;
         if(first) {depth=select(0.0,depth,depth<1e4)+tb;}
@@ -1730,6 +1789,7 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
               color+=thr*hf(film*spec*0.24)*h3(S.power.rgb);
               thr*=hf(1.0-0.15*wet);
               d=normalize(d+vec3f(v*mask*film*0.24,0));
+              if(mask>0.0) {priAir=false;}
             }
           }
           let a=rim(o);
@@ -1767,10 +1827,15 @@ fn trace(eye:vec3f,dir:vec3f,seed:f32)->Hit {
       }
     } else {
       let inside=place==2u;
+      let usePri=priAir&&!inside;
+      priAir=false;
       let out=boxOut(o,d);
-      let water=crossing(o,d,out.w,select(1.0,-1.0,inside));
+      let distEye=select(0.0,depth,depth<1e4);
+      let t0=select(0.0,max(0.0,tWater-distEye-0.002),usePri);
+      let water=crossingFrom(o,d,out.w,select(1.0,-1.0,inside),t0);
       if(inside&&water.x==0.0&&water.y==0.0) {st=(st&~3u)|1u;continue;}
-      let tb=solid(o,d,select(out.w,water.x,water.x>=0.0));
+      let wEnd=select(out.w,water.x,water.x>=0.0);
+      let tb=panels(o,d,wEnd,bodyMarchMask(o,d,wEnd,select(~0u,tileBodyMask,usePri)));
       let end=select(out.w,tb,tb>=0.0);
       let t=select(water.x,-1.0,tb>=0.0);
       let len=select(end,t,t>=0.0);
@@ -2123,14 +2188,29 @@ const fullscreen=`@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position
   return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1);
 }`;
 const mainTail=`
-struct Wet {@location(0) color:vec4f,@location(1) depth:vec4f,@builtin(frag_depth) z:f32}
-${fullscreen}
-@fragment fn wet(@builtin(position) p:vec4f)->Wet {
-  let uv=((p.xy+vec2f(S.right.w,S.up.w))/S.size.xy*2.0-1.0)*vec2f(1,-1);
+@group(1) @binding(6) var<storage,read> tileInfo:array<vec2u>;
+@group(1) @binding(7) var outColor:texture_storage_2d<rgba16float,write>;
+@group(1) @binding(8) var outDepth:texture_storage_2d<r32float,write>;
+@compute @workgroup_size(8,8) fn wet(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) wg:vec3u) {
+  let px=gid.x; let py=gid.y;
+  if(px>=u32(S.size.x)||py>=u32(S.size.y)) {return;}
+  let p=vec2f(f32(px)+0.5,f32(py)+0.5);
+  let uv=((p+vec2f(S.right.w,S.up.w))/S.size.xy*2.0-1.0)*vec2f(1,-1);
   let d=normalize(S.front.xyz+uv.x*S.right.xyz+uv.y*S.up.xyz);
-  let q=fract(52.9829189*fract(dot(p.xy,vec2f(0.06711056,0.00583715))))+fract(0.61803399*(S.frame%1024.0));
+  let nTx=(u32(S.size.x)+7u)>>3u;
+  let info=tileInfo[wg.y*nTx+wg.x];
+  if((info.x&0x80000000u)==0u&&(S.ambient.w<=0.0||(info.x&0x7fffffffu)==0u)) {
+    let c=world(S.eye.xyz,d,0.0,300.0);
+    textureStore(outColor,vec2i(i32(px),i32(py)),vec4f(min(vec3f(c),vec3f(60)),1));
+    textureStore(outDepth,vec2i(i32(px),i32(py)),vec4f(select(1e4,-S.eye.y/d.y,d.y<0.0),0,0,0));
+    return;
+  }
+  tileBodyMask=info.x&0x7fffffffu;
+  tWater=bitcast<f32>(info.y);
+  let q=fract(52.9829189*fract(dot(p,vec2f(0.06711056,0.00583715))))+fract(0.61803399*(S.frame%1024.0));
   let h=trace(S.eye.xyz,d,fract(q));
-  return Wet(vec4f(min(vec3f(h.color),vec3f(60)),1),vec4f(h.depth,0,0,0),(h.depth+0.03)/16384.0);
+  textureStore(outColor,vec2i(i32(px),i32(py)),vec4f(min(vec3f(h.color),vec3f(60)),1));
+  textureStore(outDepth,vec2i(i32(px),i32(py)),vec4f(h.depth,0,0,0));
 }`;
 export const main=makeShading(false)+mainTail;
 export const mainFast=makeShading(true)+mainTail;
@@ -2138,7 +2218,8 @@ export const spray=`
 @group(1) @binding(0) var<storage,read> drops:array<Drop>;
 struct Visible {vertices:u32,count:u32,first:u32,base:u32,ids:array<u32>}
 @group(1) @binding(1) var<storage,read> seen:Visible;
-struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpolate(flat) a:f32,@location(2) @interpolate(flat) lit:f32,@location(3) @interpolate(flat) info:vec4f,@location(4) @interpolate(flat) halfV:vec3f}
+@group(1) @binding(2) var depthT:texture_2d<f32>;
+struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpolate(flat) a:f32,@location(2) @interpolate(flat) lit:f32,@location(3) @interpolate(flat) info:vec4f,@location(4) @interpolate(flat) halfV:vec3f,@location(5) @interpolate(flat) dist:f32}
 @vertex fn vs(@builtin(vertex_index) vertex:u32)->V {
   let j=vertex%3u;
   let i=vertex/3u;
@@ -2179,7 +2260,8 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
   let off=delta+vec2f(-S.right.w,S.up.w);
   let dp=dPos-S.eye.xyz;
   let z=length(dp);
-  v.p=vec4f(at+off/S.size.xy*2.0,z/16384.0,1);
+  v.p=vec4f(at+off/S.size.xy*2.0,0.0,1);
+  v.dist=z;
   v.uv=corner;
   let cover=px*px/(w*w);
   let fade=min(1.0,dLife*3.2);
@@ -2205,7 +2287,7 @@ struct V {@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) @interpo
 }
 @fragment fn fs(v:V)->@location(0) vec4f {
   let r=dot(v.uv,v.uv);
-  if(r>1.0) {discard;}
+  if(r>1.0||v.dist>textureLoad(depthT,vec2i(v.p.xy),0).r+0.03) {discard;}
   let t=1.0-r;
   if(v.info.w>0.5) {
     let a=v.a*t*t*t;

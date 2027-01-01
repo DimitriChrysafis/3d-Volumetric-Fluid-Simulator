@@ -110,7 +110,13 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const gBlend=layout(C,[un,sm,t3,t3,t3,t3,ro,ro,halfStore?{storageTexture:{access:'write-only',format:half,viewDimension:'3d'}}:rw,{storageTexture:{access:'write-only',format:'rgba8snorm',viewDimension:'3d'}}]);
   const gFarX=layout(C,[un,ro,ro,t3,t3,rw]),gFarZ=layout(C,[ro,rw]),gFarY=layout(C,[un,ro,ro,rw,rw,rw,rw]);
   const gFoam=layout(C,[un,rw,ro,rw,rw,rw,ro]),gPhoton=layout(C,[rw,rw,un]);
-  const gDamp=layout(C,[rw]),gMain=layout(FV,[t2,sm,t3,t2,t3,ro]),gSpray=layout(FV,[ro,ro]),gResolve=layout(FV,[t2,t2u,t2,sm]);
+  const gDamp=layout(C,[rw]),gTile=layout(C,[rw]);
+  const gMain=layout(C,[t2,sm,t3,t2,t3,ro,ro,{storageTexture:{access:'write-only',format:'rgba16float'}},{storageTexture:{access:'write-only',format:'r32float'}}]);
+  const gSpray=dev.createBindGroupLayout({entries:[
+    {binding:0,visibility:FV,...ro},
+    {binding:1,visibility:FV,...ro},
+    {binding:2,visibility:GPUShaderStage.FRAGMENT,...t2u},
+  ]}),gResolve=layout(FV,[t2,t2u,t2,sm]);
   const wx=Math.ceil(L*16),wy=Math.ceil((meta.glass??H)*16),wz=Math.ceil(B*16);
   const damp=buffer(wx*(wz+2*wy)*4,STORAGE|COPY_DST);
   const shared=code.shared(meta);
@@ -121,9 +127,9 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const draw=(module,l,targets,entry='fs',extra={})=>track(dev.createRenderPipelineAsync({
     layout:l==='auto'?l:pipe(l),vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:entry,targets},primitive:{topology:'triangle-list'},...extra}));
   const f16Head=f16?'enable f16;\nalias hf=f16;\nalias h3=vec3<f16>;':'alias hf=f32;\nalias h3=vec3f;';
-  const mBlend=module(code.blend(halfStore?half:null,phiBpr>>2,bricks)),mFarX=module(code.far(meta,farBpr>>2)),mFarZ=module(code.farZ(meta)),mFarY=module(code.farY(meta,farBpr>>2)),mMain=module(f16Head,shared,code.main),mFoam=module(shared,code.foam(halfStore)),mSettle=module(code.settle(directSettle?null:{LX,LZ,landStride:landBpr>>2,G,glowStride:glowBpr>>2})),mBloom=module(code.bloom),mShrink=module(code.shrink);
+  const mBlend=module(code.blend(halfStore?half:null,phiBpr>>2,bricks)),mFarX=module(code.far(meta,farBpr>>2)),mFarZ=module(code.farZ(meta)),mFarY=module(code.farY(meta,farBpr>>2)),mMain=module(f16Head,shared,code.main),mTile=module(shared,code.tileClassify),mFoam=module(shared,code.foam(halfStore)),mSettle=module(code.settle(directSettle?null:{LX,LZ,landStride:landBpr>>2,G,glowStride:glowBpr>>2})),mBloom=module(code.bloom),mShrink=module(code.shrink);
   const rg11=dev.features.has('rg11b10ufloat-renderable')?'rg11b10ufloat':'rgba16float';
-  const hdr={format:'rgba16float'},bloomFmt={format:rg11},mainTargets=[hdr,{format:'r16float'}],mainDepth={depthStencil:{format:'depth32float',depthCompare:'always',depthWriteEnabled:true}};
+  const hdr={format:'rgba16float'},bloomFmt={format:rg11};
   let pShrinkP=draw(mShrink,'auto',[{format:'rgba8unorm-srgb'}]);
   let skyUp=Promise.resolve(sky).then(img=>{
     if(dead) {img?.close?.();return;}
@@ -180,7 +186,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     }
     return shapeT;
   });
-  const [pDecode,pFarX,pFarZ,pFarY,pFlow,pFillPhi,pBlend,pSpawn,pEmit,pAdvance,pGather,pMark,pPhoton,pGround,pVolume,pDamp,pMain,pSpray,pResolve,pDown,pUp,pShow,skyT,shapeT,spray]=await Promise.all([
+  const [pDecode,pFarX,pFarZ,pFarY,pFlow,pFillPhi,pBlend,pSpawn,pEmit,pAdvance,pGather,pMark,pPhoton,pGround,pVolume,pDamp,pTile,pMain,pSpray,pResolve,pDown,pUp,pShow,skyT,shapeT,spray]=await Promise.all([
     compute(module(code.decode(meta,halfStore?half:null,phiBpr>>2)),'main'),
     compute(mFarX,'farX',[gFarX]),compute(mFarZ,'main',[gFarZ]),compute(mFarY,'main',[gFarY]),
     compute(mBlend,'flow',[gBlend]),compute(mBlend,'fill',[gBlend]),compute(mBlend,'main',[gBlend]),
@@ -189,9 +195,9 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     compute(module(shared,code.photons),'main',[g0,gPhoton],{LX,LZ,GX:G[0],GY:G[1],GZ:G[2]}),
     compute(mSettle,'ground'),compute(mSettle,'volume'),
     compute(module(shared,code.damp),'main',[g0,gDamp]),
-    draw(mMain,[g0,gMain],mainTargets,'wet',mainDepth),
-    draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one-minus-src-alpha'}}},{format:'r16float',writeMask:0}],
-      'fs',{depthStencil:{format:'depth32float',depthCompare:'less-equal',depthWriteEnabled:false}}),
+    compute(mTile,'main',[g0,gTile]),
+    compute(mMain,'wet',[g0,gMain]),
+    draw(module(shared,code.spray),[g0,gSpray],[{...hdr,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one-minus-src-alpha'}}}],'fs'),
     draw(module(shared,code.resolve),[g0,gResolve],[hdr]),
     draw(mBloom,'auto',[bloomFmt],'down'),
     draw(mBloom,'auto',[{...bloomFmt,blend:{color:{srcFactor:'one',dstFactor:'one'},alpha:{srcFactor:'zero',dstFactor:'one'}}}],'up'),
@@ -201,7 +207,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   if(oom) {cleanup();throw Error('Not enough graphics memory for this scene.');}
   pShrinkP=skyUp=skyReady=shapeReady=sky=shapes=adapter=null;
   let pMainFast=pMain;
-  draw(module(f16Head,code.shared(meta,true),code.mainFast),[g0,gMain],mainTargets,'wet',mainDepth).then(p=>{pMainFast=p;},()=>{});
+  compute(module(f16Head,code.shared(meta,true),code.mainFast),'wet',[g0,gMain]).then(p=>{pMainFast=p;},()=>{});
   const group=(layout,...r)=>dev.createBindGroup({layout,entries:r.map((v,binding)=>({binding,resource:v}))});
   const buf=buffer=>({buffer});
   const farView=far.createView(),shapeView=shapeT.createView(),bendView=bendT.createView();
@@ -264,11 +270,10 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   const photonG=group(gPhoton,buf(land),buf(glow),buf(settleB));
   const groundG=dev.createBindGroup({layout:pGround.getBindGroupLayout(0),entries:[{binding:0,resource:buf(land)},{binding:2,resource:directSettle?landView:{buffer:settleBuf,offset:0,size:landBytes}},{binding:4,resource:buf(settleB)},...(directSettle?[]:[{binding:5,resource:landView}])]});
   const volumeG=dev.createBindGroup({layout:pVolume.getBindGroupLayout(0),entries:[{binding:1,resource:buf(glow)},{binding:3,resource:directSettle?glowView:{buffer:settleBuf,offset:landBytes,size:glowBytes}},{binding:4,resource:buf(settleB)},...(directSettle?[]:[{binding:6,resource:glowView}])]});
-  const sprayG=group(gSpray,buf(drops),buf(seen));
-  const mainG=group(gMain,skyT.createView(),wrap,foamView,landView,glowView,buf(damp));
+  const skyView=skyT.createView();
   const dampG=group(gDamp,buf(damp));
 
-  let size=[0,0],targets,flip=0,head=0,hasLast=false,counter=0,still=0,held=0,fresh=4;
+  let size=[0,0],targets,flip=0,head=0,hasLast=false,counter=0,still=0,held=0,fresh=4,tilesValid=false;
   function resize(w,h,ow,oh) {
     if(canvas.width!==size[2]||canvas.height!==size[3]) {still=0;held=0;}
     if(!(Number.isFinite(w)&&Number.isFinite(h)&&Number.isFinite(ow)&&Number.isFinite(oh)&&w>0&&h>0&&ow>0&&oh>0)) return;
@@ -286,9 +291,17 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     if(targets&&!sameOutput) release(targets.output);
     try {
       if(!sameFrame) {
-        const color=mk([w,h],'rgba16float',T|R),depth=mk([w,h],'r16float',T|R),near=mk([w,h],'depth32float',R|transient);
-        next.frame=[color,depth,near];
-        next.mainDesc={colorAttachments:[att(color.createView()),att(depth.createView())],depthStencilAttachment:{view:near.createView(),depthClearValue:0,depthLoadOp:'clear',depthStoreOp:'discard'},timestampWrites:undefined};
+        const color=mk([w,h],'rgba16float',T|R|W),depth=mk([w,h],'r32float',T|W);
+        const colorView=color.createView(),depthView=depth.createView();
+        const tw=(w+7)>>3,th=(h+7)>>3,tileInfo=buffer(tw*th*8,STORAGE);
+        made.push(tileInfo);
+        next.frame=[color,depth,tileInfo];
+        next.tw=tw; next.th=th;
+        next.colorView=colorView; next.depthView=depthView;
+        next.tileG=group(gTile,buf(tileInfo));
+        next.mainG=group(gMain,skyView,wrap,foamView,landView,glowView,buf(damp),buf(tileInfo),colorView,depthView);
+        next.sprayG=group(gSpray,buf(drops),buf(seen),depthView);
+        next.sprayDesc={colorAttachments:[att(colorView,'load')]};
       }
       if(!sameOutput) {
         const history=[0,1].map(()=>mk([ow,oh],'rgba16float',T|R));
@@ -303,8 +316,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
         next.downDesc=v.map(view=>({colorAttachments:[att(view)]}));
         next.upDesc=v.slice(0,-1).map(view=>({colorAttachments:[att(view,'load')]}));
       }
-      const [color,depth]=next.mainDesc.colorAttachments;
-      next.resolve=[0,1].map(i=>group(gResolve,color.view,depth.view,next.resolveDesc[1-i].colorAttachments[0].view,linear));
+      next.resolve=[0,1].map(i=>group(gResolve,next.colorView,next.depthView,next.resolveDesc[1-i].colorAttachments[0].view,linear));
       next.showDesc={colorAttachments:[att(null)]};
     } catch(e) {
       release(made);
@@ -315,7 +327,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     }
     targets=next;
     size=[w,h,ow,oh];
-    still=0; held=0; hasLast=false;
+    still=0; held=0; hasLast=false; tilesValid=false;
   }
 
   let phiStateValid=false;
@@ -600,7 +612,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     head=0;
     still=0;
     fresh=4;
-    hasLast=false;
+    hasLast=false; tilesValid=false;
     if(phiState) phiState.fill(0);
     phiStateValid=false;
     farKey=''; blendKey=''; blendState=''; lastBendKey=''; poseFullKey='';
@@ -624,7 +636,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   }
   const query=timing&&dev.createQuerySet({type:'timestamp',count:6}),stamps=timing&&buffer(48,GPUBufferUsage.QUERY_RESOLVE|COPY_SRC),read=timing&&buffer(48,GPUBufferUsage.MAP_READ|COPY_DST);
   const twDescs=timing?[0,1,2].map(i=>({querySet:query,beginningOfPassWriteIndex:i*2,endOfPassWriteIndex:i*2+1})):null;
-  const photonPassDesc={timestampWrites:undefined};
+  const photonPassDesc={timestampWrites:undefined},tracePassDesc={timestampWrites:undefined};
   let reading=false,ms={},best={},offscreen=0;
   const offscreenDone=()=>{offscreen--;};
   const names=['photons','trace','resolve'];
@@ -632,7 +644,7 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
   function setUltra(on) {
     if(scene[80]===+on) return;
     scene[80]=+on; lastDamp=-1; slice=-1;
-    still=0; hasLast=false;
+    still=0; hasLast=false; tilesValid=false;
   }
   function render({k,f,dt,spawn,view,fade,frozen,holding,measure,covered}) {
     if(!targets||canvas.width<1||canvas.height<1) {still=0;return;}
@@ -697,10 +709,21 @@ export async function renderer(canvas,meta,sky,shapes,adapter) {
     } else ms.photons=0;
     const t=targets;
     flip^=1;
-    t.mainDesc.timestampWrites=measure?twDescs[1]:undefined;
-    let pass=enc.beginRenderPass(t.mainDesc);
-    pass.setPipeline(!scene[80]&&still===0&&fresh===0&&scene[3]>0.5?pMainFast:pMain); pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,mainG); pass.draw(3);
-    pass.setPipeline(pSpray); pass.setBindGroup(1,sprayG); pass.drawIndirect(seen,0);
+    const needTile=!tilesValid||still<=1||dt>0||fresh>0;
+    tracePassDesc.timestampWrites=measure?twDescs[1]:undefined;
+    let pass=enc.beginComputePass(tracePassDesc);
+    pass.setBindGroup(0,activeGroup0);
+    if(needTile) {
+      pass.setPipeline(pTile); pass.setBindGroup(1,t.tileG);
+      pass.dispatchWorkgroups(Math.ceil(t.tw/8),Math.ceil(t.th/8));
+      tilesValid=true;
+    }
+    pass.setPipeline(!scene[80]&&still===0&&fresh===0&&scene[3]>0.5?pMainFast:pMain);
+    pass.setBindGroup(1,t.mainG);
+    pass.dispatchWorkgroups(t.tw,t.th);
+    pass.end();
+    pass=enc.beginRenderPass(t.sprayDesc);
+    pass.setPipeline(pSpray); pass.setBindGroup(0,activeGroup0); pass.setBindGroup(1,t.sprayG); pass.drawIndirect(seen,0);
     pass.end();
     const rDesc=t.resolveDesc[flip];
     rDesc.timestampWrites=measure?twDescs[2]:undefined;
