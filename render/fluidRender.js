@@ -740,6 +740,14 @@ export class FluidRenderer {
         }).catch(() => {});
     }
 
+    // Called after the simulator grew its brick pool
+    setBrickBuffers() {
+        this.cellMassBuffer = this.simulator.cellVelF16Buffer;
+        this._rebuildCullBindGroups();
+        this._rebuildHiZBindGroups();
+        if (this.fluidTargetsAllocated) this._rebuildCompositeBindGroups();
+    }
+
     invalidateCull() {
         this.cullValid = false;
         this.visValid = false;

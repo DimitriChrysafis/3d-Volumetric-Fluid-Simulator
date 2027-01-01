@@ -3,6 +3,8 @@ import { DUCK_STRIDE_FLOATS } from '../scenes.js?v=20261229f';
 
 const BRICK_MAP_WORDS = 35964;
 const BRICK_MAX_POOL = 24576;
+const BRICK_MIN_POOL = 5632;
+const BRICK_POOL_STEP = 2048;
 const TIMESTEP = 0.20;
 const HEAVY_BIN_THRESHOLD = 512;
 const CANNON_RATE = 50000;
@@ -45,6 +47,12 @@ export class MLSMPMSimulator {
         this.duckReadbackPending = false;
         this.duckReadbackQueued = false;
         this.duckReadbackEpoch = 0;
+        this.brickReadbackPending = false;
+        this.brickReadbackQueued = false;
+        this.brickReadbackFrame = 0;
+        this.bricksUsed = 0;
+        this.bricksUsedFrame = 0;
+        this.bricksNeeded = 0;
         this.simTime = 0;
         this.frameCounter = 0;
         this.obstacleBuffer = obstacleBuffer;
@@ -97,16 +105,8 @@ export class MLSMPMSimulator {
         this.preHistSin = 0;
 
         this._createFixedBuffers();
-        this._createBrickBuffers(this._chooseBrickPoolCap(particleCapacity));
+        this._createBrickBuffers(BRICK_MIN_POOL);
         this._createParticleBuffers();
-    }
-
-    _chooseBrickPoolCap(capacity) {
-        const maxSingleBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
-        if (capacity >= 8000000 && maxSingleBuf >= 24576 * 512 * 12) return 24576;
-        if (capacity > 3000000 && maxSingleBuf >= 16384 * 512 * 12) return 16384;
-        if (capacity <= 500000) return 8192;
-        return 10240;
     }
 
     _buffer(label, size, usage) {
@@ -123,7 +123,7 @@ export class MLSMPMSimulator {
     _createFixedBuffers() {
         const { STORAGE, UNIFORM, INDIRECT, COPY_SRC, COPY_DST, MAP_READ } = GPUBufferUsage;
         this.indirectArgsBufs = [0, 1].map((idx) => {
-            const buf = this._buffer(`active blocks indirect args ${idx}`, 12, STORAGE | INDIRECT | COPY_DST);
+            const buf = this._buffer(`active blocks indirect args ${idx}`, 12, STORAGE | INDIRECT | COPY_SRC | COPY_DST);
             this.device.queue.writeBuffer(buf, 0, new Uint32Array([0, 1, 1]));
             return buf;
         });
@@ -138,6 +138,7 @@ export class MLSMPMSimulator {
         this.duckParamsBuffer = this._buffer('duck sim params buffer', 16, UNIFORM | COPY_DST);
         this.duckStatsBuffer = this._buffer('duck alive stats buffer', 4, STORAGE | COPY_DST | COPY_SRC);
         this.duckStatsReadbackBuffer = this._buffer('duck alive stats readback', 4, COPY_DST | MAP_READ);
+        this.brickReadbackBuffer = this._buffer('brick count readback', 8, COPY_DST | MAP_READ);
     }
 
     _createBrickBuffers(poolCap) {
@@ -617,22 +618,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         if (newCapacity <= this.particleCapacity) return;
         const { posBufs, bufIdx, velCmatBuffer, sortedPidBuffer, activeBinsBuffer, renderBinBoundsBuffer, maxActiveBins } = this;
         const copiedOld = [posBufs[bufIdx], velCmatBuffer, activeBinsBuffer, renderBinBoundsBuffer];
-        const poolCap = this._chooseBrickPoolCap(newCapacity);
-        const growBricks = poolCap > this.brickPoolCap;
         posBufs[bufIdx ^ 1].destroy();
         sortedPidBuffer.destroy();
-        if (growBricks) {
-            this.cellMassBuffer.destroy();
-            this.momentumZBuffer.destroy();
-            this.cellVelF16Buffer.destroy();
-        }
         this.particleCapacity = newCapacity;
         this.sortInterval = (this.particleCapacity >= 4000000) ? 4 : 3;
         this._createParticleBuffers();
-        if (growBricks) {
-            this._createBrickBuffers(poolCap);
-            this.needsFullClear = false;
-        }
 
         const enc = this.device.createCommandEncoder();
         if (this.numParticles > 0) {
@@ -641,10 +631,6 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         }
         enc.copyBufferToBuffer(activeBinsBuffer, 0, this.activeBinsBuffer, 0, maxActiveBins * 16);
         enc.copyBufferToBuffer(renderBinBoundsBuffer, 0, this.renderBinBoundsBuffer, 0, maxActiveBins * 8);
-        if (growBricks) {
-            enc.clearBuffer(this.indirectArgsBufs[0], 0, 4);
-            enc.clearBuffer(this.indirectArgsBufs[1], 0, 4);
-        }
         this.device.queue.submit([enc.finish()]);
 
         this.bufIdx = 0;
@@ -655,6 +641,18 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         this.device.queue.onSubmittedWorkDone().then(() => {
             for (const buf of copiedOld) buf.destroy();
         }).catch(() => {});
+    }
+
+    // Call between frames that simulate: the grid starts empty and the next substep fills it
+    growBricks(needed = this.bricksNeeded) {
+        const poolCap = Math.min(BRICK_MAX_POOL, Math.ceil(needed / BRICK_POOL_STEP) * BRICK_POOL_STEP);
+        if (needed <= this.brickPoolCap || poolCap <= this.brickPoolCap) return false;
+        for (const buf of [this.cellMassBuffer, this.momentumZBuffer, this.cellVelF16Buffer]) buf.destroy();
+        this._createBrickBuffers(poolCap);
+        for (const buf of this.indirectArgsBufs) this.device.queue.writeBuffer(buf, 0, new Uint32Array(1));
+        this.needsFullClear = false;
+        this._rebuildAllBindGroups();
+        return true;
     }
 
     queueCannonBurst(count) {
@@ -709,6 +707,25 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             }
         }).catch(() => {
             this.duckReadbackPending = false;
+        });
+    }
+
+    // A fresh sort claims whole bins, about a third more bricks than the other substeps, so only frames that sort are read.
+    // Their count is up to 5 frames old when the next one arrives, hence the look ahead.
+    pollBrickCount() {
+        if (!this.brickReadbackQueued) return;
+        this.brickReadbackQueued = false;
+        this.brickReadbackPending = true;
+        this.brickReadbackBuffer.mapAsync(GPUMapMode.READ).then(() => {
+            const used = Math.max(...new Uint32Array(this.brickReadbackBuffer.getMappedRange()));
+            this.brickReadbackBuffer.unmap();
+            this.brickReadbackPending = false;
+            const rate = Math.max(0, used - this.bricksUsed) / Math.max(1, this.brickReadbackFrame - this.bricksUsedFrame);
+            this.bricksUsed = used;
+            this.bricksUsedFrame = this.brickReadbackFrame;
+            this.bricksNeeded = used + 512 + 6 * rate;
+        }).catch(() => {
+            this.brickReadbackPending = false;
         });
     }
 
@@ -1057,6 +1074,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             commandEncoder.copyBufferToBuffer(this.duckStatsBuffer, 0, this.duckStatsReadbackBuffer, 0, 4);
             this.duckReadbackQueued = true;
             this.duckReadbackEpoch = this.duckSpawnEpoch;
+        }
+        if (doSort && !this.brickReadbackPending && !this.brickReadbackQueued) {
+            this.indirectArgsBufs.forEach((buf, idx) => commandEncoder.copyBufferToBuffer(buf, 0, this.brickReadbackBuffer, idx * 4, 4));
+            this.brickReadbackQueued = true;
+            this.brickReadbackFrame = this.frameCounter;
         }
     }
 }

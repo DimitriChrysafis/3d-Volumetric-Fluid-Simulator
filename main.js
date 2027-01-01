@@ -542,6 +542,8 @@ export async function main(adapter) {
         simulator.setVisBuffers(renderer.visBitsBufs);
       }
       const added = simulator.queueCannonBurst(add);
+      // The burst fills about 1,000 new bricks in its first frame
+      if (simulator.growBricks(simulator.bricksUsed + 2048)) renderer.setBrickBuffers();
       if (settings.isPaused) applyPaused(false);
       else if (added > 0) autoGov.reset(true);
       updateAddParticlesLabel();
@@ -1207,6 +1209,7 @@ export async function main(adapter) {
           simulator.motherBounce = Math.max(0, simulator.motherBounce - dt * 2.2 * settings.timeScale);
         }
         if (blocksDirty) syncBlocksToGpu();
+        if (simulator.growBricks()) renderer.setBrickBuffers();
         const enc = device.createCommandEncoder();
         if (render) {
           renderer.prepareSceneCache(enc, uploadRenderUniforms(settings.fluidMode));
@@ -1216,6 +1219,7 @@ export async function main(adapter) {
         simulator.execute(enc, render ? prepareCullHook : null, render ? appendCullHook : null, render ? probeCamHook : null, null);
         if (render) renderer.executeRender(context, enc, simulator.numParticles, simulator.duckCount, null);
         device.queue.submit([enc.finish()]);
+        simulator.pollBrickCount();
         await device.queue.onSubmittedWorkDone();
         if (render) updateParticleCounter(performance.now(), true);
         return { particles: simulator.numParticles, ducks: simulator.duckCount, simTime: simulator.simTime };
@@ -1311,6 +1315,7 @@ export async function main(adapter) {
 
       const profileCpuStart = profileEnabled ? performance.now() : 0;
       if (gpuProfiler) gpuProfiler.beginFrame();
+      if (!settings.isPaused && simulator.growBricks()) renderer.setBrickBuffers();
       const commandEncoder = device.createCommandEncoder();
       renderer.prepareSceneCache(commandEncoder, sceneDirty);
       if (!settings.isPaused) {
@@ -1341,6 +1346,7 @@ export async function main(adapter) {
         gpuProfiler.afterSubmit();
       }
       simulator.pollDuckStats();
+      simulator.pollBrickCount();
 
       if (profileEnabled) {
         const tSubmit = performance.now();
