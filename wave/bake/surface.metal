@@ -5,7 +5,7 @@ constant float sumUnit=65536.f;
 
 inline uint fieldId(int3 c,constant Params& p){return c.x+p.field.x*(c.y+p.field.y*c.z);}
 inline int3 fieldCell(uint i,constant Params& p){return int3(i%p.field.x,i/p.field.x%p.field.y,i/(p.field.x*p.field.y));}
-inline float density(device const Motion& m){return as_type<half2>(m.c[4]).y;}
+inline float density(device const Motion& m){return as_type<half2>(m.c4).y;}
 inline float3 velocity(device const Motion& m){return float3(m.vx,m.vy,m.vz);}
 
 kernel void clearField(device int4* sum [[buffer(0)]],uint i [[thread_position_in_grid]]){sum[i]=0;}
@@ -231,7 +231,7 @@ kernel void coarse(constant Params& p [[buffer(0)]],device const Water* w [[buff
 kernel void births(constant Params& p [[buffer(0)]],device Water* w [[buffer(1)]],
                    device const Motion* m [[buffer(2)]],device const float* phi [[buffer(3)]],
                    device atomic_uint* count [[buffer(4)]],device Birth* out [[buffer(5)]],
-                   constant float4& rate [[buffer(6)]],constant uint& cap [[buffer(7)]],
+                   constant float4& rate [[buffer(6)]],constant uint& cap [[buffer(7)]],device const uint4* affine [[buffer(8)]],
                    uint i [[thread_position_in_grid]]){
     float rho=density(m[i]);
     float3 x=position(w[i]),v=velocity(m[i])/p.dt*p.dx;
@@ -247,7 +247,7 @@ kernel void births(constant Params& p [[buffer(0)]],device Water* w [[buffer(1)]
     }else{
         float d=phi[fieldId(clamp(int3(rint(x*p.fine)),0,int3(p.field)-1),p)]/p.fine;
         if(d<-3.f) return;
-        float3x3 C=unpackC(m[i])*(1.f/(p.dt*p.pace));
+        float3x3 C=unpackC(m[i].c4,affine[i])*(1.f/(p.dt*p.pace));
         float shear=sqrt(dot(C[0],C[0])+dot(C[1],C[1])+dot(C[2],C[2]));
         strength=shear*p.dx;
         float a=saturate((shear*p.dx-rate.z)/rate.z)*saturate((speed-.7f)*.6f);

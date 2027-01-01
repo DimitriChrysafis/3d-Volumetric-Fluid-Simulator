@@ -1,6 +1,6 @@
 #pragma once
 #include <simd/simd.h>
-enum {flowLanes=32};
+enum {flowLanes=32,maxJob=1536};
 struct Params {
     simd_uint3 cells;
     simd_uint3 blocks;
@@ -25,7 +25,7 @@ struct Water {
 };
 struct Motion {
     float vx,vy,vz;
-    unsigned c[5];
+    unsigned c4;
 };
 struct Jelly {
     simd_float4 x;

@@ -5,13 +5,17 @@ kernel void countBlocks(constant Params& p [[buffer(0)]],device const Water* w [
     int3 n=int3(floor(position(w[i])+.5f));
     atomic_fetch_add_explicit(counts+blockId(n>>2,p),1u,memory_order_relaxed);
 }
-kernel void scatter(constant Params& p [[buffer(0)]],device const Water* w [[buffer(1)]],
-                    device const Motion* m [[buffer(2)]],device Water* w2 [[buffer(3)]],device Motion* m2 [[buffer(4)]],
-                    device atomic_uint* cursor [[buffer(5)]],uint i [[thread_position_in_grid]]){
+kernel void makeOrder(constant Params& p [[buffer(0)]],device const Water* w [[buffer(1)]],
+                      device uint* perm [[buffer(2)]],device atomic_uint* cursor [[buffer(3)]],
+                      device const uint4* src [[buffer(4)]],device uint4* dst [[buffer(5)]],uint i [[thread_position_in_grid]]){
     int3 n=int3(floor(position(w[i])+.5f));
     uint k=atomic_fetch_add_explicit(cursor+blockId(n>>2,p),1u,memory_order_relaxed);
-    w2[k]=w[i];
-    m2[k]=m[i];
+    perm[k]=i;
+    dst[k]=src[i];
+}
+kernel void reorder(device const uint* perm [[buffer(0)]],device const uint4* src [[buffer(1)]],
+                    device uint4* dst [[buffer(2)]],uint i [[thread_position_in_grid]]){
+    dst[i]=src[perm[i]];
 }
 kernel void clearBlocks(device Speed* grid [[buffer(0)]],device const uint* list [[buffer(1)]],
                         uint g [[threadgroup_position_in_grid]],uint j [[thread_index_in_threadgroup]]){
@@ -19,72 +23,142 @@ kernel void clearBlocks(device Speed* grid [[buffer(0)]],device const uint* list
     s.v=0;
     s.dv=0;
 }
-kernel void p2g(constant Params& p [[buffer(0)]],device const Water* w [[buffer(1)]],
-                device const Motion* m [[buffer(2)]],
-                device Node* grid [[buffer(3)]],device const uint4* active [[buffer(4)]],
-                threadgroup atomic_int* tg [[threadgroup(0)]],
-                uint g [[threadgroup_position_in_grid]],uint j [[thread_index_in_threadgroup]],
-                uint n [[threads_per_threadgroup]]){
-    uint4 job=active[g];
-    int3 o=int3(job.z&1023,(job.z>>10)&1023,job.z>>20)*4-margin;
-    for(uint i=j;i<uint(7*S3);i+=n) atomic_store_explicit(tg+i,0,memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mass=p.rho*unit;
-    for(uint i=job.x+j;i<job.y;i+=n){
-        float3 x=position(w[i]);
-        int3 b=int3(floor(x+.5f));
-        float3 d=x-float3(b);
-        float3x3 W=weights(d);
-        float3x3 C=unpackC(m[i]);
-        float3 v=float3(m[i].vx,m[i].vy,m[i].vz);
-        float J=w[i].J;
-        float f=4.f*p.cfl*p.cfl*(1.f-J);
-        int3 l=b-1-o;
-        bool inside=all(l>=0)&&all(l<=S-3);
-        for(int z=0;z<3;z++) for(int y=0;y<3;y++) for(int X=0;X<3;X++){
-            float3 e=float3(X-1,y-1,z-1)-d;
-            float k=mass*W[X].x*W[y].y*W[z].z;
-            int4 q=int4(rint(float4(v+C*e,1)*k));
-            int3 r=int3(rint(e*(f*k)));
-            if(inside){
-                int h=(l.x+X)+S*((l.y+y)+S*(l.z+z));
-                atomic_fetch_add_explicit(tg+h,q.x,memory_order_relaxed);
-                atomic_fetch_add_explicit(tg+h+1*S3,q.y,memory_order_relaxed);
-                atomic_fetch_add_explicit(tg+h+2*S3,q.z,memory_order_relaxed);
-                atomic_fetch_add_explicit(tg+h+3*S3,q.w,memory_order_relaxed);
-                if(f>0){
-                    atomic_fetch_add_explicit(tg+h+4*S3,r.x,memory_order_relaxed);
-                    atomic_fetch_add_explicit(tg+h+5*S3,r.y,memory_order_relaxed);
-                    atomic_fetch_add_explicit(tg+h+6*S3,r.z,memory_order_relaxed);
-                }
-            }else{
-                device Node& a=grid[cellId(b+int3(X,y,z)-1,p)];
-                atomic_fetch_add_explicit(&a.x,q.x,memory_order_relaxed);
-                atomic_fetch_add_explicit(&a.y,q.y,memory_order_relaxed);
-                atomic_fetch_add_explicit(&a.z,q.z,memory_order_relaxed);
-                atomic_fetch_add_explicit(&a.m,q.w,memory_order_relaxed);
-                atomic_fetch_add_explicit(&a.fx,r.x,memory_order_relaxed);
-                atomic_fetch_add_explicit(&a.fy,r.y,memory_order_relaxed);
-                atomic_fetch_add_explicit(&a.fz,r.z,memory_order_relaxed);
+constant int T = 8, TY = 9, TZ = 71, T3 = 571, K = T - 2, K3 = K * K * K;
+constant uint piece = 12;
+
+inline uint4 fix(float4 a, float k) {
+    #pragma METAL fp contract(off)
+    return uint4(int4(rint(a*k)));
+}
+
+struct Slab {
+    uint4 q[9];
+    uint3 r[9];
+    void add(uint4 w, uint4 m, uint4 affine, float3 b, float mass, float stiff, uint z) {
+        float3 d = position(w) - b;
+        float3x3 W = weights(d), C = unpackC(m.w, affine);
+        float3 wx = float3(W[0].x, W[1].x, W[2].x), wy = float3(W[0].y, W[1].y, W[2].y) * (mass * W[z].z);
+        float3 ex = float3(-1, 0, 1) - d.x, ey = float3(-1, 0, 1) - d.y;
+        float ez = float(z) - 1.f - d.z, f = max(0.f, stiff * (1.f - as_type<float>(w.w)));
+        float3 vz = fma(C[2], float3(ez), as_type<float3>(m.xyz));
+        #pragma unroll
+        for (int y = 0; y < 3; y++) {
+            float3 vy = fma(C[1], float3(ey[y]), vz), k = wy[y] * wx;
+            #pragma unroll
+            for (int x = 0; x < 3; x++) {
+                q[x + 3 * y] += fix(float4(fma(C[0], float3(ex[x]), vy), 1.f), k[x]);
+                r[x + 3 * y] += fix(float4(ex[x], ey[y], ez, 0.f), k[x] * f).xyz;
             }
         }
     }
+};
+
+inline void deposit(device Node& a, int4 q, int3 r) {
+    atomic_fetch_add_explicit(&a.x, q.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&a.y, q.y, memory_order_relaxed);
+    atomic_fetch_add_explicit(&a.z, q.z, memory_order_relaxed);
+    atomic_fetch_add_explicit(&a.m, q.w, memory_order_relaxed);
+    atomic_fetch_add_explicit(&a.fx, r.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&a.fy, r.y, memory_order_relaxed);
+    atomic_fetch_add_explicit(&a.fz, r.z, memory_order_relaxed);
+}
+
+kernel void p2g(constant Params& p [[buffer(0)]], device const uint4* w [[buffer(1)]],
+                device const uint4* m [[buffer(2)]],
+                device Node* grid [[buffer(3)]], device const uint4* active [[buffer(4)]],
+                device const uint4* affine [[buffer(5)]],
+                uint g [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]],
+                uint n [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                uint group [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
+    threadgroup atomic_int tile[7 * T3];
+    threadgroup atomic_uint cells[256], sizes[32];
+    threadgroup uint sums[32], pieces[maxJob / piece + K3];
+    threadgroup ushort order[maxJob];
+    uint4 job = active[g];
+    const int3 o = int3(job.z & 1023, (job.z >> 10) & 1023, job.z >> 20) * 4 - (T - 4) / 2;
+    const uint count = job.y - job.x, runs = (count + 255) / 256;
+    for (uint i = j; i < uint(7 * T3); i += n) atomic_store_explicit(tile + i, 0, memory_order_relaxed);
+    atomic_store_explicit(cells + j, 0u, memory_order_relaxed);
+    if (!group) atomic_store_explicit(sizes + lane, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint h=j;h<uint(S3);h+=n){
-        int q=atomic_load_explicit(tg+h+3*S3,memory_order_relaxed);
-        if(!q) continue;
-        int3 c=o+int3(h%S,h/S%S,h/(S*S));
-        if(any(c<0)||any(c>=int3(p.cells))) continue;
-        device Node& a=grid[cellId(c,p)];
-        atomic_fetch_add_explicit(&a.x,atomic_load_explicit(tg+h,memory_order_relaxed),memory_order_relaxed);
-        atomic_fetch_add_explicit(&a.y,atomic_load_explicit(tg+h+1*S3,memory_order_relaxed),memory_order_relaxed);
-        atomic_fetch_add_explicit(&a.z,atomic_load_explicit(tg+h+2*S3,memory_order_relaxed),memory_order_relaxed);
-        atomic_fetch_add_explicit(&a.m,q,memory_order_relaxed);
-        atomic_fetch_add_explicit(&a.fx,atomic_load_explicit(tg+h+4*S3,memory_order_relaxed),memory_order_relaxed);
-        atomic_fetch_add_explicit(&a.fy,atomic_load_explicit(tg+h+5*S3,memory_order_relaxed),memory_order_relaxed);
-        atomic_fetch_add_explicit(&a.fz,atomic_load_explicit(tg+h+6*S3,memory_order_relaxed),memory_order_relaxed);
+
+    ushort key[maxJob / 256], rank[maxJob / 256];
+    #pragma unroll
+    for (uint t = 0; t < maxJob / 256; t++) {
+        uint i = j * runs + t;
+        key[t] = 0xffff;
+        if (t >= runs || i >= count) continue;
+        float3 x = position(w[job.x + i]);
+        int3 l = int3(floor(x + .5f)) - 1 - o;
+        key[t] = all(l >= 0) && all(l < K) ? l.x + K * (l.y + K * l.z) : K3;
+        rank[t] = atomic_fetch_add_explicit(cells + key[t], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint c = atomic_load_explicit(cells + j, memory_order_relaxed);
+    uint cuts = j < uint(K3) ? (c + piece - 1) / piece : 0, longest = cuts ? (c + cuts - 1) / cuts : 0;
+    if (cuts) atomic_fetch_add_explicit(sizes + piece - longest, cuts, memory_order_relaxed);
+    uint sum = c | cuts << 16, at = simd_prefix_exclusive_sum(sum);
+    if (lane == 31) sums[group] = at + sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint part = lane < groups ? sums[lane] : 0, total = simd_sum(part);
+    at = (at + simd_shuffle(simd_prefix_exclusive_sum(part), ushort(group))) & 0xffff;
+    atomic_store_explicit(cells + j, at, memory_order_relaxed);
+    if (!group) atomic_store_explicit(sizes + lane, simd_prefix_exclusive_sum(atomic_load_explicit(sizes + lane, memory_order_relaxed)), memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (cuts) {
+        uint slot = atomic_fetch_add_explicit(sizes + piece - longest, cuts, memory_order_relaxed);
+        for (uint i = 0; i < cuts; i++) {
+            uint from = c * i / cuts, to = c * (i + 1) / cuts;
+            pieces[slot + i] = (at + from) | (to - from) << 12 | j << 16;
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < maxJob / 256; t++)
+        if (key[t] != 0xffff) order[atomic_load_explicit(cells + key[t], memory_order_relaxed) + rank[t]] = j * runs + t;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float mass = p.rho * unit, stiff = 4.f * p.cfl * p.cfl;
+    for (uint t = j; t < (total >> 16) * 3; t += n) {
+        uint now = pieces[t / 3], z = t % 3, first = now & 4095, len = (now >> 12) & 15, cell = now >> 16;
+        int3 l = int3(cell % K, cell / K % K, cell / (K * K));
+        Slab a = {};
+        for (uint i = first; i < first + len; i++) {
+            uint k = job.x + order[i];
+            a.add(w[k], m[k], affine[k], float3(o + 1 + l), mass, stiff, z);
+        }
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            threadgroup atomic_int* h = tile + l.x + i % 3 + TY * (l.y + i / 3) + TZ * (l.z + z);
+            int4 q = int4(a.q[i]);
+            int3 r = int3(a.r[i]);
+            #pragma unroll
+            for (int k = 0; k < 7; k++) atomic_fetch_add_explicit(h + k * T3, k < 4 ? q[k & 3] : r[k & 3], memory_order_relaxed);
+        }
+    }
+    for (uint t = atomic_load_explicit(cells + K3, memory_order_relaxed) + j; t < (total & 0xffff); t += n) {
+        uint k = job.x + order[t];
+        int3 b = int3(floor(position(w[k]) + .5f));
+        for (int z = 0; z < 3; z++) {
+            Slab a = {};
+            a.add(w[k], m[k], affine[k], float3(b), mass, stiff, z);
+            for (int i = 0; i < 9; i++)
+                deposit(grid[cellId(b + int3(i % 3, i / 3, z) - 1, p)], int4(a.q[i]), int3(a.r[i]));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = j; i < uint(T * T * T); i += n) {
+        int3 l = int3(i % T, i / T % T, i / (T * T)), c = o + l;
+        int v[7];
+        #pragma unroll
+        for (int k = 0; k < 7; k++) v[k] = atomic_load_explicit(tile + l.x + TY * l.y + TZ * l.z + k * T3, memory_order_relaxed);
+        if (v[3] && all(c >= 0) && all(c < int3(p.cells))) deposit(grid[cellId(c, p)], int4(v[0], v[1], v[2], v[3]), int3(v[4], v[5], v[6]));
     }
 }
+
+
 struct Knot { atomic_float x,y,z,pad; };
 inline uint knotAt(device const Tie& t,thread float3& d){
     float3 b=floor(t.at.xyz+.5f);
@@ -275,7 +349,8 @@ inline void contain(thread float3& x,constant Params& p){x=inward(x,.02f,p);}
 kernel void g2p(constant Params& p [[buffer(0)]],device Water* w [[buffer(1)]],
                 device Motion* m [[buffer(2)]],
                 device const Speed* grid [[buffer(3)]],device const uint4* active [[buffer(4)]],
-                device const float* packs [[buffer(5)]],threadgroup float4* tv [[threadgroup(0)]],threadgroup half4* td [[threadgroup(1)]],
+                device const float* packs [[buffer(5)]],device uint4* affine [[buffer(6)]],
+                threadgroup float4* tv [[threadgroup(0)]],threadgroup half4* td [[threadgroup(1)]],
                 uint g [[threadgroup_position_in_grid]],uint j [[thread_index_in_threadgroup]],
                 uint n [[threads_per_threadgroup]]){
     uint4 job=active[g];
@@ -373,7 +448,7 @@ kernel void g2p(constant Params& p [[buffer(0)]],device Water* w [[buffer(1)]],
         float s2=dot(v,v);
         if(s2>p.fastest*p.fastest) v*=p.fastest*rsqrt(s2);
         m[i].vx=v.x;m[i].vy=v.y;m[i].vz=v.z;
-        packC(C,rho,m[i]);
+        packC(C,rho,m[i],affine[i]);
     }
 }
 kernel void jellyG2P(constant Params& p [[buffer(0)]],device Jelly* q [[buffer(1)]],

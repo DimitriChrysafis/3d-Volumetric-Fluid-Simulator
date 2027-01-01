@@ -12,6 +12,7 @@ struct Node { atomic_int x,y,z,m,fx,fy,fz,pad; };
 struct Speed { float4 v,dv; };
 
 inline float3 position(device const Water& w){return float3(w.x&0x7fffffffu,w.y,w.z)/fixedPos;}
+inline float3 position(uint4 w){return float3(w.x&0x7fffffffu,w.y,w.z)/fixedPos;}
 inline uint blockId(int3 b,constant Params& p){return b.x+p.blocks.x*(b.y+p.blocks.y*b.z);}
 inline uint cellId(int3 n,constant Params& p){
     int3 l=n&3;
@@ -56,16 +57,13 @@ inline float3 random(uint i){
     uint a=hash(i),b=hash(a),c=hash(b);
     return float3(a,b,c)/4294967296.f;
 }
-inline void packC(float3x3 C,float rho,device Motion& m){
-    m.c[0]=as_type<uint>(half2(C[0].xy));
-    m.c[1]=as_type<uint>(half2(half(C[0].z),half(C[1].x)));
-    m.c[2]=as_type<uint>(half2(C[1].yz));
-    m.c[3]=as_type<uint>(half2(C[2].xy));
-    m.c[4]=as_type<uint>(half2(half(C[2].z),half(rho)));
+inline void packC(float3x3 C,float rho,device Motion& m,device uint4& affine){
+    affine=uint4(as_type<uint>(half2(C[0].xy)),as_type<uint>(half2(half(C[0].z),half(C[1].x))),
+                 as_type<uint>(half2(C[1].yz)),as_type<uint>(half2(C[2].xy)));
+    m.c4=as_type<uint>(half2(half(C[2].z),half(rho)));
 }
-inline float3x3 unpackC(device const Motion& m){
-    float2 a=float2(as_type<half2>(m.c[0])),b=float2(as_type<half2>(m.c[1]));
-    float2 c=float2(as_type<half2>(m.c[2])),d=float2(as_type<half2>(m.c[3]));
-    return float3x3(float3(a,b.x),float3(b.y,c),float3(d,as_type<half2>(m.c[4]).x));
+inline float3x3 unpackC(uint c4,uint4 affine){
+    float2 a=float2(as_type<half2>(affine.x)),b=float2(as_type<half2>(affine.y));
+    float2 c=float2(as_type<half2>(affine.z)),d=float2(as_type<half2>(affine.w));
+    return float3x3(float3(a,b.x),float3(b.y,c),float3(d,as_type<half2>(c4).x));
 }
-

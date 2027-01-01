@@ -29,6 +29,7 @@ struct Slice {
     Buffer b;
     size_t offset;
     Slice(Buffer b,size_t offset=0):b(b),offset(offset){}
+    Slice at(size_t n) const {return Slice(b,offset+n);}
     void* data() const {return (uint8_t*)b.contents+offset;}
 };
 struct Job { unsigned start,end,block,pad; };
@@ -240,10 +241,16 @@ int main(int argc,char** argv) { @autoreleasepool {
     size_t count=0;
     for(auto n:sizes) count+=n;
     p.water=(unsigned)count;
-    Buffer pos[2]={alloc(count*sizeof(Water)),nil};
+    static_assert(sizeof(Water)==16&&sizeof(Motion)==16&&sizeof(simd_uint4)==16);
+    const size_t stream=count*16;
+    const size_t cells=(size_t)p.cells.x*p.cells.y*p.cells.z,blocks=cells/64;
+    const size_t voxels=(size_t)p.field.x*p.field.y*p.field.z,bricks=voxels/512;
+    const size_t gridBytes=max({cells*32,voxels*20,stream+((count*4+255)&~size_t(255))});
+    Buffer arena=alloc(stream+gridBytes);
+    Slice pos=arena,perm(arena,stream),tmp(arena,gridBytes),grid(arena,stream);
     size_t at=0;
     for(auto& a:parts) if(!a.empty()) {
-        memcpy((Water*)pos[0].contents+at,a.data(),a.size()*sizeof(Water));
+        memcpy((Water*)pos.data()+at,a.data(),a.size()*sizeof(Water));
         at+=a.size();
     }
     vector<vector<Water>>().swap(parts);
@@ -335,39 +342,27 @@ int main(int argc,char** argv) { @autoreleasepool {
     }
     for(size_t i=0;i<still.size();i++) ((float*)mass.contents)[i]=still[i].w;
     vector<float4>().swap(still);
-    pos[1]=alloc(count*sizeof(Water));
-    Buffer motion[2]={alloc(count*sizeof(Motion)),alloc(count*sizeof(Motion))};
+    Slice motion=alloc(stream),affine=alloc(stream);
     if(!o.resume) {
-        auto m=(Motion*)motion[0].contents;
-        for(size_t i=0;i<count;i++) {m[i]={};m[i].c[4]=0x3c000000;}
+        auto m=(Motion*)motion.data();
+        for(size_t i=0;i<count;i++) m[i]={0,0,0,0x3c000000};
+        memset(affine.data(),0,stream);
     }
-    const size_t cells=(size_t)p.cells.x*p.cells.y*p.cells.z,blocks=cells/64;
-    const size_t voxels=(size_t)p.field.x*p.field.y*p.field.z,bricks=voxels/512;
-    Buffer grid=alloc(max(cells*32,voxels*16));
     Buffer counts=alloc(blocks*4),spare=alloc(blocks*4),jobs=alloc(blocks*16*2),wide=alloc(blocks*4);
-    Slice f0=grid.length>=voxels*20?Slice(grid,voxels*16):Slice(alloc(voxels*4));
-    Slice f1(grid,voxels*4),f2(grid,voxels*8);
     Buffer picked=alloc(16),ids=alloc(bricks*4),sign=alloc(bricks);
     const unsigned maxBricks=(unsigned)min<size_t>(bricks,140000),maxBirths=400000;
     static_assert(flowLanes*16<=512*2);
-    Slice coeff(grid),low(grid,voxels*2);
-    Buffer bornCount=alloc(16);
-    Buffer packStore=packed*16>motion[0].length?alloc(packed*16):nil;
+    Buffer packs=alloc(packed*16),bornCount=alloc(16);
     const size_t stride=(knots*16+255)&~size_t(255);
-    Buffer meanStore=2*stride>pos[0].length?alloc(knots*16):nil;
-    Buffer forceStore=meanStore?alloc(knots*16):nil;
     const unsigned bornCap=o.save?maxBirths:0;
-    const size_t bornBytes=max(1u,bornCap)*sizeof(Birth);
-    Buffer bornStore=bornBytes>pos[0].length?alloc(bornBytes):nil;
+    Buffer born=alloc(max(2*stride,bornCap*sizeof(Birth)));
+    Slice mean=born,force(born,stride);
 
     printf("water %zu jelly %zu cells %ux%ux%u field %ux%ux%u steps/frame %d dt %.3g cfl %.3f memory %.2f GB\n",count,jellyCount,
         p.cells.x,p.cells.y,p.cells.z,p.field.x,p.field.y,p.field.z,per,p.dt,p.cfl,device.currentAllocatedSize/1e9);
     fflush(stdout);
 
-    int cur=0;
     bool hasPacks=false;
-    auto packs=[&]{return packStore?packStore:motion[1-cur];};
-    auto born=[&]{return bornStore?bornStore:pos[1-cur];};
     unsigned nJobs=0,nWide=0;
     id<MTLCommandBuffer> cmd=nil;
     id<MTLComputeCommandEncoder> enc=nil;
@@ -393,7 +388,7 @@ int main(int argc,char** argv) { @autoreleasepool {
     auto count_=[&] {
         swap(counts,spare);
         memset(counts.contents,0,counts.length);
-        bind("countBlocks",{pos[cur],counts});run(p.water);
+        bind("countBlocks",{pos,counts});run(p.water);
     };
     vector<float> fall(bodies.size());
     vector<simd_quatf> turn;
@@ -413,7 +408,7 @@ int main(int argc,char** argv) { @autoreleasepool {
             c[b]=at;
             if(!n) continue;
             unsigned x=b%p.blocks.x,y=b/p.blocks.x%p.blocks.y,z=(unsigned)(b/(p.blocks.x*p.blocks.y));
-            unsigned split=(n+1535)/1536;
+            unsigned split=(n+maxJob-1)/maxJob;
             for(unsigned s=0;s<split;s++) {
                 if(nJobs>=blocks*2) throw runtime_error("Too many jobs");
                 job[nJobs++]={at+(unsigned)((size_t)n*s/split),at+(unsigned)((size_t)n*(s+1)/split),x|y<<10|z<<20,0};
@@ -422,7 +417,7 @@ int main(int argc,char** argv) { @autoreleasepool {
             at+=n;
         }
         auto q=(Jelly*)jelly.contents;
-        auto pack=(float*)packs().contents;
+        auto pack=(float*)packs.contents;
         const size_t hop[3]={p.packs.w,(size_t)p.packs.w*p.packs.x,(size_t)p.packs.w*p.packs.x*p.packs.y};
         for(size_t i=0;i<bodies.size();i++) {
             auto& b=bodies[i];
@@ -498,29 +493,36 @@ int main(int argc,char** argv) { @autoreleasepool {
         nWide=0;
         for(size_t b=0;b<blocks;b++) if(mark[b]) l[nWide++]=(unsigned)b;
         begin();
-        bind("scatter",{pos[cur],motion[cur],pos[1-cur],motion[1-cur],counts});run(p.water);
-        cur=1-cur;
+        bool forward=tmp.offset!=0;
+        Slice& first=forward?affine:pos;
+        bind("makeOrder",{pos,perm,counts,first,tmp});run(p.water);
+        swap(first,tmp);
+        auto reorder=[&](Slice& src) {
+            bind("reorder",{perm,src,tmp},false);run(p.water);
+            swap(src,tmp);
+        };
+        reorder(motion);
+        reorder(forward?pos:affine);
+        grid.offset=forward?0:stream;
     };
     auto step=[&] {
         const auto T=MTLSizeMake(256,1,1),B=MTLSizeMake(64,1,1);
         bind("clearBlocks",{grid,wide},false);
         [enc dispatchThreadgroups:MTLSizeMake(nWide,1,1) threadsPerThreadgroup:B];
-        bind("p2g",{pos[cur],motion[cur],grid,jobs});
-        [enc setThreadgroupMemoryLength:7*tile*4 atIndex:0];
+        bind("p2g",{pos,motion,grid,jobs,affine});
         [enc dispatchThreadgroups:MTLSizeMake(nJobs,1,1) threadsPerThreadgroup:T];
         if(p.jelly) {
-            Slice mean(meanStore?meanStore:pos[1-cur]),force(forceStore?forceStore:pos[1-cur],forceStore?0:stride);
             bind("knotClear",{mean,force},false);run(knots);
             bind("knotGather",{jelly,ties,mean,rigid},false);run(p.jelly);
             bind("jellyStress",{jelly,ties,mean,mass,force,rigid});run(p.jelly);
-            bind("packClear",{packs()},false);run(packed);
-            bind("packJelly",{jelly,ties,packs()});run(p.jelly);
-            bind("jellyP2G",{jelly,grid,ties,force,mass,packs()});run(p.jelly);
+            bind("packClear",{packs},false);run(packed);
+            bind("packJelly",{jelly,ties,packs});run(p.jelly);
+            bind("jellyP2G",{jelly,grid,ties,force,mass,packs});run(p.jelly);
         }
         hasPacks=p.jelly>0;
         bind("solve",{grid,wide});
         [enc dispatchThreadgroups:MTLSizeMake(nWide,1,1) threadsPerThreadgroup:B];
-        bind("g2p",{pos[cur],motion[cur],grid,jobs,packs()});
+        bind("g2p",{pos,motion,grid,jobs,packs,affine});
         [enc setThreadgroupMemoryLength:tile*16 atIndex:0];
         [enc setThreadgroupMemoryLength:tile*8 atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(nJobs,1,1) threadsPerThreadgroup:T];
@@ -536,17 +538,42 @@ int main(int argc,char** argv) { @autoreleasepool {
     const string state=o.dir+"/state";
     size_t offset=0;
     int first=0;
-    auto pieces=[&](auto each) {
+    auto pieces=[&](bool load,auto each) {
         each((char*)&first,sizeof first);
         each((char*)&offset,sizeof offset);
         each((char*)fall.data(),fall.size()*sizeof(float));
         each((char*)turn.data(),turn.size()*sizeof(simd_quatf));
-        for(auto& b:{pos[cur],motion[cur],jelly,ball})
-            for(size_t at=0;at<b.length;at+=1<<30) each((char*)b.contents+at,min<size_t>(b.length-at,1<<30));
+        auto transfer=[&](Slice b,size_t bytes){
+            for(size_t at=0;at<bytes;at+=1<<30) each((char*)b.data()+at,min<size_t>(bytes-at,1<<30));
+        };
+        transfer(pos,stream);
+        struct Saved {float vx,vy,vz;unsigned c[5];};
+        static_assert(sizeof(Saved)==32);
+        auto m=(Motion*)motion.data();
+        auto c=(simd_uint4*)affine.data();
+        vector<Saved> buffer(16384);
+        for(size_t at=0;at<count;at+=buffer.size()) {
+            size_t n=min(buffer.size(),count-at);
+            if(load) each((char*)buffer.data(),n*sizeof(Saved));
+            for(size_t i=0;i<n;i++){
+                auto& v=m[at+i];
+                auto& a=c[at+i];
+                auto& s=buffer[i];
+                if(load) {
+                    v={s.vx,s.vy,s.vz,s.c[4]};
+                    memcpy(&a,s.c,16);
+                } else {
+                    s={v.vx,v.vy,v.vz,{a.x,a.y,a.z,a.w,v.c4}};
+                }
+            }
+            if(!load) each((char*)buffer.data(),n*sizeof(Saved));
+        }
+        transfer(jelly,jelly.length);
+        transfer(ball,ball.length);
     };
     if(o.resume) {
         ifstream in(state,ios::binary);
-        pieces([&](char* d,size_t n){in.read(d,n);});
+        pieces(true,[&](char* d,size_t n){in.read(d,n);});
         ifstream old(o.dir+"/frames.txt");
         ostringstream text;
         size_t end=0;
@@ -587,12 +614,13 @@ int main(int argc,char** argv) { @autoreleasepool {
     const int frames=(int)lround(o.seconds*o.fps);
     const float dctStep=.03125f;
     auto surface=[&](int frame) {
+        Slice f0=grid.at(voxels*16),f1=grid.at(voxels*4),f2=grid.at(voxels*8);
         auto pick=(unsigned*)picked.contents;
         pick[0]=0;pick[1]=1;pick[2]=1;
         memset(bornCount.contents,0,16);
         begin();
         bind("clearField",{grid},false);run(voxels);
-        bind("splat",{pos[cur],motion[cur],grid});run(p.water);
+        bind("splat",{pos,motion,grid});run(p.water);
         if(p.jelly) {bind("splatJelly",{jelly,grid});run(p.jelly);}
         bind("level",{grid,f0});run(voxels);
         finish(false);
@@ -614,15 +642,16 @@ int main(int argc,char** argv) { @autoreleasepool {
         float4 rate=simd_make_float4(o.spray,o.foam,o.shear,0)*simd_make_float4(powf(.03f/o.dx,-3)*8,powf(.03f/o.dx,-3)*8,1,1);
         rate.x=min(rate.x,1.f);
         p.seed=frame+1;
-        int n=bind("births",{pos[cur],motion[cur],done,bornCount,born()});
+        int n=bind("births",{pos,motion,done,bornCount,born});
         [enc setBytes:&rate length:16 atIndex:n];
         [enc setBytes:&bornCap length:4 atIndex:n+1];
+        [enc setBuffer:affine.b offset:affine.offset atIndex:n+2];
         run(p.water);
         if(o.save) {
             bind("clearField",{grid},false);run(bricks*flowLanes);
-            bind("coarse",{pos[cur],motion[cur],grid});run(p.water);
-            bind("reduceFlow",{grid,low},false);run(bricks);
-            n=bind("dct",{done,ids,coeff});
+            bind("coarse",{pos,motion,grid});run(p.water);
+            bind("reduceFlow",{grid,grid.at(voxels*2)},false);run(bricks);
+            n=bind("dct",{done,ids,grid});
             [enc setBytes:&dctStep length:4 atIndex:n];
             [enc setThreadgroupMemoryLength:2048 atIndex:0];
             [enc dispatchThreadgroupsWithIndirectBuffer:picked indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(512,1,1)];
@@ -652,14 +681,18 @@ int main(int argc,char** argv) { @autoreleasepool {
         float pad=(p.pad-wall)*o.dx;
         put(&pad,4);
         put(sign.contents,bricks);
-        auto s=(int*)low.data();
+        auto s=(int*)grid.at(voxels*2).data();
         vector<int16_t> v(bricks*3);
         for(size_t i=0;i<bricks;i++) if(s[i*4]>0) for(int a=0;a<3;a++)
             v[i*3+a]=(int16_t)clamp(lroundf(float(s[i*4+1+a])/s[i*4]/32.f/p.dt*o.dx*1000),-32767l,32767l);
         put(v.data(),v.size()*2);
-        put(born().contents,births*sizeof(Birth));
-        for(auto& b:bodies) {
-            auto q=(Jelly*)jelly.contents;
+        put(born.contents,births*sizeof(Birth));
+        const size_t bytes=60+6*L*L*L,base=raw.size();
+        raw.resize(base+bytes*bodies.size());
+        auto data=raw.data()+base;
+        auto q=(Jelly*)jelly.contents;
+        auto poses=[&](size_t index) {
+            const auto& b=bodies[index];
             const float count=b.end-b.first;
             float3 mx=0,mr=0;
             for(unsigned i=b.first;i<b.end;i++) {mx+=q[i].x.xyz-q[b.first].x.xyz;mr+=q[i].rest.xyz;}
@@ -703,11 +736,12 @@ int main(int argc,char** argv) { @autoreleasepool {
             float3 c=(mx-wall)*o.dx;
             float pose[15];
             for(int a=0;a<3;a++) {for(int b=0;b<3;b++) pose[a*3+b]=A.columns[a][b]*o.dx;pose[9+a]=c[a];pose[12+a]=mr[a];}
-            put(pose,60);
+            memcpy(data+index*bytes,pose,60);
             vector<int16_t> e(node.size()*3);
             for(size_t i=0;i<node.size();i++) for(int a=0;a<3;a++) e[i*3+a]=(int16_t)lroundf(clamp(node[i][a],-1.f,1.f)*20000);
-            put(e.data(),e.size()*2);
-        }
+            memcpy(data+index*bytes+60,e.data(),e.size()*2);
+        };
+        dispatch_apply(bodies.size(),DISPATCH_APPLY_AUTO,^(size_t i){poses(i);});
         auto id=(unsigned*)ids.contents;
         vector<pair<unsigned,unsigned>> keys(nb);
         for(unsigned i=0;i<nb;i++) keys[i]={id[i],i};
@@ -715,7 +749,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         vector<unsigned> list(nb);
         for(unsigned i=0;i<nb;i++) list[i]=keys[i].first;
         put(list.data(),nb*4ull);
-        auto src=(const int16_t*)coeff.data();
+        auto src=(const int16_t*)grid.data();
         vector<int16_t> c(src,src+nb*512ull);
         writing.push_back(async(launch::async,[raw=std::move(raw),keys=std::move(keys),c=std::move(c),&order]() mutable {
             size_t n=keys.size(),at=raw.size();
@@ -767,7 +801,7 @@ int main(int argc,char** argv) { @autoreleasepool {
         unsigned nb=surface(frame);
         if(o.save) save(nb);
         if(frame%30==0||frame<3) {
-            auto w=(Water*)pos[cur].contents;auto m=(Motion*)motion[cur].contents;
+            auto w=(Water*)pos.data();auto m=(Motion*)motion.data();
             double e=0,top=0,J=0;
             for(size_t i=0;i<p.water;i+=101) {
                 float v=sqrtf(m[i].vx*m[i].vx+m[i].vy*m[i].vy+m[i].vz*m[i].vz)*o.dx/p.dt;
@@ -784,7 +818,7 @@ int main(int argc,char** argv) { @autoreleasepool {
             if(!file.flush()) throw runtime_error("Write failed");
             first=frame+1;
             ofstream out(state+".new",ios::binary);
-            pieces([&](char* d,size_t n){out.write(d,n);});
+            pieces(false,[&](char* d,size_t n){out.write(d,n);});
             out.close();
             if(!out) throw runtime_error("Checkpoint failed");
             filesystem::rename(state+".new",state);
