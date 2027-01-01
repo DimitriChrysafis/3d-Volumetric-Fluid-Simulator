@@ -505,9 +505,15 @@ fn evalSceneSdfHit(p: vec3f, q: vec3f, flags: u32, max_d: f32) -> vec4f {
         return vec4f(max_d, 0.0, 1.0, 0.0);
     }
 
-    var n = evalPrimitiveNormal(top.id1, p, q);
-    if (top.id2 != 255u && (top.d2 - top.d1) < CREASE_DELTA) {
-        let n2 = evalPrimitiveNormal(top.id2, p, q);
+    // One call in a loop, because every inlined copy makes the shaders that use this slower to compile
+    let blend = top.id2 != 255u && (top.d2 - top.d1) < CREASE_DELTA;
+    var n = vec3f(0.0);
+    var n2 = vec3f(0.0);
+    for (var k = select(1u, 2u, blend); k > 0u; k--) {
+        n2 = n;
+        n = evalPrimitiveNormal(select(top.id1, top.id2, k == 2u), p, q);
+    }
+    if (blend) {
         let t = (top.d2 - top.d1) * 2.0;
         let blend_w = 0.5 - t * t * (1.5 - t);
         let nb = mix(n, n2, blend_w);

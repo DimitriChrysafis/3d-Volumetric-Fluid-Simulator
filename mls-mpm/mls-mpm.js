@@ -230,11 +230,13 @@ export class MLSMPMSimulator {
             const mod = createModule(label, src + '\n' + posFns);
             return Promise.all([
                 createPipeline(`${label} emit_histogram`, mod, 'emit_histogram', sortConstants),
-                createPipeline(`${label} histogram`, mod, 'histogram', sortConstants),
                 createPipeline(`${label} scan_blocks`, mod, 'scan_blocks', scanBlocksConstants),
                 createPipeline(`${label} finalize_bins`, mod, 'finalize_bins', finalizeConstants),
                 createPipeline(`${label} scatter`, mod, 'scatter', sortConstants),
-                sg ? createPipeline(`${label} emit_histogram_fixup`, mod, 'recycle_fixup', sortConstants) : null,
+                () => Promise.all([
+                    createPipeline(`${label} histogram`, mod, 'histogram', sortConstants),
+                    sg ? createPipeline(`${label} emit_histogram_fixup`, mod, 'recycle_fixup', sortConstants) : null,
+                ]),
             ]);
         };
 
@@ -258,8 +260,10 @@ export class MLSMPMSimulator {
             return Promise.all([
                 createPipeline(`${label} g2p_sub0`, sub0Mod, 'g2p_sub0', gridConstants),
                 createPipeline(`${label} g2p_sub1`, sub1Mod, 'g2p_sub1', { ...gridConstants, write_speed_sub1: 1 }),
-                createPipeline(`${label} g2p_sub1_mid`, sub1Mod, 'g2p_sub1', { ...gridConstants, write_speed_sub1: 0 }),
-                hist ? createPipeline(`${label} g2p_sub1_hist`, sub1Mod, 'g2p_sub1_hist', g2pHistConstants) : null,
+                () => Promise.all([
+                    createPipeline(`${label} g2p_sub1_mid`, sub1Mod, 'g2p_sub1', { ...gridConstants, write_speed_sub1: 0 }),
+                    hist ? createPipeline(`${label} g2p_sub1_hist`, sub1Mod, 'g2p_sub1_hist', g2pHistConstants) : null,
+                ]),
             ]);
         };
 
@@ -437,18 +441,18 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         };
 
         const { subgroups, subgroupsScan256, f16 } = this.gpuCaps;
+        let compileSortRest, compileG2PRest;
         [
             [
                 this.emitHistPipeline,
-                this.histPipeline,
                 this.scanBlocksPipeline,
                 this.finalizeBinsPipeline,
                 this.scatterPipeline,
-                this.recycleFixupPipeline,
+                compileSortRest,
             ],
             [this.p2g1Sub0Pipeline, this.p2g1Sub1Pipeline],
             [this.p2g2Sub0Pipeline, this.p2g2Sub1Pipeline],
-            [this.g2pSub0Pipeline, this.g2pSub1Pipeline, this.g2pSub1MidPipeline, this.g2pSub1HistPipeline],
+            [this.g2pSub0Pipeline, this.g2pSub1Pipeline, compileG2PRest],
             this.clearMapPipeline,
             this.allocBricksSub0Pipeline,
             this.allocBricksSub1Pipeline,
@@ -486,22 +490,33 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
                 wet_mass_threshold_f16: f32ToF16Bits(0.3),
             }),
         ]);
-        this.updateGridSlowPipeline = null;
-        this.updateGridSlowBindGroup = null;
+        // The river uses these once it is full or in slow mode, and runs without them until they are ready
+        const slowGrid = {
+            label: 'update grid slow pipeline',
+            layout: 'auto',
+            compute: { module: updateGridModule, entryPoint: 'updateGrid', constants: { ...updateBaseConstants, dt: 2 * TIMESTEP } },
+        };
         this._ensureUpdateGridSlow = () => {
-            this.updateGridSlowPipeline = this.device.createComputePipeline({
-                label: 'update grid slow pipeline',
-                layout: 'auto',
-                compute: { module: updateGridModule, entryPoint: 'updateGrid', constants: { ...updateBaseConstants, dt: 2 * TIMESTEP } },
-            });
+            this.updateGridSlowPipeline = this.device.createComputePipeline(slowGrid);
             this.updateGridSlowBindGroup = this._updateGridBindGroup(this.updateGridSlowPipeline);
         };
-        this.usingG2PHist = !!(this.g2pSub1HistPipeline && this.recycleFixupPipeline);
-        if (this.usingG2PHist) {
-            const { STORAGE, INDIRECT, COPY_DST } = GPUBufferUsage;
-            this.recycleBinsBuffer = this._buffer('recycle bins indirect list', (4 + 65535) * 4, STORAGE | INDIRECT | COPY_DST);
-            this.device.queue.writeBuffer(this.recycleBinsBuffer, 0, new Uint32Array([0, 1, 1, 0]));
-        }
+        this.compileRest = async () => {
+            const [[hist, recycleFixup], [g2pSub1Mid, g2pSub1Hist], updateGridSlow] = await Promise.all([
+                compileSortRest(), compileG2PRest(), this.device.createComputePipelineAsync(slowGrid),
+            ]);
+            this.histPipeline = hist;
+            this.recycleFixupPipeline = recycleFixup;
+            this.g2pSub1MidPipeline = g2pSub1Mid;
+            this.g2pSub1HistPipeline = g2pSub1Hist;
+            this.updateGridSlowPipeline = updateGridSlow;
+            this.usingG2PHist = !!(g2pSub1Hist && recycleFixup);
+            if (this.usingG2PHist) {
+                const { STORAGE, INDIRECT, COPY_DST } = GPUBufferUsage;
+                this.recycleBinsBuffer = this._buffer('recycle bins indirect list', (4 + 65535) * 4, STORAGE | INDIRECT | COPY_DST);
+                this.device.queue.writeBuffer(this.recycleBinsBuffer, 0, new Uint32Array([0, 1, 1, 0]));
+            }
+            this._rebuildAllBindGroups();
+        };
 
         this._rebuildAllBindGroups();
     }
@@ -511,9 +526,11 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             2: this.posBufs[idx], 3: this.velCmatBuffer, 4: this.b6CountsBuffer,
             9: this.sortParamsBuffer, 10: this.recycleCounterBuffer, 11: this.emitParamsBuffer,
         }));
-        this.histBindGroups = [0, 1].map((idx) => this._bindGroup(this.histPipeline, {
-            0: this.posBufs[idx], 4: this.b6CountsBuffer, 9: this.sortParamsBuffer,
-        }));
+        if (this.histPipeline) {
+            this.histBindGroups = [0, 1].map((idx) => this._bindGroup(this.histPipeline, {
+                0: this.posBufs[idx], 4: this.b6CountsBuffer, 9: this.sortParamsBuffer,
+            }));
+        }
         this.scanBlocksBindGroup = this._bindGroup(this.scanBlocksPipeline, {
             4: this.b6CountsBuffer, 5: this.b6GroupSumsBuffer, 9: this.sortParamsBuffer,
         });
@@ -581,7 +598,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
         const makeG2P = (pipeline, extra) => [0, 1].map((idx) => this._bindGroup(pipeline, { ...g2pBindings(idx), ...extra }));
         this.g2pSub0BindGroups = makeG2P(this.g2pSub0Pipeline);
         this.g2pSub1BindGroups = makeG2P(this.g2pSub1Pipeline);
-        this.g2pSub1MidBindGroups = makeG2P(this.g2pSub1MidPipeline);
+        if (this.g2pSub1MidPipeline) this.g2pSub1MidBindGroups = makeG2P(this.g2pSub1MidPipeline);
         if (this.usingG2PHist) {
             this.g2pSub1HistBindGroups = makeG2P(this.g2pSub1HistPipeline, { 8: this.b6CountsBuffer, 10: this.recycleBinsBuffer });
         }
@@ -839,7 +856,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
             }
         }
         const isSteadyState = (newCount === oldCount);
-        const runEmit = !isSteadyState || maxRecycle > 0;
+        const runEmit = !isSteadyState || maxRecycle > 0 || !this.histPipeline;
         const sliceStride = isSteadyState ? 2 : 1;
 
         if (runEmit) {
@@ -1048,7 +1065,7 @@ fn tileOut(g: Gather, d: vec3f) -> G2POut {
                 this.preHistCount = this.numParticles;
                 this.preHistCos = this.flumeCos;
                 this.preHistSin = this.flumeSin;
-            } else if (!isLast) {
+            } else if (!isLast && this.g2pSub1MidPipeline) {
                 computePass.setPipeline(this.g2pSub1MidPipeline);
                 computePass.setBindGroup(0, this.g2pSub1MidBindGroups[bi]);
             } else {

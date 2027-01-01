@@ -1404,7 +1404,10 @@ export async function main(adapter) {
     started = true;
     applyCanvasResolution();
     if (!document.hidden) scheduleFrame();
-    requestAnimationFrame(() => device.queue.onSubmittedWorkDone().then(window.loader.hide));
+    requestAnimationFrame(() => device.queue.onSubmittedWorkDone().then(() => {
+      window.loader.hide();
+      return simulator.compileRest();
+    }).catch(() => {}));
     const loadDat = window.__loadDat;
     delete window.__loadDat;
     if (window.dat) initGui();
